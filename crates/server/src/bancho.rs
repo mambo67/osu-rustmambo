@@ -416,27 +416,29 @@ async fn handle_chat_command(
                     privileges_for_role(role_name),
                 ) {
                     (Some(target), Some(new_privs)) if target.id != 1 => {
-                        if target.id == user_id as i64 && !is_owner(new_privs) {
-                            "Owners cannot demote themselves.".to_string()
-                        } else if let Ok(Some(updated)) =
-                            state.db.update_user_privileges(target.id, new_privs).await
+                        match state
+                            .db
+                            .update_user_role_atomic(user_id as i64, target.id, new_privs)
+                            .await
                         {
-                            if let Some(t_tok) = state
-                                .user_tokens
-                                .get(&(target.id as i32))
-                                .map(|v| v.value().clone())
-                            {
-                                if let Some(mut s) = state.sessions.get_mut(&t_tok) {
-                                    s.privileges = new_privs as i32;
+                            Ok(Some(updated)) => {
+                                if let Some(t_tok) = state
+                                    .user_tokens
+                                    .get(&(target.id as i32))
+                                    .map(|v| v.value().clone())
+                                {
+                                    if let Some(mut s) = state.sessions.get_mut(&t_tok) {
+                                        s.privileges = new_privs as i32;
+                                    }
                                 }
+                                format!(
+                                    "Updated {} role to {}.",
+                                    updated.username,
+                                    role_from_privileges(updated.privileges).to_uppercase()
+                                )
                             }
-                            format!(
-                                "Updated {} role to {}.",
-                                updated.username,
-                                role_from_privileges(updated.privileges).to_uppercase()
-                            )
-                        } else {
-                            "Failed to update user role.".to_string()
+                            Err(CoreError::Validation(msg)) => msg,
+                            _ => "Failed to update user role.".to_string(),
                         }
                     }
                     _ => "Usage: !setrole <username> <owner|admin|mod|bat|supporter|player>"

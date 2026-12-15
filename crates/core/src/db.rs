@@ -32,6 +32,7 @@ impl Database {
         let options = SqliteConnectOptions::from_str(database_url)?
             .create_if_missing(true)
             .journal_mode(SqliteJournalMode::Wal)
+            .busy_timeout(std::time::Duration::from_secs(5))
             .foreign_keys(true);
 
         let pool = SqlitePoolOptions::new()
@@ -688,7 +689,7 @@ impl Database {
         Ok(rows)
     }
 
-    /// Updates a user's privilege bitmask.
+    /// Updates a user's privilege bitmask unconditionally (used by CLI bootstrap).
     pub async fn update_user_privileges(
         &self,
         user_id: i64,
@@ -700,6 +701,76 @@ impl Database {
             .execute(&self.pool)
             .await?;
         self.get_user_by_id(user_id).await
+    }
+
+    /// Atomically updates a user's role inside a `BEGIN IMMEDIATE` SQLite transaction so
+    /// concurrent requests cannot demote the last remaining Owner or allow self-demotion.
+    pub async fn update_user_role_atomic(
+        &self,
+        actor_id: i64,
+        target_id: i64,
+        new_privileges: i64,
+    ) -> Result<Option<UserRecord>, CoreError> {
+        use crate::models::is_owner;
+
+        if target_id == 1 {
+            return Ok(None);
+        }
+        if actor_id == target_id && !is_owner(new_privileges) {
+            return Err(CoreError::Validation(
+                "owners cannot demote themselves".to_string(),
+            ));
+        }
+
+        let mut conn = self.pool.acquire().await?;
+        sqlx::query("BEGIN IMMEDIATE").execute(&mut *conn).await?;
+
+        let result: Result<Option<UserRecord>, CoreError> = async {
+            let target = sqlx::query_as::<_, UserRecord>("SELECT * FROM users WHERE id = ?1")
+                .bind(target_id)
+                .fetch_optional(&mut *conn)
+                .await?;
+            let Some(target) = target else {
+                return Ok(None);
+            };
+
+            if is_owner(target.privileges) && !is_owner(new_privileges) {
+                let (owner_count,): (i64,) = sqlx::query_as(
+                    "SELECT COUNT(*) FROM users WHERE id != 1 AND (privileges & 64) != 0",
+                )
+                .fetch_one(&mut *conn)
+                .await?;
+                if owner_count <= 1 {
+                    return Err(CoreError::Validation(
+                        "cannot remove the last owner account".to_string(),
+                    ));
+                }
+            }
+
+            sqlx::query("UPDATE users SET privileges = ?2 WHERE id = ?1 AND id != 1")
+                .bind(target_id)
+                .bind(new_privileges)
+                .execute(&mut *conn)
+                .await?;
+
+            let updated = sqlx::query_as::<_, UserRecord>("SELECT * FROM users WHERE id = ?1")
+                .bind(target_id)
+                .fetch_optional(&mut *conn)
+                .await?;
+            Ok(updated)
+        }
+        .await;
+
+        match result {
+            Ok(val) => {
+                sqlx::query("COMMIT").execute(&mut *conn).await?;
+                Ok(val)
+            }
+            Err(e) => {
+                let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+                Err(e)
+            }
+        }
     }
 
     /// Updates a cached beatmap's osu!stable ranked status (`0`, `2`, `3`, `4`, `5`).
@@ -755,5 +826,57 @@ impl Database {
             total_scores,
             total_beatmaps,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::is_owner;
+
+    #[tokio::test]
+    async fn concurrent_demotion_preserves_last_owner() {
+        let tmp_db = std::env::temp_dir().join(format!(
+            "osu_rustmambo_conc_{}.db",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let url = format!("sqlite://{}", tmp_db.display());
+        let db = Database::connect(&url).await.unwrap();
+
+        let owner_a = db
+            .create_user("OwnerA", "a@example.com", "password123", "TH", false)
+            .await
+            .unwrap();
+        let owner_b = db
+            .create_user("OwnerB", "b@example.com", "password123", "TH", false)
+            .await
+            .unwrap();
+        db.update_user_privileges(owner_a.id, PRIV_FULL_OWNER)
+            .await
+            .unwrap();
+        db.update_user_privileges(owner_b.id, PRIV_FULL_OWNER)
+            .await
+            .unwrap();
+
+        // Both Owners concurrently attempt to demote the other to Player.
+        let (res_a, res_b) = tokio::join!(
+            db.update_user_role_atomic(owner_a.id, owner_b.id, PRIV_PLAYER),
+            db.update_user_role_atomic(owner_b.id, owner_a.id, PRIV_PLAYER),
+        );
+
+        let ok_count = [res_a.is_ok(), res_b.is_ok()].into_iter().filter(|&x| x).count();
+        assert_eq!(ok_count, 1, "exactly one demotion should succeed");
+        assert_eq!(db.count_owners().await.unwrap(), 1, "last owner must remain");
+
+        let a_after = db.get_user_by_id(owner_a.id).await.unwrap().unwrap();
+        let b_after = db.get_user_by_id(owner_b.id).await.unwrap().unwrap();
+        assert!(is_owner(a_after.privileges) || is_owner(b_after.privileges));
+
+        let _ = std::fs::remove_file(&tmp_db);
+        let _ = std::fs::remove_file(format!("{}-wal", tmp_db.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", tmp_db.display()));
     }
 }

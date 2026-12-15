@@ -4,11 +4,13 @@ use rosu_pp::{Beatmap, Difficulty, Performance};
 
 use crate::CoreError;
 
-/// Calculated star rating and PP values for a beatmap score.
+/// Calculated star rating, PP, and beatmap invariants for a score.
 #[derive(Debug, Clone, Copy)]
 pub struct PpSummary {
     pub stars: f64,
     pub pp: f64,
+    pub max_combo: u32,
+    pub hit_object_count: usize,
 }
 
 /// Multi-accuracy PP preview returned by `/np` and `!np` commands.
@@ -33,8 +35,10 @@ pub fn calculate_pp_from_file(
     map.check_suspicion()
         .map_err(|s| CoreError::Pp(format!("suspicious beatmap: {s:?}")))?;
 
+    let hit_object_count = map.hit_objects.len();
     let diff_attrs = Difficulty::new().mods(mods).calculate(&map);
     let stars = diff_attrs.stars();
+    let max_combo = diff_attrs.max_combo();
 
     let perf_attrs = Performance::new(diff_attrs)
         .mods(mods)
@@ -46,6 +50,8 @@ pub fn calculate_pp_from_file(
     Ok(PpSummary {
         stars,
         pp: perf_attrs.pp(),
+        max_combo,
+        hit_object_count,
     })
 }
 

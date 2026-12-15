@@ -1,5 +1,7 @@
+use std::net::{IpAddr, SocketAddr};
+
 use axum::{
-    extract::{Path, Query, State},
+    extract::{ConnectInfo, Path, Query, State},
     http::{header, HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     Json,
@@ -47,16 +49,41 @@ fn serialize_private_user(user: &UserRecord) -> serde_json::Value {
     })
 }
 
-fn extract_client_key(headers: &HeaderMap) -> String {
-    if let Some(ip) = headers.get("cf-connecting-ip").and_then(|v| v.to_str().ok()) {
-        return ip.trim().to_string();
+fn is_trusted_proxy(peer_ip: IpAddr, trusted_proxies: &[String]) -> bool {
+    if peer_ip.is_loopback() {
+        return true;
     }
-    if let Some(fwd) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
-        if let Some(first) = fwd.split(',').next() {
-            return first.trim().to_string();
+    let ip_str = peer_ip.to_string();
+    trusted_proxies.iter().any(|p| p.trim() == ip_str)
+}
+
+/// Resolves the real client IP for rate limiting:
+/// trusts `CF-Connecting-IP` / `X-Forwarded-For` ONLY when the TCP peer is a configured trusted proxy.
+fn extract_client_ip(
+    peer_ip: IpAddr,
+    headers: &HeaderMap,
+    trusted_proxies: &[String],
+) -> String {
+    if is_trusted_proxy(peer_ip, trusted_proxies) {
+        if let Some(ip) = headers
+            .get("cf-connecting-ip")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| s.parse::<IpAddr>().is_ok())
+        {
+            return ip.to_string();
+        }
+        if let Some(first) = headers
+            .get("x-forwarded-for")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.split(',').next())
+            .map(str::trim)
+            .filter(|s| s.parse::<IpAddr>().is_ok())
+        {
+            return first.to_string();
         }
     }
-    "local".to_string()
+    peer_ip.to_string()
 }
 
 fn is_valid_md5(s: &str) -> bool {
@@ -243,10 +270,11 @@ fn default_country() -> String {
 /// `POST /api/auth/register`
 pub async fn register(
     State(state): State<AppState>,
+    ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Json(req): Json<RegisterRequest>,
 ) -> Response {
-    let client_key = extract_client_key(&headers);
+    let client_key = extract_client_ip(peer_addr.ip(), &headers, &state.config.trusted_proxies);
     if !state.allow_auth_request(&client_key) {
         return json_error(
             StatusCode::TOO_MANY_REQUESTS,
@@ -298,10 +326,11 @@ pub struct LoginRequest {
 /// `POST /api/auth/login`
 pub async fn login(
     State(state): State<AppState>,
+    ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Json(req): Json<LoginRequest>,
 ) -> Response {
-    let client_key = extract_client_key(&headers);
+    let client_key = extract_client_ip(peer_addr.ip(), &headers, &state.config.trusted_proxies);
     if !state.allow_auth_request(&client_key) {
         return json_error(
             StatusCode::TOO_MANY_REQUESTS,
@@ -433,25 +462,11 @@ pub async fn admin_update_user_role(
         );
     };
 
-    if id == actor.id && !is_owner(new_privs) {
-        return json_error(
-            StatusCode::BAD_REQUEST,
-            "owners cannot demote themselves",
-        );
-    }
-
-    if !is_owner(new_privs) {
-        if let Ok(Some(target)) = state.db.get_user_by_id(id).await {
-            if is_owner(target.privileges) && state.db.count_owners().await.unwrap_or(0) <= 1 {
-                return json_error(
-                    StatusCode::BAD_REQUEST,
-                    "cannot remove the last owner account",
-                );
-            }
-        }
-    }
-
-    match state.db.update_user_privileges(id, new_privs).await {
+    match state
+        .db
+        .update_user_role_atomic(actor.id, id, new_privs)
+        .await
+    {
         Ok(Some(updated)) => {
             if let Some(token) = state
                 .user_tokens
@@ -465,6 +480,7 @@ pub async fn admin_update_user_role(
             Json(serde_json::json!({ "user": serialize_private_user(&updated) })).into_response()
         }
         Ok(None) => json_error(StatusCode::NOT_FOUND, "user not found"),
+        Err(CoreError::Validation(msg)) => json_error(StatusCode::BAD_REQUEST, msg),
         Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
 }
@@ -500,5 +516,26 @@ pub async fn admin_update_beatmap_status(
         Ok(Some(bm)) => Json(serde_json::json!({ "beatmap": bm })).into_response(),
         Ok(None) => json_error(StatusCode::NOT_FOUND, "beatmap not found"),
         Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trusted_proxy_controls_cf_ip_trust() {
+        let trusted = vec!["127.0.0.1".to_string(), "::1".to_string()];
+        let mut headers = HeaderMap::new();
+        headers.insert("cf-connecting-ip", "203.0.113.42".parse().unwrap());
+        headers.insert("x-forwarded-for", "198.51.100.7".parse().unwrap());
+
+        // Behind local cloudflared tunnel -> trusts CF-Connecting-IP
+        let via_tunnel = extract_client_ip("127.0.0.1".parse().unwrap(), &headers, &trusted);
+        assert_eq!(via_tunnel, "203.0.113.42");
+
+        // Untrusted direct peer trying to spoof CF-Connecting-IP -> ignored, uses peer IP
+        let direct_spoof = extract_client_ip("192.0.2.99".parse().unwrap(), &headers, &trusted);
+        assert_eq!(direct_spoof, "192.0.2.99");
     }
 }

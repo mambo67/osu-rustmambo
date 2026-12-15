@@ -73,8 +73,8 @@ Open the Web UI (Leaderboards, Profiles, Registration/Login, Owner Panel) at `ht
 
 ## Security, Backup & Monitoring
 
-- **Security & Anti-Cheat:** Public user endpoints strip private emails, auth endpoints (`/api/auth/login`, `/api/auth/register`) and mirror requests are rate-limited, Web bearer sessions expire after 24h, CORS restricts browser origins to `localhost` and your configured `domain`, Owners cannot demote themselves or remove the last Owner, and score submission filters prohibited/unranked mods (`Autoplay`, `Cinema`, `Relax`, `Autopilot`, `ScoreV2`), validates combo/hit/grade sanity, checks duplicate plays, and requires `.osr` replay frames for passed ranked scores.
-- **SQLite WAL Backup:** Run `./scripts/backup.sh` (or schedule via `cron`) to create a live consistent SQLite backup + `.osr` replay archive with 14-day retention.
+- **Security & Anti-Cheat:** Public user endpoints strip private emails, auth endpoints (`/api/auth/login`, `/api/auth/register`) only trust `CF-Connecting-IP` / `X-Forwarded-For` from configured `trusted_proxies` (loopback `cloudflared` by default), Web bearer sessions expire after 24h, CORS strictly checks exact `allowed_origins` (no wildcard subdomains), Owners use atomic `BEGIN IMMEDIATE` transactions preventing concurrent self/last-Owner demotion, and score submission decompresses and validates `.osr` / LZMA replay frame streams (`lzma-rs`), checks beatmap MD5 (`bmk`) and `.osu` object count / max combo invariants (`rosu-pp`), filters prohibited/unranked mods (`Autoplay`, `Cinema`, `Relax`, `Autopilot`, `ScoreV2`), and rejects duplicate plays.
+- **SQLite WAL Backup & Restore:** Run `./scripts/backup.sh` to create a `chmod 700/600` consistent SQLite WAL snapshot + `.osr` replay archive (14-day retention), and `./scripts/restore.sh <backup_dir>` to restore and run `PRAGMA integrity_check;`.
 - **Healthcheck & systemd:** Use `./scripts/healthcheck.sh` for uptime checks and `deploy/*.service` as templates for running under `systemd`.
 
 ## In-Game Commands
@@ -114,6 +114,7 @@ This project is built with the following open-source libraries, tools, and proto
 - **[dashmap](https://github.com/xacrimon/dashmap)** (`6.2.1`) — Concurrent hash map for in-memory Bancho and web sessions
 - **[reqwest](https://github.com/seanmonstar/reqwest)** (`0.12.28`) — HTTP client for beatmap mirror lookups and `.osu` downloads
 - **[argon2](https://github.com/RustCrypto/password-hashes/tree/master/argon2)** (`0.5.3`) — Argon2id password hashing
+- **[lzma-rs](https://github.com/gendx/lzma-rs)** (`0.3.0`) — Pure-Rust LZMA replay stream decompression and verification
 - **[md5](https://github.com/stainless-steel/md5)** (`0.7.0`) — MD5 digest compatibility for osu!stable client logins
 - **[rand_core](https://github.com/rust-random/rand)** (`0.6.4`) — Cryptographic RNG trait (`OsRng`) for password salts
 - **[serde](https://github.com/serde-rs/serde)** (`1.0.230`) — Serialization and deserialization framework
