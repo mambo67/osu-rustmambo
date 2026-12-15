@@ -29,7 +29,7 @@ impl Default for ServerConfig {
     fn default() -> Self {
         Self {
             server_name: "osu!RustMambo".to_string(),
-            host: "0.0.0.0".to_string(),
+            host: "127.0.0.1".to_string(),
             port: 8080,
             domain: "localhost".to_string(),
             database_url: "sqlite://data/osu_aio.db".to_string(),
