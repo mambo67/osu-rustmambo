@@ -1,12 +1,25 @@
-import { FormEvent, useCallback, useEffect, useState } from "react";
+import { FormEvent, useCallback, useEffect, useRef, useState } from "react";
 
+import {
+  adminBusyLabel,
+  adminHttpErrorMessage,
+  isExpiredSessionStatus,
+} from "./admin";
+import {
+  dashboardViewFromResults,
+  loadDashboardResults,
+  readResponseJson,
+} from "./api";
 import { CountryChip, RoleBadge } from "./components/Badges";
 import { CommunityPanel } from "./components/CommunityPanel";
 import { ConnectGuideCard } from "./components/ConnectGuideCard";
 import { ProfileView } from "./components/ProfileView";
 import { ScoreCard } from "./components/ScoreCard";
 import { StaffPanel } from "./components/StaffPanel";
+import { ProfileRequests, type ProfileState } from "./profile";
 import type {
+  AdminBusy,
+  AdminStatus,
   AuthUser,
   BeatmapRow,
   LeaderboardRow,
@@ -14,7 +27,6 @@ import type {
   RecentScoreActivity,
   RoleName,
   ServerStats,
-  UserProfile,
 } from "./types";
 import {
   buildDevserverCommand,
@@ -27,29 +39,54 @@ import {
 
 type ViewTab = "overview" | "profile" | "connect";
 
-function readInitialRoute(): { tab: ViewTab; playerId: number | null } {
-  if (typeof window === "undefined") return { tab: "overview", playerId: null };
+interface InitialRoute {
+  tab: ViewTab;
+  playerId: number | null;
+  mode: number;
+}
+
+function readInitialRoute(): InitialRoute {
+  if (typeof window === "undefined") {
+    return { tab: "overview", playerId: null, mode: 0 };
+  }
   const params = new URLSearchParams(window.location.search);
+  const rawMode = Number(params.get("mode") ?? "0");
+  const mode = Number.isInteger(rawMode) && rawMode >= 0 && rawMode <= 3 ? rawMode : 0;
   const playerParam = params.get("player");
   if (playerParam) {
     const id = Number(playerParam);
     if (Number.isInteger(id) && id > 0) {
-      return { tab: "profile", playerId: id };
+      return { tab: "profile", playerId: id, mode };
     }
   }
   if (params.get("view") === "connect") {
-    return { tab: "connect", playerId: null };
+    return { tab: "connect", playerId: null, mode };
   }
-  return { tab: "overview", playerId: null };
+  return { tab: "overview", playerId: null, mode };
+}
+
+function useProfileRequests() {
+  const storeRef = useRef<ProfileRequests | null>(null);
+  if (storeRef.current === null) {
+    storeRef.current = new ProfileRequests();
+  }
+  const store = storeRef.current;
+  const [state, setState] = useState<ProfileState>(() => store.getState());
+
+  useEffect(() => store.subscribe(setState), [store]);
+
+  return { store, state };
 }
 
 export default function App() {
-  const initialRoute = readInitialRoute();
+  const [initialRoute] = useState(readInitialRoute);
 
   const [activeView, setActiveView] = useState<ViewTab>(initialRoute.tab);
   const [selectedPlayerId, setSelectedPlayerId] = useState<number | null>(
     initialRoute.playerId,
   );
+  const [profileMode, setProfileMode] = useState(initialRoute.mode);
+  const { store: profileRequests, state: profileState } = useProfileRequests();
 
   const [stats, setStats] = useState<ServerStats | null>(null);
   const [serverOnline, setServerOnline] = useState<boolean | null>(null);
@@ -62,12 +99,16 @@ export default function App() {
   const [loadingBoard, setLoadingBoard] = useState<boolean>(true);
   const [refreshing, setRefreshing] = useState<boolean>(false);
   const [boardError, setBoardError] = useState<string | null>(null);
+  const [dashboardWarnings, setDashboardWarnings] = useState<string[]>([]);
+  const [recentUnavailable, setRecentUnavailable] = useState(false);
+  const dashboardRequestId = useRef(0);
+  const manualRefreshId = useRef(0);
 
-  const [profile, setProfile] = useState<UserProfile | null>(null);
-  const [profileLoading, setProfileLoading] = useState<boolean>(false);
-  const [profileError, setProfileError] = useState<string | null>(null);
-
-  const [token, setToken] = useState<string>(() => localStorage.getItem("osu_aio_token") || "");
+  const [token, setToken] = useState<string>(() =>
+    typeof window === "undefined"
+      ? ""
+      : window.localStorage.getItem("osu_aio_token") || "",
+  );
   const [currentUser, setCurrentUser] = useState<AuthUser | null>(null);
   const [authTab, setAuthTab] = useState<"login" | "register">("login");
 
@@ -80,7 +121,8 @@ export default function App() {
 
   const [adminUsers, setAdminUsers] = useState<AuthUser[]>([]);
   const [beatmaps, setBeatmaps] = useState<BeatmapRow[]>([]);
-  const [adminMsg, setAdminMsg] = useState<string | null>(null);
+  const [adminStatus, setAdminStatus] = useState<AdminStatus | null>(null);
+  const [adminBusy, setAdminBusy] = useState<AdminBusy>(null);
 
   const isStaff = currentUser?.role === "owner" || currentUser?.role === "admin";
   const isOwner = currentUser?.role === "owner";
@@ -91,135 +133,172 @@ export default function App() {
     typeof window !== "undefined" ? window.location.host : undefined,
   );
 
-  function syncUrl(tab: ViewTab, playerId: number | null) {
+  function syncUrl(
+    tab: ViewTab,
+    playerId: number | null,
+    modeForProfile?: number,
+  ) {
     if (typeof window === "undefined") return;
     const url = new URL(window.location.href);
     url.searchParams.delete("player");
     url.searchParams.delete("view");
+    url.searchParams.delete("mode");
     if (tab === "profile" && playerId) {
       url.searchParams.set("player", String(playerId));
+      if (modeForProfile !== undefined) {
+        url.searchParams.set("mode", String(modeForProfile));
+      }
     } else if (tab === "connect") {
       url.searchParams.set("view", "connect");
     }
     window.history.pushState({}, "", url.toString());
   }
 
+  const clearSession = useCallback((message?: string) => {
+    if (typeof window !== "undefined") {
+      window.localStorage.removeItem("osu_aio_token");
+    }
+    setToken("");
+    setCurrentUser(null);
+    setAdminUsers([]);
+    setBeatmaps([]);
+    if (message) {
+      setStatusMsg({ ok: false, text: message });
+    }
+  }, []);
+
   const refreshData = useCallback(async (selectedMode: number, silent = false) => {
+    const manualId = silent ? null : ++manualRefreshId.current;
     if (!silent) {
       setRefreshing(true);
     }
-    setBoardError(null);
+    const requestId = ++dashboardRequestId.current;
+
     try {
-      const [hRes, sRes, lRes, oRes, rRes] = await Promise.all([
-        fetch("/api/health"),
-        fetch("/api/stats"),
-        fetch(`/api/leaderboard?mode=${selectedMode}&limit=50`),
-        fetch("/api/online"),
-        fetch("/api/scores/recent?limit=5"),
-      ]);
+      const results = await loadDashboardResults(selectedMode);
+      if (requestId !== dashboardRequestId.current) return;
 
-      setServerOnline(hRes.ok);
-      if (!sRes.ok || !lRes.ok || !oRes.ok) {
-        throw new Error(`API returned status ${sRes.status}/${lRes.status}/${oRes.status}`);
+      const view = dashboardViewFromResults(results);
+      setServerOnline(view.serverOnline);
+      setStats(view.stats);
+      setLeaderboard(view.leaderboard);
+      setOnline(view.online);
+      setRecentActivity(view.recentActivity);
+      setBoardError(view.boardError);
+      setDashboardWarnings(view.warnings);
+      setRecentUnavailable(view.recentUnavailable);
+      if (view.serverOnline) {
+        setLastUpdated(
+          new Date().toLocaleTimeString([], {
+            hour: "2-digit",
+            minute: "2-digit",
+            second: "2-digit",
+          }),
+        );
       }
-
-      const [sJson, lJson, oJson, rJson] = await Promise.all([
-        sRes.json(),
-        lRes.json(),
-        oRes.json(),
-        rRes.ok ? rRes.json() : Promise.resolve([]),
-      ]);
-
-      setStats(sJson);
-      setLeaderboard(lJson);
-      setOnline(oJson);
-      setRecentActivity(rJson);
-      setLastUpdated(new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" }));
     } catch (err) {
+      if (requestId !== dashboardRequestId.current) return;
       setServerOnline(false);
-      setBoardError(err instanceof Error ? err.message : "Unable to reach server API");
+      setBoardError(
+        err instanceof Error ? err.message : "Unable to reach server API",
+      );
     } finally {
-      setLoadingBoard(false);
-      setRefreshing(false);
+      if (requestId === dashboardRequestId.current) {
+        setLoadingBoard(false);
+      }
+      if (manualId !== null && manualId === manualRefreshId.current) {
+        setRefreshing(false);
+      }
     }
   }, []);
 
-  const loadMe = useCallback(async (activeToken: string) => {
-    if (!activeToken) {
-      setCurrentUser(null);
-      return;
-    }
-    try {
-      const res = await fetch("/api/auth/me", {
-        headers: { Authorization: `Bearer ${activeToken}` },
-      });
-      if (res.ok) {
-        const data = await res.json();
-        setCurrentUser(data.user);
-      } else {
-        localStorage.removeItem("osu_aio_token");
-        setToken("");
+  const loadMe = useCallback(
+    async (activeToken: string) => {
+      if (!activeToken) {
         setCurrentUser(null);
+        return;
       }
-    } catch {
-      // Keep token on transient network outage
-    }
-  }, []);
-
-  const loadStaffData = useCallback(async (activeToken: string) => {
-    if (!activeToken) return;
-    try {
-      const [uRes, bRes] = await Promise.all([
-        fetch("/api/admin/users", {
+      try {
+        const res = await fetch("/api/auth/me", {
           headers: { Authorization: `Bearer ${activeToken}` },
-        }),
-        fetch("/api/beatmaps"),
-      ]);
-      if (uRes.ok) setAdminUsers(await uRes.json());
-      if (bRes.ok) setBeatmaps(await bRes.json());
-    } catch {
-      // Ignore transient staff panel error
-    }
-  }, []);
-
-  const fetchProfile = useCallback(async (userId: number, selectedMode: number) => {
-    setProfileLoading(true);
-    setProfileError(null);
-    try {
-      const res = await fetch(`/api/users/${userId}?mode=${selectedMode}`);
-      if (!res.ok) {
-        const body = await res.json().catch(() => ({}));
-        throw new Error(body.error || `HTTP ${res.status}`);
+        });
+        if (res.ok) {
+          const data = await readResponseJson<{ user: AuthUser }>(res);
+          setCurrentUser(data?.user ?? null);
+        } else if (isExpiredSessionStatus(res.status) || res.status === 403) {
+          clearSession(
+            isExpiredSessionStatus(res.status)
+              ? "Your session expired. Please log in again."
+              : undefined,
+          );
+        }
+      } catch {
+        // Keep token on transient network outage
       }
-      setProfile(await res.json());
-    } catch (err) {
-      setProfileError(err instanceof Error ? err.message : "Failed to load profile");
-    } finally {
-      setProfileLoading(false);
-    }
-  }, []);
+    },
+    [clearSession],
+  );
+
+  const loadStaffData = useCallback(
+    async (activeToken: string) => {
+      if (!activeToken) return;
+      try {
+        const [uRes, bRes] = await Promise.all([
+          fetch("/api/admin/users", {
+            headers: { Authorization: `Bearer ${activeToken}` },
+          }),
+          fetch("/api/beatmaps"),
+        ]);
+        if (isExpiredSessionStatus(uRes.status)) {
+          clearSession("Your session expired. Please log in again.");
+          return;
+        }
+        if (uRes.ok) {
+          const users = await readResponseJson<AuthUser[]>(uRes);
+          if (Array.isArray(users)) setAdminUsers(users);
+        }
+        if (bRes.ok) {
+          const rows = await readResponseJson<BeatmapRow[]>(bRes);
+          if (Array.isArray(rows)) setBeatmaps(rows);
+        }
+      } catch {
+        // Ignore transient staff panel error
+      }
+    },
+    [clearSession],
+  );
 
   function openProfile(userId: number, selectedMode = mode) {
     setSelectedPlayerId(userId);
+    setProfileMode(selectedMode);
     setActiveView("profile");
-    syncUrl("profile", userId);
-    fetchProfile(userId, selectedMode);
+    syncUrl("profile", userId, selectedMode);
+  }
+
+  function changeProfileMode(nextMode: number) {
+    setProfileMode(nextMode);
+    if (selectedPlayerId !== null) {
+      syncUrl("profile", selectedPlayerId, nextMode);
+    }
   }
 
   function closeProfile() {
     setActiveView("overview");
     setSelectedPlayerId(null);
-    setProfile(null);
-    setProfileError(null);
     syncUrl("overview", null);
   }
 
   useEffect(() => {
-    refreshData(mode);
-    if (selectedPlayerId) {
-      fetchProfile(selectedPlayerId, mode);
+    void refreshData(mode);
+  }, [mode, refreshData]);
+
+  useEffect(() => {
+    if (activeView === "profile" && selectedPlayerId !== null) {
+      void profileRequests.load(selectedPlayerId, profileMode);
+    } else {
+      profileRequests.reset();
     }
-  }, [mode, selectedPlayerId, refreshData, fetchProfile]);
+  }, [activeView, selectedPlayerId, profileMode, profileRequests]);
 
   useEffect(() => {
     const id = window.setInterval(() => {
@@ -235,9 +314,7 @@ export default function App() {
       const r = readInitialRoute();
       setActiveView(r.tab);
       setSelectedPlayerId(r.playerId);
-      if (!r.playerId) {
-        setProfile(null);
-      }
+      setProfileMode(r.mode);
     };
     window.addEventListener("popstate", onPopState);
     return () => window.removeEventListener("popstate", onPopState);
@@ -272,16 +349,31 @@ export default function App() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
       });
-      const data = await res.json();
+      const data = await readResponseJson<{
+        token?: string;
+        user?: AuthUser;
+        message?: string;
+        error?: string;
+      }>(res);
       if (!res.ok) {
-        setStatusMsg({ ok: false, text: data.error || "Authentication failed" });
+        setStatusMsg({
+          ok: false,
+          text: data?.error || `Authentication failed (HTTP ${res.status})`,
+        });
+        return;
+      }
+      if (!data) {
+        setStatusMsg({
+          ok: false,
+          text: "Authentication API returned an invalid response",
+        });
         return;
       }
 
       if (data.token) {
-        localStorage.setItem("osu_aio_token", data.token);
+        window.localStorage.setItem("osu_aio_token", data.token);
         setToken(data.token);
-        setCurrentUser(data.user);
+        setCurrentUser(data.user ?? null);
       }
       setStatusMsg({
         ok: true,
@@ -305,63 +397,164 @@ export default function App() {
         headers: { Authorization: `Bearer ${token}` },
       }).catch(() => {});
     }
-    localStorage.removeItem("osu_aio_token");
-    setToken("");
-    setCurrentUser(null);
-    setAdminMsg(null);
+    clearSession();
+    setAdminStatus(null);
+    setAdminBusy(null);
   }
 
   async function handleRoleChange(userId: number, role: RoleName) {
-    setAdminMsg(null);
-    const res = await fetch(`/api/admin/users/${userId}/role`, {
-      method: "PATCH",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${token}`,
-      },
-      body: JSON.stringify({ role }),
-    });
-    const data = await res.json();
-    if (!res.ok) {
-      setAdminMsg(data.error || "Failed to update role");
-      return;
+    if (adminBusy !== null) return;
+    setAdminBusy("role");
+    setAdminStatus({ tone: "info", text: adminBusyLabel("role") });
+    try {
+      const res = await fetch(`/api/admin/users/${userId}/role`, {
+        method: "PATCH",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ role }),
+      });
+      const data = await readResponseJson<{
+        user?: AuthUser;
+        error?: string;
+      }>(res);
+      if (!res.ok) {
+        if (isExpiredSessionStatus(res.status)) {
+          clearSession("Your session expired. Please log in again.");
+        }
+        setAdminStatus({
+          tone: "error",
+          text: adminHttpErrorMessage(
+            res.status,
+            "Failed to update role",
+            data?.error,
+          ),
+        });
+        return;
+      }
+      if (!data?.user) {
+        setAdminStatus({
+          tone: "error",
+          text: "Role update returned an invalid response",
+        });
+        return;
+      }
+      setAdminStatus({
+        tone: "success",
+        text: `Updated ${data.user.username} to ${data.user.role.toUpperCase()}`,
+      });
+      await Promise.all([
+        loadStaffData(token),
+        refreshData(mode, true),
+        loadMe(token),
+      ]);
+    } catch {
+      setAdminStatus({
+        tone: "error",
+        text: "Network error while updating role. Please try again.",
+      });
+    } finally {
+      setAdminBusy(null);
     }
-    setAdminMsg(`Updated ${data.user.username} to ${data.user.role.toUpperCase()}`);
-    await Promise.all([loadStaffData(token), refreshData(mode, true), loadMe(token)]);
   }
 
   async function handleBeatmapStatusChange(md5: string, status: number) {
-    setAdminMsg(null);
-    const res = await fetch(`/api/admin/beatmaps/${md5}/status`, {
-      method: "PATCH",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${token}`,
-      },
-      body: JSON.stringify({ status }),
-    });
-    const data = await res.json();
-    if (!res.ok) {
-      setAdminMsg(data.error || "Failed to update beatmap status");
-      return;
+    if (adminBusy !== null) return;
+    setAdminBusy("beatmap");
+    setAdminStatus({ tone: "info", text: adminBusyLabel("beatmap") });
+    try {
+      const res = await fetch(`/api/admin/beatmaps/${md5}/status`, {
+        method: "PATCH",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ status }),
+      });
+      const data = await readResponseJson<{
+        beatmap?: BeatmapRow;
+        error?: string;
+      }>(res);
+      if (!res.ok) {
+        if (isExpiredSessionStatus(res.status)) {
+          clearSession("Your session expired. Please log in again.");
+        }
+        setAdminStatus({
+          tone: "error",
+          text: adminHttpErrorMessage(
+            res.status,
+            "Failed to update beatmap status",
+            data?.error,
+          ),
+        });
+        return;
+      }
+      if (!data?.beatmap) {
+        setAdminStatus({
+          tone: "error",
+          text: "Beatmap update returned an invalid response",
+        });
+        return;
+      }
+      setAdminStatus({
+        tone: "success",
+        text: `Updated ${data.beatmap.title} status`,
+      });
+      await loadStaffData(token);
+    } catch {
+      setAdminStatus({
+        tone: "error",
+        text: "Network error while updating beatmap status. Please try again.",
+      });
+    } finally {
+      setAdminBusy(null);
     }
-    setAdminMsg(`Updated ${data.beatmap.title} status`);
-    loadStaffData(token);
   }
 
   async function handleSyncAllBeatmaps() {
-    setAdminMsg("Syncing beatmaps with Bancho...");
-    const res = await fetch("/api/beatmaps/sync", {
-      method: "POST",
-      headers: { Authorization: `Bearer ${token}` },
-    });
-    const data = await res.json();
-    if (!res.ok) {
-      setAdminMsg(data.error || "Sync failed");
-      return;
+    if (adminBusy !== null) return;
+    setAdminBusy("sync");
+    setAdminStatus({ tone: "info", text: adminBusyLabel("sync") });
+    try {
+      const res = await fetch("/api/beatmaps/sync", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      const data = await readResponseJson<{
+        synced?: number;
+        error?: string;
+      }>(res);
+      if (!res.ok) {
+        if (isExpiredSessionStatus(res.status)) {
+          clearSession("Your session expired. Please log in again.");
+        }
+        setAdminStatus({
+          tone: "error",
+          text: adminHttpErrorMessage(res.status, "Sync failed", data?.error),
+        });
+        return;
+      }
+      if (typeof data?.synced !== "number") {
+        setAdminStatus({
+          tone: "error",
+          text: "Beatmap sync returned an invalid response",
+        });
+        return;
+      }
+      setAdminStatus({
+        tone: "success",
+        text: `Synced ${data.synced} beatmap(s) from Bancho`,
+      });
+      await loadStaffData(token);
+    } catch {
+      setAdminStatus({
+        tone: "error",
+        text: "Network error while syncing beatmaps. Please try again.",
+      });
+    } finally {
+      setAdminBusy(null);
     }
-    setAdminMsg(`Synced ${data.synced} beatmap(s) from Bancho`);
-    loadStaffData(token);
   }
 
   return (
@@ -495,10 +688,21 @@ export default function App() {
 
         {boardError && (
           <div className="msg err error-banner" role="alert">
-            <span>Could not refresh server data: {boardError}</span>
+            <span>{boardError}</span>
             <button type="button" className="btn btn-sm" onClick={() => refreshData(mode)}>
               Retry
             </button>
+          </div>
+        )}
+
+        {dashboardWarnings.length > 0 && (
+          <div className="notice-banner partial-warning" role="status">
+            <strong>Some server data is unavailable:</strong>
+            <ul>
+              {dashboardWarnings.map((warning) => (
+                <li key={warning}>{warning}</li>
+              ))}
+            </ul>
           </div>
         )}
       </section>
@@ -507,13 +711,13 @@ export default function App() {
         <main className="main-col">
           {activeView === "profile" && selectedPlayerId ? (
             <ProfileView
-              profile={profile}
-              loading={profileLoading}
-              error={profileError}
-              mode={mode}
-              onModeChange={setMode}
+              profile={profileState.profile}
+              loading={profileState.loading}
+              error={profileState.error}
+              mode={profileMode}
+              onModeChange={changeProfileMode}
               onClose={closeProfile}
-              onRetry={() => fetchProfile(selectedPlayerId, mode)}
+              onRetry={() => void profileRequests.retry()}
             />
           ) : activeView === "connect" ? (
             <>
@@ -662,6 +866,11 @@ export default function App() {
                     <div className="skeleton skeleton-row" />
                     <div className="skeleton skeleton-row" />
                   </div>
+                ) : recentUnavailable ? (
+                  <div className="empty-state">
+                    Recent scores are unavailable on this server version. Leaderboard and player
+                    profiles remain available.
+                  </div>
                 ) : recentActivity.length === 0 ? (
                   <div className="empty-state">
                     No ranking-eligible plays have been submitted yet. Connect osu!stable and set
@@ -687,7 +896,8 @@ export default function App() {
               isOwner={isOwner}
               adminUsers={adminUsers}
               beatmaps={beatmaps}
-              adminMsg={adminMsg}
+              adminStatus={adminStatus}
+              adminBusy={adminBusy}
               onRoleChange={handleRoleChange}
               onBeatmapStatusChange={handleBeatmapStatusChange}
               onSyncAllBeatmaps={handleSyncAllBeatmaps}

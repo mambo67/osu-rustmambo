@@ -61,26 +61,78 @@ export function formatScoreNumber(n: number | null | undefined): string {
   return Math.round(n ?? 0).toLocaleString("en-US");
 }
 
+export const UNKNOWN_MOD_LABEL = "UNKNOWN";
+
+/**
+ * osu!stable legacy mod bitmask. Bit 9 (Nightcore) is handled separately so
+ * it replaces Double Time without showing both; every other bit is listed in
+ * the conventional display order.
+ */
+const MOD_FLAGS: ReadonlyArray<{ bit: number; label: string }> = [
+  { bit: 1 << 0, label: "NF" },
+  { bit: 1 << 1, label: "EZ" },
+  { bit: 1 << 2, label: "TD" },
+  { bit: 1 << 3, label: "HD" },
+  { bit: 1 << 4, label: "HR" },
+  { bit: 1 << 5, label: "SD" },
+  { bit: 1 << 6, label: "DT" },
+  { bit: 1 << 7, label: "RX" },
+  { bit: 1 << 8, label: "HT" },
+  { bit: 1 << 10, label: "FL" },
+  { bit: 1 << 11, label: "AT" },
+  { bit: 1 << 12, label: "SO" },
+  { bit: 1 << 13, label: "AP" },
+  { bit: 1 << 14, label: "PF" },
+  { bit: 1 << 15, label: "4K" },
+  { bit: 1 << 16, label: "5K" },
+  { bit: 1 << 17, label: "6K" },
+  { bit: 1 << 18, label: "7K" },
+  { bit: 1 << 19, label: "8K" },
+  { bit: 1 << 20, label: "FI" },
+  { bit: 1 << 21, label: "RD" },
+  { bit: 1 << 22, label: "CN" },
+  { bit: 1 << 23, label: "TG" },
+  { bit: 1 << 24, label: "9K" },
+  { bit: 1 << 25, label: "CO" },
+  { bit: 1 << 26, label: "1K" },
+  { bit: 1 << 27, label: "3K" },
+  { bit: 1 << 28, label: "2K" },
+  { bit: 1 << 29, label: "V2" },
+  { bit: 1 << 30, label: "MR" },
+];
+
+const NIGHT_CORE_BIT = 1 << 9;
+const DOUBLE_TIME_BIT = 1 << 6;
+const KNOWN_MOD_BITS =
+  MOD_FLAGS.reduce((mask, flag) => mask | flag.bit, 0) |
+  NIGHT_CORE_BIT |
+  DOUBLE_TIME_BIT;
+
 export function formatMods(mods: number): string {
-  if (!mods) return "NM";
+  const bits = Number.isFinite(mods) ? mods >>> 0 : 0;
+  if (bits === 0) return "NM";
+
   const parts: string[] = [];
-  if (mods & (1 << 0)) parts.push("NF");
-  if (mods & (1 << 1)) parts.push("EZ");
-  if (mods & (1 << 3)) parts.push("HD");
-  if (mods & (1 << 4)) parts.push("HR");
-  if (mods & (1 << 5)) parts.push("SD");
-  if (mods & (1 << 9)) {
-    parts.push("NC");
-  } else if (mods & (1 << 6)) {
-    parts.push("DT");
+  for (const flag of MOD_FLAGS) {
+    if (flag.bit === DOUBLE_TIME_BIT) {
+      // Keep the conventional DT/NC slot: Nightcore replaces Double Time.
+      if (bits & NIGHT_CORE_BIT) {
+        parts.push("NC");
+      } else if (bits & DOUBLE_TIME_BIT) {
+        parts.push("DT");
+      }
+      continue;
+    }
+    if (bits & flag.bit) {
+      parts.push(flag.label);
+    }
   }
-  if (mods & (1 << 7)) parts.push("RX");
-  if (mods & (1 << 8)) parts.push("HT");
-  if (mods & (1 << 10)) parts.push("FL");
-  if (mods & (1 << 12)) parts.push("SO");
-  if (mods & (1 << 13)) parts.push("AP");
-  if (mods & (1 << 14)) parts.push("PF");
-  if (mods & (1 << 29)) parts.push("V2");
+
+  const unknownBits = (bits & ~KNOWN_MOD_BITS) >>> 0;
+  if (unknownBits !== 0) {
+    parts.push(UNKNOWN_MOD_LABEL);
+  }
+
   return parts.length > 0 ? `+${parts.join("")}` : "NM";
 }
 

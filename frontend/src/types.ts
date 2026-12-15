@@ -1,5 +1,12 @@
 export type RoleName = "owner" | "admin" | "mod" | "bat" | "supporter" | "player";
 
+export interface AdminStatus {
+  tone: "success" | "error" | "info";
+  text: string;
+}
+
+export type AdminBusy = "role" | "beatmap" | "sync" | null;
+
 export type VerificationStatus =
   | "simulated_verified"
   | "cursor_simulated"
