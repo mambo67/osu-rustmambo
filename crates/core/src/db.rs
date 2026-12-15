@@ -50,6 +50,7 @@ impl Database {
         email: &str,
         password_plaintext: &str,
         country: &str,
+        auto_owner_first_user: bool,
     ) -> Result<UserRecord, CoreError> {
         let username = username.trim();
         let email = email.trim();
@@ -90,12 +91,16 @@ impl Database {
             return Err(CoreError::UserAlreadyExists);
         }
 
-        let (existing_players,): (i64,) =
-            sqlx::query_as("SELECT COUNT(*) FROM users WHERE id != 1")
-                .fetch_one(&mut *tx)
-                .await?;
-        let initial_privileges = if existing_players == 0 {
-            PRIV_FULL_OWNER
+        let initial_privileges = if auto_owner_first_user {
+            let (existing_players,): (i64,) =
+                sqlx::query_as("SELECT COUNT(*) FROM users WHERE id != 1")
+                    .fetch_one(&mut *tx)
+                    .await?;
+            if existing_players == 0 {
+                PRIV_FULL_OWNER
+            } else {
+                PRIV_PLAYER
+            }
         } else {
             PRIV_PLAYER
         };
@@ -635,6 +640,41 @@ impl Database {
             .fetch_optional(&self.pool)
             .await?;
         Ok(row.is_some())
+    }
+
+    /// Detects duplicate score submissions within the last 60 seconds.
+    pub async fn has_recent_duplicate_score(
+        &self,
+        user_id: i64,
+        beatmap_md5: &str,
+        score: i64,
+        max_combo: i64,
+        mods: i64,
+    ) -> Result<bool, CoreError> {
+        let row: Option<(i64,)> = sqlx::query_as(
+            "SELECT id FROM scores
+             WHERE user_id = ?1 AND beatmap_md5 = ?2 AND score = ?3 AND max_combo = ?4 AND mods = ?5
+               AND created_at >= datetime('now', '-60 seconds')
+             LIMIT 1",
+        )
+        .bind(user_id)
+        .bind(beatmap_md5)
+        .bind(score)
+        .bind(max_combo)
+        .bind(mods)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.is_some())
+    }
+
+    /// Counts how many active non-bot accounts currently hold Owner privileges.
+    pub async fn count_owners(&self) -> Result<i64, CoreError> {
+        let (count,): (i64,) = sqlx::query_as(
+            "SELECT COUNT(*) FROM users WHERE id != 1 AND (privileges & 64) != 0",
+        )
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(count)
     }
 
     /// Lists non-bot user accounts for the staff admin panel.

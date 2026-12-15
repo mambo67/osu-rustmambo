@@ -242,33 +242,88 @@ pub async fn submit_score(
         Err(_) => return (StatusCode::UNAUTHORIZED, "error: pass").into_response(),
     };
 
-    let count_300: i64 = parts[3].parse().unwrap_or(0);
-    let count_100: i64 = parts[4].parse().unwrap_or(0);
-    let count_50: i64 = parts[5].parse().unwrap_or(0);
-    let count_geki: i64 = parts[6].parse().unwrap_or(0);
-    let count_katu: i64 = parts[7].parse().unwrap_or(0);
-    let count_miss: i64 = parts[8].parse().unwrap_or(0);
-    let score: i64 = parts[9].parse().unwrap_or(0);
-    let max_combo: i64 = parts[10].parse().unwrap_or(0);
+    if !state.allow_score_submit(user.id) {
+        warn!(username = %user.username, "score submission rate limit exceeded");
+        return (StatusCode::TOO_MANY_REQUESTS, "error: no").into_response();
+    }
+
+    let count_300: i64 = parts[3].parse().unwrap_or(-1);
+    let count_100: i64 = parts[4].parse().unwrap_or(-1);
+    let count_50: i64 = parts[5].parse().unwrap_or(-1);
+    let count_geki: i64 = parts[6].parse().unwrap_or(-1);
+    let count_katu: i64 = parts[7].parse().unwrap_or(-1);
+    let count_miss: i64 = parts[8].parse().unwrap_or(-1);
+    let score: i64 = parts[9].parse().unwrap_or(-1);
+    let max_combo: i64 = parts[10].parse().unwrap_or(-1);
     let perfect = parts[11].eq_ignore_ascii_case("true") || parts[11] == "1";
     let grade = parts[12].trim().to_string();
     let mods: i64 = parts[13].parse().unwrap_or(0);
     let passed = !quit_flag && (parts[14].eq_ignore_ascii_case("true") || parts[14] == "1");
     let mode: i64 = parts[15].parse::<i64>().unwrap_or(0).clamp(0, 3);
 
+    if let Err(reason) = validate_score_sanity(
+        &beatmap_md5,
+        score,
+        max_combo,
+        count_300,
+        count_100,
+        count_50,
+        count_miss,
+        count_katu,
+        count_geki,
+        mods as u32,
+        &grade,
+        passed,
+    ) {
+        warn!(username = %user.username, reason, "rejected invalid score submission");
+        return (StatusCode::BAD_REQUEST, "error: no").into_response();
+    }
+
+    if state
+        .db
+        .has_recent_duplicate_score(user.id, &beatmap_md5, score, max_combo, mods)
+        .await
+        .unwrap_or(false)
+    {
+        warn!(username = %user.username, "rejected duplicate score submission");
+        return (StatusCode::OK, "error: no").into_response();
+    }
+
     let accuracy = compute_accuracy(mode, count_300, count_100, count_50, count_miss, count_katu, count_geki);
 
     let cached_map = beatmap_cache::ensure_beatmap(&state, &beatmap_md5).await;
-    let (beatmap_id, set_id, leaderboard_ranked, awards_pp, osu_path) = match cached_map {
-        Some((b, path)) => (
-            b.id,
-            b.set_id,
-            matches!(b.status, 2..=5),
-            matches!(b.status, 2 | 3),
-            path,
-        ),
-        None => (0, 0, false, false, None),
-    };
+    let (beatmap_id, set_id, map_max_combo, mut leaderboard_ranked, mut awards_pp, osu_path) =
+        match cached_map {
+            Some((b, path)) => (
+                b.id,
+                b.set_id,
+                b.max_combo,
+                matches!(b.status, 2..=5),
+                matches!(b.status, 2 | 3),
+                path,
+            ),
+            None => (0, 0, 0, false, false, None),
+        };
+
+    if map_max_combo > 0 && max_combo > map_max_combo + 5 {
+        warn!(
+            username = %user.username,
+            max_combo,
+            map_max_combo,
+            "rejected score exceeding beatmap max combo"
+        );
+        return (StatusCode::BAD_REQUEST, "error: no").into_response();
+    }
+
+    if has_unranked_mods(mods as u32) {
+        leaderboard_ranked = false;
+        awards_pp = false;
+    }
+
+    if passed && leaderboard_ranked && replay_bytes.as_ref().is_none_or(|b| b.len() < 10) {
+        warn!(username = %user.username, "rejected ranked score without valid replay frames");
+        return (StatusCode::BAD_REQUEST, "error: no").into_response();
+    }
 
     let pp = if passed && awards_pp {
         match osu_path {
@@ -655,4 +710,97 @@ fn format_direct_set_line(set: &beatmap_cache::DirectBeatmapSet, include_diffs: 
 
 fn sanitize_direct_field(s: &str) -> String {
     s.replace('|', " ").replace(['\r', '\n'], " ")
+}
+
+const MOD_EZ: u32 = 1 << 1;
+const MOD_NF: u32 = 1 << 0;
+const MOD_HR: u32 = 1 << 4;
+const MOD_SD: u32 = 1 << 5;
+const MOD_DT: u32 = 1 << 6;
+const MOD_RELAX: u32 = 1 << 7;
+const MOD_HT: u32 = 1 << 8;
+const MOD_AUTOPLAY: u32 = 1 << 11;
+const MOD_AUTOPILOT: u32 = 1 << 13;
+const MOD_PF: u32 = 1 << 14;
+const MOD_CINEMA: u32 = 1 << 22;
+const MOD_TARGET: u32 = 1 << 23;
+const MOD_SCOREV2: u32 = 1 << 29;
+
+fn has_unranked_mods(mods: u32) -> bool {
+    (mods & (MOD_RELAX | MOD_AUTOPILOT | MOD_TARGET | MOD_SCOREV2)) != 0
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_score_sanity(
+    beatmap_md5: &str,
+    score: i64,
+    max_combo: i64,
+    c300: i64,
+    c100: i64,
+    c50: i64,
+    cmiss: i64,
+    ckatu: i64,
+    cgeki: i64,
+    mods: u32,
+    grade: &str,
+    passed: bool,
+) -> Result<(), &'static str> {
+    if beatmap_md5.len() != 32 || !beatmap_md5.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("invalid beatmap md5");
+    }
+
+    if (mods & (MOD_AUTOPLAY | MOD_CINEMA)) != 0 {
+        return Err("prohibited replay/autoplay mods");
+    }
+
+    if (mods & (MOD_EZ | MOD_HR)) == (MOD_EZ | MOD_HR)
+        || (mods & (MOD_DT | MOD_HT)) == (MOD_DT | MOD_HT)
+        || ((mods & MOD_NF) != 0 && (mods & (MOD_SD | MOD_PF)) != 0)
+    {
+        return Err("impossible mod combination");
+    }
+
+    if !(0..=2_000_000_000).contains(&score) || max_combo < 0 {
+        return Err("out-of-range score or combo");
+    }
+
+    if [c300, c100, c50, cmiss, ckatu, cgeki].iter().any(|&v| v < 0) {
+        return Err("negative hit counts");
+    }
+
+    if !matches!(
+        grade,
+        "XH" | "X" | "SH" | "S" | "A" | "B" | "C" | "D" | "F"
+    ) {
+        return Err("invalid grade");
+    }
+
+    if passed {
+        if grade == "F" {
+            return Err("passed score cannot have grade F");
+        }
+        if c300 + c100 + c50 + cmiss <= 0 {
+            return Err("passed score has zero objects");
+        }
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn anti_cheat_rejects_prohibited_and_invalid_scores() {
+        let md5 = "233f55099932d0696a3ef192041bc30d";
+        assert!(validate_score_sanity(md5, 500_000, 200, 150, 10, 0, 1, 5, 20, 8 | 16, "S", true).is_ok());
+        assert!(validate_score_sanity(md5, 500_000, 200, 150, 10, 0, 1, 5, 20, MOD_AUTOPLAY, "X", true).is_err());
+        assert!(validate_score_sanity(md5, 500_000, 200, 150, 10, 0, 1, 5, 20, MOD_EZ | MOD_HR, "S", true).is_err());
+        assert!(validate_score_sanity(md5, -1, 200, 150, 10, 0, 1, 5, 20, 0, "S", true).is_err());
+        assert!(validate_score_sanity(md5, 500_000, 200, 0, 0, 0, 0, 0, 0, 0, "S", true).is_err());
+        assert!(has_unranked_mods(MOD_RELAX));
+        assert!(has_unranked_mods(MOD_SCOREV2));
+        assert!(!has_unranked_mods(8 | 16));
+    }
 }

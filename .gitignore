@@ -1,5 +1,6 @@
 /target
 /data
+/backups
 /config.toml
 *.db
 *.db-wal

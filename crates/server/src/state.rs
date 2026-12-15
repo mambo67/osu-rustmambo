@@ -96,6 +96,32 @@ pub struct CachedDirectSearch {
     pub body: String,
 }
 
+/// Web UI bearer session with expiration timestamp.
+#[derive(Debug, Clone, Copy)]
+pub struct WebSession {
+    pub user_id: i64,
+    pub expires_at: std::time::Instant,
+}
+
+fn check_sliding_window(
+    deque: &mut VecDeque<std::time::Instant>,
+    max_calls: usize,
+    window: std::time::Duration,
+) -> bool {
+    let now = std::time::Instant::now();
+    while deque
+        .front()
+        .is_some_and(|t| now.duration_since(*t) > window)
+    {
+        deque.pop_front();
+    }
+    if deque.len() >= max_calls {
+        return false;
+    }
+    deque.push_back(now);
+    true
+}
+
 /// Shared application state passed to all Axum handlers.
 #[derive(Clone)]
 pub struct AppState {
@@ -106,12 +132,16 @@ pub struct AppState {
     pub sessions: Arc<DashMap<String, BanchoSession>>,
     /// Reverse lookup from `user_id` to active `osu-token`.
     pub user_tokens: Arc<DashMap<i32, String>>,
-    /// Active Web UI bearer tokens mapped to `user_id`.
-    pub web_tokens: Arc<DashMap<String, i64>>,
+    /// Active Web UI bearer tokens mapped to `WebSession` (with 24h TTL).
+    pub web_tokens: Arc<DashMap<String, WebSession>>,
     /// Sliding-window timestamps per user ID for mirror/osu!direct rate limiting.
     pub mirror_rate_limits: Arc<DashMap<i64, VecDeque<std::time::Instant>>>,
-    /// Global sliding-window timestamps for unauthenticated/shared mirror calls.
+    /// Global sliding-window timestamps for shared mirror calls.
     pub mirror_global_window: Arc<Mutex<VecDeque<std::time::Instant>>>,
+    /// Sliding-window timestamps per client IP/key for Web auth endpoints.
+    pub auth_rate_limits: Arc<DashMap<String, VecDeque<std::time::Instant>>>,
+    /// Sliding-window timestamps per user ID for score submissions.
+    pub score_rate_limits: Arc<DashMap<i64, VecDeque<std::time::Instant>>>,
     /// Short-lived cache for osu!direct search results.
     pub direct_search_cache: Arc<DashMap<String, CachedDirectSearch>>,
 }
@@ -136,42 +166,64 @@ impl AppState {
             web_tokens: Arc::new(DashMap::new()),
             mirror_rate_limits: Arc::new(DashMap::new()),
             mirror_global_window: Arc::new(Mutex::new(VecDeque::new())),
+            auth_rate_limits: Arc::new(DashMap::new()),
+            score_rate_limits: Arc::new(DashMap::new()),
             direct_search_cache: Arc::new(DashMap::new()),
         }
+    }
+
+    /// Creates a new 24-hour web session token for `user_id`.
+    pub fn create_web_session(&self, user_id: i64) -> String {
+        let token = uuid::Uuid::new_v4().to_string();
+        let session = WebSession {
+            user_id,
+            expires_at: std::time::Instant::now() + std::time::Duration::from_secs(24 * 60 * 60),
+        };
+        self.web_tokens.insert(token.clone(), session);
+        token
+    }
+
+    /// Resolves a bearer token if present and not expired; removes expired tokens.
+    pub fn resolve_web_session(&self, token: &str) -> Option<i64> {
+        let now = std::time::Instant::now();
+        if let Some(entry) = self.web_tokens.get(token) {
+            if entry.expires_at > now {
+                return Some(entry.user_id);
+            }
+        }
+        self.web_tokens.remove(token);
+        None
     }
 
     /// Checks a per-user sliding-window rate limit (20 requests / 60s) and global cap (60 / 60s)
     /// to protect upstream beatmap mirrors from abuse.
     pub async fn allow_mirror_request(&self, user_id: i64) -> bool {
-        let now = std::time::Instant::now();
         let window = std::time::Duration::from_secs(60);
-
         {
             let mut global = self.mirror_global_window.lock().await;
-            while global
-                .front()
-                .is_some_and(|t| now.duration_since(*t) > window)
-            {
-                global.pop_front();
-            }
-            if global.len() >= 60 {
+            if !check_sliding_window(&mut global, 60, window) {
                 return false;
             }
-            global.push_back(now);
         }
-
         let mut entry = self.mirror_rate_limits.entry(user_id).or_default();
-        while entry
-            .front()
-            .is_some_and(|t| now.duration_since(*t) > window)
-        {
-            entry.pop_front();
-        }
-        if entry.len() >= 20 {
-            return false;
-        }
-        entry.push_back(now);
-        true
+        check_sliding_window(&mut entry, 20, window)
+    }
+
+    /// Checks a per-client rate limit (10 attempts / 60s) for login/register endpoints.
+    pub fn allow_auth_request(&self, client_key: &str) -> bool {
+        let window = std::time::Duration::from_secs(60);
+        let mut entry = self
+            .auth_rate_limits
+            .entry(client_key.to_string())
+            .or_default();
+        check_sliding_window(&mut entry, 10, window)
+    }
+
+    /// Checks a per-user rate limit (12 submissions / 60s) for score submission.
+    pub fn allow_score_submit(&self, user_id: i64) -> bool {
+        let window = std::time::Duration::from_secs(60);
+        let mut entry = self.score_rate_limits.entry(user_id).or_default();
+        check_sliding_window(&mut entry, 12, window)
     }
 
     /// Enqueues serialized packets for every online session except `exclude_user_id`.

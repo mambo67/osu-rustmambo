@@ -1,0 +1,14 @@
+[Unit]
+Description=Cloudflare Tunnel for osu!RustMambo
+After=network-online.target osu-rustmambo.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=YOUR_USER
+ExecStart=/usr/local/bin/cloudflared tunnel --no-autoupdate run --token-file /home/YOUR_USER/.config/cloudflared/tunnel.token
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

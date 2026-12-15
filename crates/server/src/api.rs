@@ -8,7 +8,6 @@ use osu_aio_core::{
     is_admin_or_owner, is_owner, privileges_for_role, role_from_privileges, CoreError, UserRecord,
 };
 use serde::{Deserialize, Serialize};
-use uuid::Uuid;
 
 use crate::state::AppState;
 
@@ -21,7 +20,21 @@ fn json_error(status: StatusCode, msg: impl Into<String>) -> Response {
     (status, Json(ApiError { error: msg.into() })).into_response()
 }
 
-fn serialize_user(user: &UserRecord) -> serde_json::Value {
+/// Public user projection (never exposes `email`).
+fn serialize_public_user(user: &UserRecord) -> serde_json::Value {
+    serde_json::json!({
+        "id": user.id,
+        "username": user.username,
+        "safe_name": user.safe_name,
+        "privileges": user.privileges,
+        "role": role_from_privileges(user.privileges),
+        "country": user.country,
+        "created_at": user.created_at,
+    })
+}
+
+/// Private user projection for authenticated self/staff responses only.
+fn serialize_private_user(user: &UserRecord) -> serde_json::Value {
     serde_json::json!({
         "id": user.id,
         "username": user.username,
@@ -32,6 +45,22 @@ fn serialize_user(user: &UserRecord) -> serde_json::Value {
         "country": user.country,
         "created_at": user.created_at,
     })
+}
+
+fn extract_client_key(headers: &HeaderMap) -> String {
+    if let Some(ip) = headers.get("cf-connecting-ip").and_then(|v| v.to_str().ok()) {
+        return ip.trim().to_string();
+    }
+    if let Some(fwd) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
+        if let Some(first) = fwd.split(',').next() {
+            return first.trim().to_string();
+        }
+    }
+    "local".to_string()
+}
+
+fn is_valid_md5(s: &str) -> bool {
+    s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 fn extract_bearer_token(headers: &HeaderMap) -> Option<&str> {
@@ -50,7 +79,7 @@ async fn authenticate_web_token(
     let Some(token) = extract_bearer_token(headers) else {
         return Err(json_error(StatusCode::UNAUTHORIZED, "missing bearer token"));
     };
-    let Some(user_id) = state.web_tokens.get(token).map(|r| *r.value()) else {
+    let Some(user_id) = state.resolve_web_session(token) else {
         return Err(json_error(StatusCode::UNAUTHORIZED, "invalid or expired session"));
     };
     match state.db.get_user_by_id(user_id).await {
@@ -187,7 +216,7 @@ pub async fn get_user(
         .unwrap_or_default();
 
     Json(serde_json::json!({
-        "user": serialize_user(&user),
+        "user": serialize_public_user(&user),
         "mode": mode,
         "stats": stats,
         "global_rank": global_rank,
@@ -214,25 +243,39 @@ fn default_country() -> String {
 /// `POST /api/auth/register`
 pub async fn register(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(req): Json<RegisterRequest>,
 ) -> Response {
+    let client_key = extract_client_key(&headers);
+    if !state.allow_auth_request(&client_key) {
+        return json_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many authentication attempts, please wait a minute",
+        );
+    }
+
     if !state.config.registration_enabled {
         return json_error(StatusCode::FORBIDDEN, "registration is currently disabled");
     }
 
     match state
         .db
-        .create_user(&req.username, &req.email, &req.password, &req.country)
+        .create_user(
+            &req.username,
+            &req.email,
+            &req.password,
+            &req.country,
+            state.config.auto_owner_first_user,
+        )
         .await
     {
         Ok(user) => {
-            let token = Uuid::new_v4().to_string();
-            state.web_tokens.insert(token.clone(), user.id);
+            let token = state.create_web_session(user.id);
             (
                 StatusCode::CREATED,
                 Json(serde_json::json!({
                     "token": token,
-                    "user": serialize_user(&user),
+                    "user": serialize_private_user(&user),
                     "message": "Account created! You can now log in with osu!stable."
                 })),
             )
@@ -253,15 +296,26 @@ pub struct LoginRequest {
 }
 
 /// `POST /api/auth/login`
-pub async fn login(State(state): State<AppState>, Json(req): Json<LoginRequest>) -> Response {
+pub async fn login(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<LoginRequest>,
+) -> Response {
+    let client_key = extract_client_key(&headers);
+    if !state.allow_auth_request(&client_key) {
+        return json_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many authentication attempts, please wait a minute",
+        );
+    }
+
     match state.db.authenticate_web(&req.username, &req.password).await {
         Ok(user) => {
-            let token = Uuid::new_v4().to_string();
-            state.web_tokens.insert(token.clone(), user.id);
+            let token = state.create_web_session(user.id);
             let stats = state.db.get_user_stats(user.id, 0).await.ok().flatten();
             Json(serde_json::json!({
                 "token": token,
-                "user": serialize_user(&user),
+                "user": serialize_private_user(&user),
                 "stats": stats,
             }))
             .into_response()
@@ -276,7 +330,7 @@ pub async fn login(State(state): State<AppState>, Json(req): Json<LoginRequest>)
 /// `GET /api/auth/me`
 pub async fn auth_me(State(state): State<AppState>, headers: HeaderMap) -> Response {
     match authenticate_web_token(&state, &headers).await {
-        Ok(user) => Json(serde_json::json!({ "user": serialize_user(&user) })).into_response(),
+        Ok(user) => Json(serde_json::json!({ "user": serialize_private_user(&user) })).into_response(),
         Err(err_res) => err_res,
     }
 }
@@ -313,6 +367,9 @@ pub async fn sync_beatmaps(
     }
 
     if let Some(md5) = q.md5.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if !is_valid_md5(md5) {
+            return json_error(StatusCode::BAD_REQUEST, "invalid beatmap md5 format");
+        }
         return match crate::beatmap_cache::fetch_and_store_beatmap_by_md5(&state, md5).await {
             Some((bm, _)) => Json(serde_json::json!({ "synced": 1, "beatmap": bm })).into_response(),
             None => json_error(StatusCode::NOT_FOUND, "beatmap not found on Bancho mirror"),
@@ -345,7 +402,7 @@ pub async fn admin_list_users(State(state): State<AppState>, headers: HeaderMap)
 
     match state.db.list_users(500).await {
         Ok(users) => {
-            let list: Vec<serde_json::Value> = users.iter().map(serialize_user).collect();
+            let list: Vec<serde_json::Value> = users.iter().map(serialize_private_user).collect();
             Json(list).into_response()
         }
         Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
@@ -364,9 +421,10 @@ pub async fn admin_update_user_role(
     Path(id): Path<i64>,
     Json(req): Json<UpdateRoleRequest>,
 ) -> Response {
-    if let Err(err_res) = require_staff(&state, &headers, true).await {
-        return err_res;
-    }
+    let actor = match require_staff(&state, &headers, true).await {
+        Ok(u) => u,
+        Err(err_res) => return err_res,
+    };
 
     let Some(new_privs) = privileges_for_role(&req.role) else {
         return json_error(
@@ -374,6 +432,24 @@ pub async fn admin_update_user_role(
             "invalid role (expected: owner, admin, mod, bat, supporter, player)",
         );
     };
+
+    if id == actor.id && !is_owner(new_privs) {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "owners cannot demote themselves",
+        );
+    }
+
+    if !is_owner(new_privs) {
+        if let Ok(Some(target)) = state.db.get_user_by_id(id).await {
+            if is_owner(target.privileges) && state.db.count_owners().await.unwrap_or(0) <= 1 {
+                return json_error(
+                    StatusCode::BAD_REQUEST,
+                    "cannot remove the last owner account",
+                );
+            }
+        }
+    }
 
     match state.db.update_user_privileges(id, new_privs).await {
         Ok(Some(updated)) => {
@@ -386,7 +462,7 @@ pub async fn admin_update_user_role(
                     session.privileges = new_privs as i32;
                 }
             }
-            Json(serde_json::json!({ "user": serialize_user(&updated) })).into_response()
+            Json(serde_json::json!({ "user": serialize_private_user(&updated) })).into_response()
         }
         Ok(None) => json_error(StatusCode::NOT_FOUND, "user not found"),
         Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
@@ -407,6 +483,10 @@ pub async fn admin_update_beatmap_status(
 ) -> Response {
     if let Err(err_res) = require_staff(&state, &headers, false).await {
         return err_res;
+    }
+
+    if !is_valid_md5(&md5) {
+        return json_error(StatusCode::BAD_REQUEST, "invalid beatmap md5 format");
     }
 
     if !matches!(req.status, 0 | 2 | 3 | 4 | 5) {

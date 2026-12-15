@@ -19,6 +19,8 @@ osu!RustMambo/
 │   ├── bancho-protocol/     # Binary packet reader/writer & Bancho packet codec
 │   ├── core/                # Config, Auth, Rijndael-256, SQLite (sqlx + migrations), rosu-pp
 │   └── server/              # Axum entrypoint, Bancho, /web/*, beatmap cache, /api/*, rust-embed
+├── deploy/                  # systemd unit templates for server and cloudflared
+├── scripts/                 # Online SQLite WAL backup and healthcheck scripts
 └── frontend/                # React + TypeScript + Vite SPA (built into frontend/dist/)
 ```
 
@@ -57,13 +59,23 @@ Open the Web UI (Leaderboards, Profiles, Registration/Login, Owner Panel) at `ht
 
 ## Connecting osu!stable
 
-1. Register an account via the Web UI (the first registered player automatically receives the **Owner** role).
+1. Register an account via the Web UI, then promote your account to **Owner** safely via CLI:
+   ```bash
+   cargo run --release --bin osu-aio-server -- --promote-owner YourUsername
+   ```
+   *(Or set `owner_username = "YourUsername"` in `config.toml`.)*
 2. Launch `osu!.exe` with the `-devserver` flag pointing to your server host:
    ```text
    osu!.exe -devserver localhost:8080
    ```
    *(Or `-devserver osu.example.com` when routed through Cloudflare Tunnel.)*
 3. Log in with your registered username and password.
+
+## Security, Backup & Monitoring
+
+- **Security & Anti-Cheat:** Public user endpoints strip private emails, auth endpoints (`/api/auth/login`, `/api/auth/register`) and mirror requests are rate-limited, Web bearer sessions expire after 24h, CORS restricts browser origins to `localhost` and your configured `domain`, Owners cannot demote themselves or remove the last Owner, and score submission filters prohibited/unranked mods (`Autoplay`, `Cinema`, `Relax`, `Autopilot`, `ScoreV2`), validates combo/hit/grade sanity, checks duplicate plays, and requires `.osr` replay frames for passed ranked scores.
+- **SQLite WAL Backup:** Run `./scripts/backup.sh` (or schedule via `cron`) to create a live consistent SQLite backup + `.osr` replay archive with 14-day retention.
+- **Healthcheck & systemd:** Use `./scripts/healthcheck.sh` for uptime checks and `deploy/*.service` as templates for running under `systemd`.
 
 ## In-Game Commands
 
