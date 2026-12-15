@@ -283,8 +283,8 @@ tbody tr:hover {
   background: rgba(255, 255, 255, 0.025);
 }
 
-.row-unranked {
-  opacity: 0.82;
+.row-unranked td {
+  color: var(--muted);
 }
 
 .player-cell {
@@ -806,6 +806,26 @@ select:focus,
   background: rgba(255, 95, 109, 0.14);
   border: 1px solid rgba(255, 95, 109, 0.4);
   color: var(--err);
+}
+
+.msg.info {
+  background: rgba(96, 165, 250, 0.12);
+  border: 1px solid rgba(96, 165, 250, 0.38);
+  color: #93c5fd;
+}
+
+.partial-warning {
+  margin-top: 12px;
+}
+
+.partial-warning ul {
+  margin: 6px 0 0;
+  padding-left: 18px;
+}
+
+select:disabled {
+  opacity: 0.6;
+  cursor: wait;
 }
 
 code {

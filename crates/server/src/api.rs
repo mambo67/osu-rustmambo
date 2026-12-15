@@ -140,6 +140,12 @@ async fn require_staff(
     Ok(user)
 }
 
+/// Fallback for unknown `/api/*` routes. Keeps the SPA fallback from masking
+/// API mistakes with an HTML 200 response.
+pub async fn not_found() -> Response {
+    json_error(StatusCode::NOT_FOUND, "API route not found")
+}
+
 /// `GET /api/health`
 pub async fn health(State(state): State<AppState>) -> impl IntoResponse {
     Json(serde_json::json!({

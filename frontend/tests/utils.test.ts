@@ -9,6 +9,7 @@ import {
   getVerificationMeta,
   hasRankedActivity,
   MODES,
+  UNKNOWN_MOD_LABEL,
 } from "../src/utils.ts";
 
 test("leaderboard displays -- accuracy and Unranked for users with zero eligible scores", () => {
@@ -27,6 +28,69 @@ test("mode tabs clearly mark non-standard modes as Beta/Experimental", () => {
     const m = MODES.find((item) => item.id === modeId);
     assert.equal(m?.experimental, true);
   }
+});
+
+test("formats every known osu!stable mod bit individually", () => {
+  const cases: Array<[number, string]> = [
+    [1 << 0, "+NF"],
+    [1 << 1, "+EZ"],
+    [1 << 2, "+TD"],
+    [1 << 3, "+HD"],
+    [1 << 4, "+HR"],
+    [1 << 5, "+SD"],
+    [1 << 6, "+DT"],
+    [1 << 7, "+RX"],
+    [1 << 8, "+HT"],
+    [1 << 9, "+NC"],
+    [1 << 10, "+FL"],
+    [1 << 11, "+AT"],
+    [1 << 12, "+SO"],
+    [1 << 13, "+AP"],
+    [1 << 14, "+PF"],
+    [1 << 15, "+4K"],
+    [1 << 16, "+5K"],
+    [1 << 17, "+6K"],
+    [1 << 18, "+7K"],
+    [1 << 19, "+8K"],
+    [1 << 20, "+FI"],
+    [1 << 21, "+RD"],
+    [1 << 22, "+CN"],
+    [1 << 23, "+TG"],
+    [1 << 24, "+9K"],
+    [1 << 25, "+CO"],
+    [1 << 26, "+1K"],
+    [1 << 27, "+3K"],
+    [1 << 28, "+2K"],
+    [1 << 29, "+V2"],
+    [1 << 30, "+MR"],
+  ];
+
+  for (const [mods, expected] of cases) {
+    assert.equal(formatMods(mods), expected, `mod bit ${mods}`);
+  }
+});
+
+test("decodes mod combinations, Nightcore replacement, and mania key modes", () => {
+  assert.equal(formatMods(0), "NM");
+  assert.equal(formatMods(1 << 3 | (1 << 4)), "+HDHR");
+  assert.equal(formatMods((1 << 3) | (1 << 4) | (1 << 6)), "+HDHRDT");
+  assert.equal(formatMods((1 << 9) | (1 << 6)), "+NC");
+  assert.equal(formatMods((1 << 9) | (1 << 3)), "+HDNC");
+  assert.equal(formatMods((1 << 15) | (1 << 3)), "+HD4K");
+  assert.equal(formatMods((1 << 19) | (1 << 14) | (1 << 29)), "+PF8KV2");
+  assert.equal(formatMods((1 << 20) | (1 << 21) | (1 << 22)), "+FIRDCN");
+  assert.equal(formatMods((1 << 23) | (1 << 25) | (1 << 30)), "+TGCOMR");
+});
+
+test("never reports NM for unsupported bits and marks them explicitly", () => {
+  assert.equal(formatMods(0x80000000), `+${UNKNOWN_MOD_LABEL}`);
+  assert.equal(
+    formatMods((1 << 3) | 0x80000000),
+    `+HD${UNKNOWN_MOD_LABEL}`,
+  );
+  // Signed 32-bit values arriving from the API are interpreted as unsigned.
+  assert.equal(formatMods(-2147483648), `+${UNKNOWN_MOD_LABEL}`);
+  assert.equal(formatMods(Number.NaN), "NM");
 });
 
 test("formats osu!stable mod bitmasks and verification tiers accurately", () => {

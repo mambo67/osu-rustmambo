@@ -1,4 +1,11 @@
-import type { AuthUser, BeatmapRow, RoleName } from "../types";
+import { adminStatusMessageClass } from "../admin";
+import type {
+  AdminBusy,
+  AdminStatus,
+  AuthUser,
+  BeatmapRow,
+  RoleName,
+} from "../types";
 import { CountryChip, RoleBadge } from "./Badges";
 
 const ROLES: RoleName[] = ["owner", "admin", "mod", "bat", "supporter", "player"];
@@ -15,7 +22,8 @@ interface StaffPanelProps {
   isOwner: boolean;
   adminUsers: AuthUser[];
   beatmaps: BeatmapRow[];
-  adminMsg: string | null;
+  adminStatus: AdminStatus | null;
+  adminBusy: AdminBusy;
   onRoleChange: (userId: number, role: RoleName) => void;
   onBeatmapStatusChange: (md5: string, status: number) => void;
   onSyncAllBeatmaps: () => void;
@@ -25,13 +33,16 @@ export function StaffPanel({
   isOwner,
   adminUsers,
   beatmaps,
-  adminMsg,
+  adminStatus,
+  adminBusy,
   onRoleChange,
   onBeatmapStatusChange,
   onSyncAllBeatmaps,
 }: StaffPanelProps) {
+  const busy = adminBusy !== null;
+
   return (
-    <section className="card">
+    <section className="card" aria-busy={busy}>
       <div className="header" style={{ marginBottom: 12 }}>
         <div>
           <h2 style={{ margin: 0, fontSize: 18 }}>
@@ -41,14 +52,23 @@ export function StaffPanel({
             Manage player roles, beatmap ranked statuses, and Bancho sync
           </div>
         </div>
-        <button type="button" className="btn primary" onClick={onSyncAllBeatmaps}>
-          Sync Beatmaps
+        <button
+          type="button"
+          className="btn primary"
+          onClick={onSyncAllBeatmaps}
+          disabled={busy}
+        >
+          {adminBusy === "sync" ? "Syncing..." : "Sync Beatmaps"}
         </button>
       </div>
 
-      {adminMsg && (
-        <div className="msg ok" style={{ marginBottom: 12 }}>
-          {adminMsg}
+      {adminStatus && (
+        <div
+          className={adminStatusMessageClass(adminStatus)}
+          style={{ marginBottom: 12 }}
+          role={adminStatus.tone === "error" ? "alert" : "status"}
+        >
+          {adminStatus.text}
         </div>
       )}
 
@@ -75,6 +95,7 @@ export function StaffPanel({
                     <select
                       aria-label={`Role for ${u.username}`}
                       value={u.role}
+                      disabled={busy}
                       onChange={(e) => onRoleChange(u.id, e.target.value as RoleName)}
                     >
                       {ROLES.map((r) => (
@@ -117,6 +138,7 @@ export function StaffPanel({
                     <select
                       aria-label={`Status for ${b.title}`}
                       value={b.status}
+                      disabled={busy}
                       onChange={(e) =>
                         onBeatmapStatusChange(b.md5, Number(e.target.value))
                       }

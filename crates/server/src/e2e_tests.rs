@@ -834,3 +834,67 @@ async fn stress_concurrent_login_score_submit_and_owner_role_updates() {
         "at least 1 Owner must survive concurrent demotions"
     );
 }
+
+#[tokio::test]
+async fn api_unknown_routes_return_json_404_without_breaking_spa_fallback() {
+    let env = spawn_test_server("api_fallback").await;
+    let client = reqwest::Client::new();
+
+    // Unknown API routes must be structured JSON 404s, never the SPA HTML fallback.
+    for path in ["/api/does-not-exist", "/api"] {
+        let res = client
+            .get(format!("{}{}", env.base_url, path))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), reqwest::StatusCode::NOT_FOUND, "{path}");
+        let content_type = res
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_string();
+        assert!(
+            content_type.starts_with("application/json"),
+            "expected JSON 404 for {path}, got {content_type}"
+        );
+        let body: Value = res.json().await.unwrap();
+        assert!(body.get("error").and_then(Value::as_str).is_some());
+    }
+
+    // Registered API routes remain JSON and keep their existing shape.
+    let res = client
+        .get(format!("{}/api/scores/recent?limit=1", env.base_url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), reqwest::StatusCode::OK);
+    assert!(res
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .starts_with("application/json"));
+    let body: Value = res.json().await.unwrap();
+    assert!(body.is_array());
+
+    // Normal client-side routes still receive the embedded SPA document.
+    let res = client
+        .get(format!("{}/leaderboard/client-route", env.base_url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), reqwest::StatusCode::OK);
+    let content_type = res
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .to_string();
+    assert!(
+        content_type.starts_with("text/html"),
+        "expected SPA HTML fallback, got {content_type}"
+    );
+    let body = res.text().await.unwrap();
+    assert!(body.contains("/assets/"));
+}

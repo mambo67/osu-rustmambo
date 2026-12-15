@@ -161,7 +161,8 @@ fn build_router(state: AppState) -> Router {
         .route(
             "/admin/beatmaps/{md5}/status",
             patch(api::admin_update_beatmap_status),
-        );
+        )
+        .fallback(api::not_found);
 
     let osu_web_routes = Router::new()
         .route("/osu-getfriends.php", get(web_osu::get_friends))

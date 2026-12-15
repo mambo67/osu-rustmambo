@@ -30,7 +30,7 @@ export function ProfileView({
 }: ProfileViewProps) {
   const activeMode = MODES.find((m) => m.id === mode) ?? MODES[0];
 
-  if (loading && !profile) {
+  if (!error && (loading || !profile)) {
     return (
       <section className="card">
         <div className="skeleton skeleton-title" />
@@ -103,10 +103,17 @@ export function ProfileView({
         </button>
       </div>
 
-      <div className="tabs" style={{ marginTop: 14 }}>
+      <div
+        className="tabs"
+        style={{ marginTop: 14 }}
+        role="tablist"
+        aria-label="Profile game mode selector"
+      >
         {MODES.map((m) => (
           <button
             type="button"
+            role="tab"
+            aria-selected={mode === m.id}
             key={m.id}
             className={`btn ${mode === m.id ? "active" : ""}`}
             onClick={() => onModeChange(m.id)}
