@@ -269,7 +269,8 @@ mod tests {
     fn roundtrip_cbc_score_payload() {
         let key = *b"osu!-scoreburgr---------20250101";
         let iv = [0x42u8; 32];
-        let payload = b"deadbeef0123456789abcdef01234567:peppy:chk:100:5:1:20:2:0:50000:120:True:S:24:True:0";
+        let payload =
+            b"deadbeef0123456789abcdef01234567:peppy:chk:100:5:1:20:2:0:50000:120:True:S:24:True:0";
         let cipher = encrypt_cbc_pkcs7(payload, &key, &iv);
         let plain = decrypt_cbc_pkcs7(&cipher, &key, &iv).unwrap();
         assert_eq!(plain, payload);

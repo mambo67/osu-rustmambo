@@ -153,14 +153,8 @@ pub struct UserStatsData {
 #[derive(Debug, Clone)]
 pub enum ClientPacket {
     ChangeAction(UserAction),
-    SendPublicMessage {
-        channel: String,
-        content: String,
-    },
-    SendPrivateMessage {
-        target: String,
-        content: String,
-    },
+    SendPublicMessage { channel: String, content: String },
+    SendPrivateMessage { target: String, content: String },
     Logout,
     RequestStatusUpdate,
     Pong,
@@ -169,10 +163,7 @@ pub enum ClientPacket {
     UserStatsRequest(Vec<i32>),
     UserPresenceRequest(Vec<i32>),
     UserPresenceRequestAll,
-    Unknown {
-        id: u16,
-        len: usize,
-    },
+    Unknown { id: u16, len: usize },
 }
 
 /// Decodes all framed packets contained in a client Bancho HTTP request body.
@@ -297,7 +288,13 @@ impl PacketWriter {
         self.write_packet(ServerPacketId::ChannelJoinSuccess, &p);
     }
 
-    pub fn write_send_message(&mut self, sender: &str, content: &str, target: &str, sender_id: i32) {
+    pub fn write_send_message(
+        &mut self,
+        sender: &str,
+        content: &str,
+        target: &str,
+        sender_id: i32,
+    ) {
         let mut p = BytesMut::with_capacity(sender.len() + content.len() + target.len() + 16);
         Self::put_string(&mut p, sender);
         Self::put_string(&mut p, content);
@@ -361,7 +358,10 @@ mod tests {
         let bytes = writer.finish();
 
         let mut reader = PacketReader::new(&bytes);
-        assert_eq!(reader.read_u16().unwrap(), ServerPacketId::SendMessage as u16);
+        assert_eq!(
+            reader.read_u16().unwrap(),
+            ServerPacketId::SendMessage as u16
+        );
         assert_eq!(reader.read_u8().unwrap(), 0);
         let len = reader.read_u32().unwrap() as usize;
         let payload = reader.read_bytes(len).unwrap();

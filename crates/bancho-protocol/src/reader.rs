@@ -68,9 +68,7 @@ impl<'a> PacketReader<'a> {
         loop {
             let byte = self.read_u8()?;
             let low = (byte & 0x7f) as usize;
-            result |= low
-                .checked_shl(shift)
-                .ok_or(ProtocolError::UlebOverflow)?;
+            result |= low.checked_shl(shift).ok_or(ProtocolError::UlebOverflow)?;
 
             if (byte & 0x80) == 0 {
                 return Ok(result);

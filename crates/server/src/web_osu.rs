@@ -252,7 +252,11 @@ pub async fn submit_score(
         }
     }
 
-    let user = match state.db.authenticate_bancho(username, pass_md5.trim()).await {
+    let user = match state
+        .db
+        .authenticate_bancho(username, pass_md5.trim())
+        .await
+    {
         Ok(u) => u,
         Err(_) => return (StatusCode::UNAUTHORIZED, "error: pass").into_response(),
     };
@@ -304,7 +308,9 @@ pub async fn submit_score(
         return (StatusCode::OK, "error: no").into_response();
     }
 
-    let accuracy = compute_accuracy(mode, count_300, count_100, count_50, count_miss, count_katu, count_geki);
+    let accuracy = compute_accuracy(
+        mode, count_300, count_100, count_50, count_miss, count_katu, count_geki,
+    );
 
     let cached_map = beatmap_cache::ensure_beatmap(&state, &beatmap_md5).await;
     let (beatmap_id, set_id, map_max_combo, mut leaderboard_ranked, mut awards_pp, osu_path) =
@@ -620,10 +626,7 @@ pub struct ReplayQuery {
 const MAX_REPLAY_BYTES: u64 = 10 * 1024 * 1024; // 10 MiB
 
 /// `/web/osu-getreplay.php` — serves saved `.osr` replay frames for a verified database score ID.
-pub async fn get_replay(
-    State(state): State<AppState>,
-    Query(q): Query<ReplayQuery>,
-) -> Response {
+pub async fn get_replay(State(state): State<AppState>, Query(q): Query<ReplayQuery>) -> Response {
     if let (Some(u), Some(h)) = (q.u.as_deref(), q.h.as_deref()) {
         if state.db.authenticate_bancho(u, h).await.is_err() {
             return (StatusCode::UNAUTHORIZED, "").into_response();
@@ -697,7 +700,13 @@ pub async fn osu_direct_search(
         return (StatusCode::UNAUTHORIZED, "").into_response();
     };
 
-    let cache_key = format!("{}|{}|{}|{}", q.r, q.m, q.p, q.q.trim().to_ascii_lowercase());
+    let cache_key = format!(
+        "{}|{}|{}|{}",
+        q.r,
+        q.m,
+        q.p,
+        q.q.trim().to_ascii_lowercase()
+    );
     let now = std::time::Instant::now();
     if let Some(cached) = state.direct_search_cache.get(&cache_key) {
         if cached.expires_at > now {
@@ -867,14 +876,14 @@ fn validate_score_sanity(
         return Err("out-of-range score or combo");
     }
 
-    if [c300, c100, c50, cmiss, ckatu, cgeki].iter().any(|&v| v < 0) {
+    if [c300, c100, c50, cmiss, ckatu, cgeki]
+        .iter()
+        .any(|&v| v < 0)
+    {
         return Err("negative hit counts");
     }
 
-    if !matches!(
-        grade,
-        "XH" | "X" | "SH" | "S" | "A" | "B" | "C" | "D" | "F"
-    ) {
+    if !matches!(grade, "XH" | "X" | "SH" | "S" | "A" | "B" | "C" | "D" | "F") {
         return Err("invalid grade");
     }
 
@@ -897,9 +906,40 @@ mod tests {
     #[test]
     fn anti_cheat_rejects_prohibited_and_invalid_scores() {
         let md5 = "233f55099932d0696a3ef192041bc30d";
-        assert!(validate_score_sanity(md5, 500_000, 200, 150, 10, 0, 1, 5, 20, 8 | 16, "S", true).is_ok());
-        assert!(validate_score_sanity(md5, 500_000, 200, 150, 10, 0, 1, 5, 20, MOD_AUTOPLAY, "X", true).is_err());
-        assert!(validate_score_sanity(md5, 500_000, 200, 150, 10, 0, 1, 5, 20, MOD_EZ | MOD_HR, "S", true).is_err());
+        assert!(
+            validate_score_sanity(md5, 500_000, 200, 150, 10, 0, 1, 5, 20, 8 | 16, "S", true)
+                .is_ok()
+        );
+        assert!(validate_score_sanity(
+            md5,
+            500_000,
+            200,
+            150,
+            10,
+            0,
+            1,
+            5,
+            20,
+            MOD_AUTOPLAY,
+            "X",
+            true
+        )
+        .is_err());
+        assert!(validate_score_sanity(
+            md5,
+            500_000,
+            200,
+            150,
+            10,
+            0,
+            1,
+            5,
+            20,
+            MOD_EZ | MOD_HR,
+            "S",
+            true
+        )
+        .is_err());
         assert!(validate_score_sanity(md5, -1, 200, 150, 10, 0, 1, 5, 20, 0, "S", true).is_err());
         assert!(validate_score_sanity(md5, 500_000, 200, 0, 0, 0, 0, 0, 0, 0, "S", true).is_err());
         assert!(has_unranked_mods(MOD_RELAX));

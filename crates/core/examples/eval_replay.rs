@@ -33,7 +33,9 @@ fn main() {
     };
 
     let verified = verify_replay_payload(&osr_bytes, &expected).expect("replay verify");
-    let total = f64::from(expected.count_300 + expected.count_100 + expected.count_50 + expected.count_miss);
+    let total = f64::from(
+        expected.count_300 + expected.count_100 + expected.count_50 + expected.count_miss,
+    );
     let acc = ((300.0 * f64::from(expected.count_300)
         + 100.0 * f64::from(expected.count_100)
         + 50.0 * f64::from(expected.count_50))

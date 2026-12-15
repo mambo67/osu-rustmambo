@@ -162,7 +162,10 @@ pub fn cached_osu_path(data_dir: &str, beatmap_id: i64) -> PathBuf {
 }
 
 /// Ensures beatmap metadata (in SQLite) and `.osu` file (on disk) are cached locally by MD5.
-pub async fn ensure_beatmap(state: &AppState, md5: &str) -> Option<(BeatmapRecord, Option<PathBuf>)> {
+pub async fn ensure_beatmap(
+    state: &AppState,
+    md5: &str,
+) -> Option<(BeatmapRecord, Option<PathBuf>)> {
     if md5.is_empty() {
         return None;
     }
@@ -310,7 +313,10 @@ pub async fn fetch_beatmapset_for_direct(
     md5: Option<&str>,
 ) -> Option<DirectBeatmapSet> {
     if let Some(sid) = set_id.filter(|&id| id > 0) {
-        for base in ["https://catboy.best/api/v2/s", "https://osu.direct/api/v2/s"] {
+        for base in [
+            "https://catboy.best/api/v2/s",
+            "https://osu.direct/api/v2/s",
+        ] {
             let url = format!("{base}/{sid}");
             if let Ok(resp) = state.http.get(&url).send().await {
                 if resp.status().is_success() {
@@ -323,7 +329,9 @@ pub async fn fetch_beatmapset_for_direct(
     }
 
     let resolved_set_id = if let Some(bid) = beatmap_id.filter(|&id| id > 0) {
-        ensure_beatmap_by_id(state, bid).await.map(|(b, _)| b.set_id)
+        ensure_beatmap_by_id(state, bid)
+            .await
+            .map(|(b, _)| b.set_id)
     } else if let Some(hash) = md5.map(str::trim).filter(|s| !s.is_empty()) {
         ensure_beatmap(state, hash).await.map(|(b, _)| b.set_id)
     } else {
@@ -331,7 +339,10 @@ pub async fn fetch_beatmapset_for_direct(
     };
 
     if let Some(sid) = resolved_set_id.filter(|&id| id > 0) {
-        for base in ["https://catboy.best/api/v2/s", "https://osu.direct/api/v2/s"] {
+        for base in [
+            "https://catboy.best/api/v2/s",
+            "https://osu.direct/api/v2/s",
+        ] {
             let url = format!("{base}/{sid}");
             if let Ok(resp) = state.http.get(&url).send().await {
                 if resp.status().is_success() {
@@ -379,7 +390,11 @@ fn build_beatmap_record(md5: &str, meta: MirrorBeatmapResponse) -> BeatmapRecord
         set_ref.map(|s| s.id).unwrap_or(0)
     };
 
-    let title = pick_non_empty(&meta.title, set_ref.map(|s| s.title.as_str()), "Unknown Title");
+    let title = pick_non_empty(
+        &meta.title,
+        set_ref.map(|s| s.title.as_str()),
+        "Unknown Title",
+    );
     let artist = pick_non_empty(
         &meta.artist,
         set_ref.map(|s| s.artist.as_str()),

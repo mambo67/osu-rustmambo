@@ -61,11 +61,7 @@ fn is_trusted_proxy(peer_ip: IpAddr, trusted_proxies: &[String]) -> bool {
 
 /// Resolves the real client IP for rate limiting:
 /// trusts `CF-Connecting-IP` / `X-Forwarded-For` ONLY when the TCP peer is a configured trusted proxy.
-fn extract_client_ip(
-    peer_ip: IpAddr,
-    headers: &HeaderMap,
-    trusted_proxies: &[String],
-) -> String {
+fn extract_client_ip(peer_ip: IpAddr, headers: &HeaderMap, trusted_proxies: &[String]) -> String {
     if is_trusted_proxy(peer_ip, trusted_proxies) {
         if let Some(ip) = headers
             .get("cf-connecting-ip")
@@ -109,7 +105,10 @@ async fn authenticate_web_token(
         return Err(json_error(StatusCode::UNAUTHORIZED, "missing bearer token"));
     };
     let Some(user_id) = state.resolve_web_session(token) else {
-        return Err(json_error(StatusCode::UNAUTHORIZED, "invalid or expired session"));
+        return Err(json_error(
+            StatusCode::UNAUTHORIZED,
+            "invalid or expired session",
+        ));
     };
     match state.db.get_user_by_id(user_id).await {
         Ok(Some(u)) if u.id != 1 => Ok(u),
@@ -254,10 +253,7 @@ pub async fn recent_scores(
 const MAX_PUBLIC_REPLAY_BYTES: u64 = 10 * 1024 * 1024;
 
 /// `GET /api/replays/{score_id}` — serves a playable `.osr` file for any score with a saved replay.
-pub async fn download_replay(
-    State(state): State<AppState>,
-    Path(score_id): Path<i64>,
-) -> Response {
+pub async fn download_replay(State(state): State<AppState>, Path(score_id): Path<i64>) -> Response {
     if score_id <= 0 {
         return json_error(StatusCode::BAD_REQUEST, "invalid score id");
     }
@@ -477,7 +473,11 @@ pub async fn login(
         );
     }
 
-    match state.db.authenticate_web(&req.username, &req.password).await {
+    match state
+        .db
+        .authenticate_web(&req.username, &req.password)
+        .await
+    {
         Ok(user) => {
             let token = state.create_web_session(user.id);
             let stats = state.db.get_user_stats(user.id, 0).await.ok().flatten();
@@ -498,7 +498,9 @@ pub async fn login(
 /// `GET /api/auth/me`
 pub async fn auth_me(State(state): State<AppState>, headers: HeaderMap) -> Response {
     match authenticate_web_token(&state, &headers).await {
-        Ok(user) => Json(serde_json::json!({ "user": serialize_private_user(&user) })).into_response(),
+        Ok(user) => {
+            Json(serde_json::json!({ "user": serialize_private_user(&user) })).into_response()
+        }
         Err(err_res) => err_res,
     }
 }
@@ -539,7 +541,9 @@ pub async fn sync_beatmaps(
             return json_error(StatusCode::BAD_REQUEST, "invalid beatmap md5 format");
         }
         return match crate::beatmap_cache::fetch_and_store_beatmap_by_md5(&state, md5).await {
-            Some((bm, _)) => Json(serde_json::json!({ "synced": 1, "beatmap": bm })).into_response(),
+            Some((bm, _)) => {
+                Json(serde_json::json!({ "synced": 1, "beatmap": bm })).into_response()
+            }
             None => json_error(StatusCode::NOT_FOUND, "beatmap not found on Bancho mirror"),
         };
     }
