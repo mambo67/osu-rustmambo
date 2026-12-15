@@ -1,113 +1,71 @@
-import { FormEvent, useEffect, useState } from "react";
+import { FormEvent, useCallback, useEffect, useState } from "react";
 
-type RoleName = "owner" | "admin" | "mod" | "bat" | "supporter" | "player";
+import { CountryChip, RoleBadge } from "./components/Badges";
+import { CommunityPanel } from "./components/CommunityPanel";
+import { ConnectGuideCard } from "./components/ConnectGuideCard";
+import { ProfileView } from "./components/ProfileView";
+import { ScoreCard } from "./components/ScoreCard";
+import { StaffPanel } from "./components/StaffPanel";
+import type {
+  AuthUser,
+  BeatmapRow,
+  LeaderboardRow,
+  OnlinePlayer,
+  RecentScoreActivity,
+  RoleName,
+  ServerStats,
+  UserProfile,
+} from "./types";
+import {
+  buildDevserverCommand,
+  formatEligibleAccuracy,
+  formatLeaderboardRank,
+  formatScoreNumber,
+  hasRankedActivity,
+  MODES,
+} from "./utils";
 
-interface AuthUser {
-  id: number;
-  username: string;
-  email: string;
-  country: string;
-  privileges: number;
-  role: RoleName;
-}
+type ViewTab = "overview" | "profile" | "connect";
 
-interface ServerStats {
-  server_name: string;
-  online_users: number;
-  registered_users: number;
-  total_scores: number;
-  total_beatmaps: number;
-  registration_enabled: boolean;
-}
-
-interface LeaderboardRow {
-  rank: number;
-  user_id: number;
-  username: string;
-  country: string;
-  role: RoleName;
-  pp: number;
-  accuracy: number;
-  playcount: number;
-}
-
-interface OnlinePlayer {
-  user_id: number;
-  username: string;
-  country: string;
-  role: RoleName;
-  info_text: string;
-  pp: number;
-}
-
-interface UserScoreEntry {
-  id: number;
-  beatmap_md5: string;
-  beatmap_title: string;
-  beatmap_version: string;
-  score: number;
-  max_combo: number;
-  mods: number;
-  grade: string;
-  accuracy: number;
-  pp: number;
-  created_at: string;
-}
-
-interface UserProfile {
-  user: AuthUser & { created_at: string };
-  global_rank: number;
-  online: boolean;
-  stats: {
-    pp: number;
-    accuracy: number;
-    playcount: number;
-    ranked_score: number;
-    total_score: number;
-  } | null;
-  top_scores: UserScoreEntry[];
-  recent_scores: UserScoreEntry[];
-}
-
-interface BeatmapRow {
-  id: number;
-  set_id: number;
-  md5: string;
-  title: string;
-  artist: string;
-  version: string;
-  status: number;
-  stars: number;
-}
-
-const MODES = [
-  { id: 0, label: "osu!" },
-  { id: 1, label: "osu!taiko" },
-  { id: 2, label: "osu!catch" },
-  { id: 3, label: "osu!mania" },
-];
-
-const ROLES: RoleName[] = ["owner", "admin", "mod", "bat", "supporter", "player"];
-
-const BEATMAP_STATUSES = [
-  { value: 0, label: "Pending" },
-  { value: 2, label: "Ranked" },
-  { value: 3, label: "Approved" },
-  { value: 4, label: "Qualified" },
-  { value: 5, label: "Loved" },
-];
-
-function RoleBadge({ role }: { role?: string }) {
-  if (!role || role === "player") return null;
-  return <span className={`role-badge role-${role}`}>{role}</span>;
+function readInitialRoute(): { tab: ViewTab; playerId: number | null } {
+  if (typeof window === "undefined") return { tab: "overview", playerId: null };
+  const params = new URLSearchParams(window.location.search);
+  const playerParam = params.get("player");
+  if (playerParam) {
+    const id = Number(playerParam);
+    if (Number.isInteger(id) && id > 0) {
+      return { tab: "profile", playerId: id };
+    }
+  }
+  if (params.get("view") === "connect") {
+    return { tab: "connect", playerId: null };
+  }
+  return { tab: "overview", playerId: null };
 }
 
 export default function App() {
+  const initialRoute = readInitialRoute();
+
+  const [activeView, setActiveView] = useState<ViewTab>(initialRoute.tab);
+  const [selectedPlayerId, setSelectedPlayerId] = useState<number | null>(
+    initialRoute.playerId,
+  );
+
   const [stats, setStats] = useState<ServerStats | null>(null);
+  const [serverOnline, setServerOnline] = useState<boolean | null>(null);
+  const [lastUpdated, setLastUpdated] = useState<string | null>(null);
   const [mode, setMode] = useState(0);
+
   const [leaderboard, setLeaderboard] = useState<LeaderboardRow[]>([]);
   const [online, setOnline] = useState<OnlinePlayer[]>([]);
+  const [recentActivity, setRecentActivity] = useState<RecentScoreActivity[]>([]);
+  const [loadingBoard, setLoadingBoard] = useState<boolean>(true);
+  const [refreshing, setRefreshing] = useState<boolean>(false);
+  const [boardError, setBoardError] = useState<string | null>(null);
+
   const [profile, setProfile] = useState<UserProfile | null>(null);
+  const [profileLoading, setProfileLoading] = useState<boolean>(false);
+  const [profileError, setProfileError] = useState<string | null>(null);
 
   const [token, setToken] = useState<string>(() => localStorage.getItem("osu_aio_token") || "");
   const [currentUser, setCurrentUser] = useState<AuthUser | null>(null);
@@ -117,6 +75,7 @@ export default function App() {
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [country, setCountry] = useState("TH");
+  const [authBusy, setAuthBusy] = useState(false);
   const [statusMsg, setStatusMsg] = useState<{ ok: boolean; text: string } | null>(null);
 
   const [adminUsers, setAdminUsers] = useState<AuthUser[]>([]);
@@ -125,23 +84,67 @@ export default function App() {
 
   const isStaff = currentUser?.role === "owner" || currentUser?.role === "admin";
   const isOwner = currentUser?.role === "owner";
+  const activeMode = MODES.find((m) => m.id === mode) ?? MODES[0];
 
-  async function refreshData(selectedMode: number) {
+  const devserverCmd = buildDevserverCommand(
+    stats?.domain,
+    typeof window !== "undefined" ? window.location.host : undefined,
+  );
+
+  function syncUrl(tab: ViewTab, playerId: number | null) {
+    if (typeof window === "undefined") return;
+    const url = new URL(window.location.href);
+    url.searchParams.delete("player");
+    url.searchParams.delete("view");
+    if (tab === "profile" && playerId) {
+      url.searchParams.set("player", String(playerId));
+    } else if (tab === "connect") {
+      url.searchParams.set("view", "connect");
+    }
+    window.history.pushState({}, "", url.toString());
+  }
+
+  const refreshData = useCallback(async (selectedMode: number, silent = false) => {
+    if (!silent) {
+      setRefreshing(true);
+    }
+    setBoardError(null);
     try {
-      const [sRes, lRes, oRes] = await Promise.all([
+      const [hRes, sRes, lRes, oRes, rRes] = await Promise.all([
+        fetch("/api/health"),
         fetch("/api/stats"),
         fetch(`/api/leaderboard?mode=${selectedMode}&limit=50`),
         fetch("/api/online"),
+        fetch("/api/scores/recent?limit=5"),
       ]);
-      if (sRes.ok) setStats(await sRes.json());
-      if (lRes.ok) setLeaderboard(await lRes.json());
-      if (oRes.ok) setOnline(await oRes.json());
-    } catch {
-      // Ignore transient network errors during dev startup.
-    }
-  }
 
-  async function loadMe(activeToken: string) {
+      setServerOnline(hRes.ok);
+      if (!sRes.ok || !lRes.ok || !oRes.ok) {
+        throw new Error(`API returned status ${sRes.status}/${lRes.status}/${oRes.status}`);
+      }
+
+      const [sJson, lJson, oJson, rJson] = await Promise.all([
+        sRes.json(),
+        lRes.json(),
+        oRes.json(),
+        rRes.ok ? rRes.json() : Promise.resolve([]),
+      ]);
+
+      setStats(sJson);
+      setLeaderboard(lJson);
+      setOnline(oJson);
+      setRecentActivity(rJson);
+      setLastUpdated(new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" }));
+    } catch (err) {
+      setServerOnline(false);
+      setBoardError(err instanceof Error ? err.message : "Unable to reach server API");
+    } finally {
+      setLoadingBoard(false);
+      setRefreshing(false);
+    }
+  }, []);
+
+  const loadMe = useCallback(async (activeToken: string) => {
     if (!activeToken) {
       setCurrentUser(null);
       return;
@@ -159,11 +162,11 @@ export default function App() {
         setCurrentUser(null);
       }
     } catch {
-      // Ignore transient error.
+      // Keep token on transient network outage
     }
-  }
+  }, []);
 
-  async function loadStaffData(activeToken: string) {
+  const loadStaffData = useCallback(async (activeToken: string) => {
     if (!activeToken) return;
     try {
       const [uRes, bRes] = await Promise.all([
@@ -175,31 +178,74 @@ export default function App() {
       if (uRes.ok) setAdminUsers(await uRes.json());
       if (bRes.ok) setBeatmaps(await bRes.json());
     } catch {
-      // Ignore transient error.
+      // Ignore transient staff panel error
     }
-  }
+  }, []);
 
-  async function openProfile(userId: number, selectedMode: number) {
+  const fetchProfile = useCallback(async (userId: number, selectedMode: number) => {
+    setProfileLoading(true);
+    setProfileError(null);
     try {
       const res = await fetch(`/api/users/${userId}?mode=${selectedMode}`);
-      if (res.ok) {
-        setProfile(await res.json());
+      if (!res.ok) {
+        const body = await res.json().catch(() => ({}));
+        throw new Error(body.error || `HTTP ${res.status}`);
       }
-    } catch {
-      // Ignore transient errors.
+      setProfile(await res.json());
+    } catch (err) {
+      setProfileError(err instanceof Error ? err.message : "Failed to load profile");
+    } finally {
+      setProfileLoading(false);
     }
+  }, []);
+
+  function openProfile(userId: number, selectedMode = mode) {
+    setSelectedPlayerId(userId);
+    setActiveView("profile");
+    syncUrl("profile", userId);
+    fetchProfile(userId, selectedMode);
+  }
+
+  function closeProfile() {
+    setActiveView("overview");
+    setSelectedPlayerId(null);
+    setProfile(null);
+    setProfileError(null);
+    syncUrl("overview", null);
   }
 
   useEffect(() => {
     refreshData(mode);
-    if (profile) {
-      openProfile(profile.user.id, mode);
+    if (selectedPlayerId) {
+      fetchProfile(selectedPlayerId, mode);
     }
-  }, [mode]);
+  }, [mode, selectedPlayerId, refreshData, fetchProfile]);
+
+  useEffect(() => {
+    const id = window.setInterval(() => {
+      if (document.visibilityState === "visible") {
+        refreshData(mode, true);
+      }
+    }, 30_000);
+    return () => window.clearInterval(id);
+  }, [mode, refreshData]);
+
+  useEffect(() => {
+    const onPopState = () => {
+      const r = readInitialRoute();
+      setActiveView(r.tab);
+      setSelectedPlayerId(r.playerId);
+      if (!r.playerId) {
+        setProfile(null);
+      }
+    };
+    window.addEventListener("popstate", onPopState);
+    return () => window.removeEventListener("popstate", onPopState);
+  }, []);
 
   useEffect(() => {
     loadMe(token);
-  }, [token]);
+  }, [token, loadMe]);
 
   useEffect(() => {
     if (isStaff && token) {
@@ -208,41 +254,48 @@ export default function App() {
       setAdminUsers([]);
       setBeatmaps([]);
     }
-  }, [isStaff, token]);
+  }, [isStaff, token, loadStaffData]);
 
   async function handleAuthSubmit(e: FormEvent) {
     e.preventDefault();
     setStatusMsg(null);
-    const endpoint = authTab === "register" ? "/api/auth/register" : "/api/auth/login";
-    const payload =
-      authTab === "register"
-        ? { username, email, password, country }
-        : { username, password };
+    setAuthBusy(true);
+    try {
+      const endpoint = authTab === "register" ? "/api/auth/register" : "/api/auth/login";
+      const payload =
+        authTab === "register"
+          ? { username, email, password, country }
+          : { username, password };
 
-    const res = await fetch(endpoint, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-    });
-    const data = await res.json();
-    if (!res.ok) {
-      setStatusMsg({ ok: false, text: data.error || "Authentication failed" });
-      return;
-    }
+      const res = await fetch(endpoint, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setStatusMsg({ ok: false, text: data.error || "Authentication failed" });
+        return;
+      }
 
-    if (data.token) {
-      localStorage.setItem("osu_aio_token", data.token);
-      setToken(data.token);
-      setCurrentUser(data.user);
+      if (data.token) {
+        localStorage.setItem("osu_aio_token", data.token);
+        setToken(data.token);
+        setCurrentUser(data.user);
+      }
+      setStatusMsg({
+        ok: true,
+        text: data.message || `Logged in as ${data.user?.username ?? username}`,
+      });
+      setUsername("");
+      setEmail("");
+      setPassword("");
+      refreshData(mode, true);
+    } catch {
+      setStatusMsg({ ok: false, text: "Network error while contacting authentication API" });
+    } finally {
+      setAuthBusy(false);
     }
-    setStatusMsg({
-      ok: true,
-      text: data.message || `Logged in as ${data.user?.username ?? username}`,
-    });
-    setUsername("");
-    setEmail("");
-    setPassword("");
-    refreshData(mode);
   }
 
   async function handleLogout() {
@@ -250,7 +303,7 @@ export default function App() {
       await fetch("/api/auth/logout", {
         method: "POST",
         headers: { Authorization: `Bearer ${token}` },
-      });
+      }).catch(() => {});
     }
     localStorage.removeItem("osu_aio_token");
     setToken("");
@@ -274,7 +327,7 @@ export default function App() {
       return;
     }
     setAdminMsg(`Updated ${data.user.username} to ${data.user.role.toUpperCase()}`);
-    await Promise.all([loadStaffData(token), refreshData(mode), loadMe(token)]);
+    await Promise.all([loadStaffData(token), refreshData(mode, true), loadMe(token)]);
   }
 
   async function handleBeatmapStatusChange(md5: string, status: number) {
@@ -313,270 +366,341 @@ export default function App() {
 
   return (
     <div className="container">
-      <header className="header">
+      <header className="topbar">
         <div className="brand">
-          <div className="logo">osu!</div>
+          <button
+            type="button"
+            className="logo logo-btn"
+            onClick={() => {
+              closeProfile();
+            }}
+            title="Go to homepage"
+          >
+            osu!
+          </button>
           <div>
-            <h1 style={{ margin: 0, fontSize: 22 }}>{stats?.server_name ?? "osu!RustMambo"}</h1>
+            <div className="brand-title-row">
+              <h1 style={{ margin: 0, fontSize: 22 }}>{stats?.server_name ?? "osu!RustMambo"}</h1>
+              <span
+                className={`health-pill ${
+                  serverOnline === null ? "pending" : serverOnline ? "online" : "offline"
+                }`}
+                title="Live HTTP API status (/api/health)"
+              >
+                <span className="health-dot" />
+                {serverOnline === null
+                  ? "Checking..."
+                  : serverOnline
+                    ? "Server Online"
+                    : "Server Offline"}
+              </span>
+            </div>
             <div className="muted">
-              All-in-One Rust osu!stable Server (Bancho + Score Submission + rosu-pp + SQLite)
+              All-in-One Rust osu!stable Community Portal &bull; Replay Simulation &amp; rosu-pp
             </div>
           </div>
         </div>
-        <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
-          {currentUser && (
-            <div className="muted" style={{ marginRight: 8 }}>
-              Signed in as <strong style={{ color: "var(--text)" }}>{currentUser.username}</strong>
-              <RoleBadge role={currentUser.role} />
-            </div>
-          )}
-          <button className="btn" onClick={() => refreshData(mode)}>
-            Refresh
+
+        <nav className="nav-actions" aria-label="Primary navigation">
+          <button
+            type="button"
+            className={`btn ${activeView === "overview" ? "active" : ""}`}
+            onClick={() => {
+              closeProfile();
+            }}
+          >
+            Leaderboard
+          </button>
+          <button
+            type="button"
+            className={`btn ${activeView === "connect" ? "active" : ""}`}
+            onClick={() => {
+              setActiveView("connect");
+              setSelectedPlayerId(null);
+              syncUrl("connect", null);
+            }}
+          >
+            How to Connect
           </button>
           {currentUser && (
-            <button className="btn" onClick={handleLogout}>
+            <button
+              type="button"
+              className={`btn ${
+                activeView === "profile" && selectedPlayerId === currentUser.id ? "active" : ""
+              }`}
+              onClick={() => openProfile(currentUser.id, mode)}
+            >
+              {currentUser.username}
+              <RoleBadge role={currentUser.role} />
+            </button>
+          )}
+          <button
+            type="button"
+            className="btn"
+            onClick={() => refreshData(mode)}
+            disabled={refreshing}
+          >
+            {refreshing ? "Refreshing..." : "Refresh"}
+          </button>
+          {currentUser && (
+            <button type="button" className="btn" onClick={handleLogout}>
               Logout
             </button>
           )}
-        </div>
+        </nav>
       </header>
 
-      <section className="grid-stats">
-        <div className="card">
-          <div className="muted">Online Players</div>
-          <div className="stat-value">{stats?.online_users ?? 0}</div>
+      <section className="status-section" aria-label="Server status overview">
+        <div className="grid-stats">
+          <div className="card stat-card">
+            <div className="muted">Server Status</div>
+            <div className="stat-value stat-status">
+              <span
+                className={`status-indicator ${
+                  serverOnline === null ? "pending" : serverOnline ? "online" : "offline"
+                }`}
+              >
+                {serverOnline === null ? "..." : serverOnline ? "Online" : "Offline"}
+              </span>
+            </div>
+            <div className="stat-sub muted">
+              {lastUpdated ? `Updated ${lastUpdated}` : "Polling every 30s"}
+            </div>
+          </div>
+          <div className="card stat-card">
+            <div className="muted">Online Players</div>
+            <div className="stat-value">{stats ? formatScoreNumber(stats.online_users) : "--"}</div>
+            <div className="stat-sub muted">Active on Bancho</div>
+          </div>
+          <div className="card stat-card">
+            <div className="muted">Registered Users</div>
+            <div className="stat-value">
+              {stats ? formatScoreNumber(stats.registered_users) : "--"}
+            </div>
+            <div className="stat-sub muted">Verified accounts</div>
+          </div>
+          <div className="card stat-card">
+            <div className="muted">Submitted Scores</div>
+            <div className="stat-value">{stats ? formatScoreNumber(stats.total_scores) : "--"}</div>
+            <div className="stat-sub muted">All recorded plays</div>
+          </div>
+          <div className="card stat-card">
+            <div className="muted">Cached Beatmaps</div>
+            <div className="stat-value">
+              {stats ? formatScoreNumber(stats.total_beatmaps) : "--"}
+            </div>
+            <div className="stat-sub muted">Mirrored .osu files</div>
+          </div>
         </div>
-        <div className="card">
-          <div className="muted">Registered Users</div>
-          <div className="stat-value">{stats?.registered_users ?? 0}</div>
-        </div>
-        <div className="card">
-          <div className="muted">Submitted Scores</div>
-          <div className="stat-value">{stats?.total_scores ?? 0}</div>
-        </div>
-        <div className="card">
-          <div className="muted">Cached Beatmaps</div>
-          <div className="stat-value">{stats?.total_beatmaps ?? 0}</div>
-        </div>
+
+        {boardError && (
+          <div className="msg err error-banner" role="alert">
+            <span>Could not refresh server data: {boardError}</span>
+            <button type="button" className="btn btn-sm" onClick={() => refreshData(mode)}>
+              Retry
+            </button>
+          </div>
+        )}
       </section>
 
       <div className="layout">
-        <div style={{ display: "flex", flexDirection: "column", gap: 18 }}>
-          <section className="card">
-            <div className="tabs">
-              {MODES.map((m) => (
-                <button
-                  key={m.id}
-                  className={`btn ${mode === m.id ? "active" : ""}`}
-                  onClick={() => setMode(m.id)}
-                >
-                  {m.label}
-                </button>
-              ))}
-            </div>
-
-            <table>
-              <thead>
-                <tr>
-                  <th>#</th>
-                  <th>Player</th>
-                  <th>PP</th>
-                  <th>Acc</th>
-                  <th>Plays</th>
-                </tr>
-              </thead>
-              <tbody>
-                {leaderboard.length === 0 ? (
-                  <tr>
-                    <td colSpan={5} className="muted">
-                      No players yet — register an account on the right!
-                    </td>
-                  </tr>
-                ) : (
-                  leaderboard.map((row) => (
-                    <tr key={row.user_id}>
-                      <td>#{row.rank}</td>
-                      <td>
-                        <button
-                          className="link-btn"
-                          onClick={() => openProfile(row.user_id, mode)}
-                        >
-                          [{row.country}] {row.username}
-                        </button>
-                        <RoleBadge role={row.role} />
-                      </td>
-                      <td>{Math.round(row.pp)}pp</td>
-                      <td>{row.accuracy.toFixed(2)}%</td>
-                      <td>{row.playcount}</td>
-                    </tr>
-                  ))
-                )}
-              </tbody>
-            </table>
-          </section>
-
-          {profile && (
-            <section className="card">
-              <div className="header" style={{ marginBottom: 12 }}>
-                <div>
-                  <h2 style={{ margin: 0, fontSize: 18 }}>
-                    [{profile.user.country}] {profile.user.username}
-                    <RoleBadge role={profile.user.role} />{" "}
-                    <span className="muted">(#{profile.global_rank})</span>
-                  </h2>
-                  <div className="muted">
-                    {profile.online ? "Online on Bancho" : "Offline"} •{" "}
-                    {Math.round(profile.stats?.pp ?? 0)}pp •{" "}
-                    {(profile.stats?.accuracy ?? 100).toFixed(2)}% acc •{" "}
-                    {profile.stats?.playcount ?? 0} plays
+        <main className="main-col">
+          {activeView === "profile" && selectedPlayerId ? (
+            <ProfileView
+              profile={profile}
+              loading={profileLoading}
+              error={profileError}
+              mode={mode}
+              onModeChange={setMode}
+              onClose={closeProfile}
+              onRetry={() => fetchProfile(selectedPlayerId, mode)}
+            />
+          ) : activeView === "connect" ? (
+            <>
+              <ConnectGuideCard
+                command={devserverCmd}
+                isStaff={isStaff}
+                isOwner={isOwner}
+                expandedDefault
+              />
+              <CommunityPanel stats={stats} />
+            </>
+          ) : (
+            <>
+              <section className="card">
+                <div className="section-head" style={{ marginBottom: 12 }}>
+                  <div>
+                    <h2 style={{ margin: 0, fontSize: 18 }}>Global Leaderboard</h2>
+                    <div className="muted">
+                      Ranked strictly from verified ranking-eligible plays
+                    </div>
                   </div>
                 </div>
-                <button className="btn" onClick={() => setProfile(null)}>
-                  Close
-                </button>
-              </div>
 
-              <h3 style={{ margin: "12px 0 8px", fontSize: 15 }}>Top Plays</h3>
-              {profile.top_scores.length === 0 ? (
-                <div className="muted">No ranked scores submitted in this mode yet.</div>
-              ) : (
-                <table>
-                  <thead>
-                    <tr>
-                      <th>Beatmap</th>
-                      <th>Grade</th>
-                      <th>Combo</th>
-                      <th>Acc</th>
-                      <th>PP</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {profile.top_scores.map((s) => (
-                      <tr key={s.id}>
-                        <td>
-                          {s.beatmap_title} [{s.beatmap_version}]
-                        </td>
-                        <td>{s.grade}</td>
-                        <td>{s.max_combo}x</td>
-                        <td>{s.accuracy.toFixed(2)}%</td>
-                        <td>{Math.round(s.pp)}pp</td>
-                      </tr>
+                <div className="tabs" role="tablist" aria-label="Game mode selector">
+                  {MODES.map((m) => (
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={mode === m.id}
+                      key={m.id}
+                      className={`btn ${mode === m.id ? "active" : ""}`}
+                      onClick={() => setMode(m.id)}
+                    >
+                      {m.label}
+                      {m.experimental && <span className="mode-beta-pill">{m.statusTag}</span>}
+                    </button>
+                  ))}
+                </div>
+
+                {activeMode.experimental && (
+                  <div className="notice-banner" style={{ marginBottom: 14 }}>
+                    <strong>{activeMode.label} ({activeMode.statusTag}):</strong> Full replay
+                    simulation applies to <code>osu!standard</code> only. Verification in this mode
+                    currently checks LZMA/.osr structure (<code>structural_only</code>) and should
+                    not be treated as fully anti-cheat verified.
+                  </div>
+                )}
+
+                {loadingBoard ? (
+                  <div className="skeleton-stack" aria-label="Loading leaderboard">
+                    <div className="skeleton skeleton-row" />
+                    <div className="skeleton skeleton-row" />
+                    <div className="skeleton skeleton-row" />
+                  </div>
+                ) : (
+                  <div className="table-wrap">
+                    <table>
+                      <thead>
+                        <tr>
+                          <th>#</th>
+                          <th>Player</th>
+                          <th>PP</th>
+                          <th>Acc</th>
+                          <th className="hide-mobile">Ranked Score</th>
+                          <th>Plays</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {leaderboard.length === 0 ? (
+                          <tr>
+                            <td colSpan={6}>
+                              <div className="empty-state">
+                                No ranked players in {activeMode.label} yet — register an account
+                                and submit a score!
+                              </div>
+                            </td>
+                          </tr>
+                        ) : (
+                          leaderboard.map((row) => {
+                            const eligible = hasRankedActivity(row.ranked_score, row.pp);
+                            return (
+                              <tr key={row.user_id} className={eligible ? "" : "row-unranked"}>
+                                <td>
+                                  <span className={eligible ? "rank-num" : "unranked-pill"}>
+                                    {formatLeaderboardRank(row.rank, row.ranked_score, row.pp)}
+                                  </span>
+                                </td>
+                                <td>
+                                  <div className="player-cell">
+                                    <img
+                                      className="avatar-xs"
+                                      src={`/a/${row.user_id}`}
+                                      alt=""
+                                      width={24}
+                                      height={24}
+                                    />
+                                    <CountryChip code={row.country} />
+                                    <button
+                                      type="button"
+                                      className="link-btn"
+                                      onClick={() => openProfile(row.user_id, mode)}
+                                    >
+                                      <strong>{row.username}</strong>
+                                    </button>
+                                    <RoleBadge role={row.role} />
+                                  </div>
+                                </td>
+                                <td>
+                                  {eligible
+                                    ? `${row.pp.toFixed(row.pp < 10 ? 2 : 0)}pp`
+                                    : "--"}
+                                </td>
+                                <td>
+                                  {formatEligibleAccuracy(
+                                    row.accuracy,
+                                    row.ranked_score,
+                                    row.pp,
+                                  )}
+                                </td>
+                                <td className="hide-mobile">
+                                  {eligible ? formatScoreNumber(row.ranked_score) : "--"}
+                                </td>
+                                <td>{formatScoreNumber(row.playcount)}</td>
+                              </tr>
+                            );
+                          })
+                        )}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </section>
+
+              <section className="card">
+                <div className="section-head" style={{ marginBottom: 12 }}>
+                  <div>
+                    <h2 style={{ margin: 0, fontSize: 18 }}>Recent Eligible Scores</h2>
+                    <div className="muted">
+                      Latest 5 verified public plays across the server
+                    </div>
+                  </div>
+                </div>
+
+                {loadingBoard ? (
+                  <div className="skeleton-stack" aria-label="Loading recent scores">
+                    <div className="skeleton skeleton-row" />
+                    <div className="skeleton skeleton-row" />
+                  </div>
+                ) : recentActivity.length === 0 ? (
+                  <div className="empty-state">
+                    No ranking-eligible plays have been submitted yet. Connect osu!stable and set
+                    the first verified score!
+                  </div>
+                ) : (
+                  <div className="score-list">
+                    {recentActivity.map((item) => (
+                      <ScoreCard
+                        key={item.id}
+                        score={item}
+                        onOpenPlayer={(uid) => openProfile(uid, item.mode)}
+                      />
                     ))}
-                  </tbody>
-                </table>
-              )}
-            </section>
+                  </div>
+                )}
+              </section>
+            </>
           )}
 
           {isStaff && (
-            <section className="card">
-              <div className="header" style={{ marginBottom: 12 }}>
-                <div>
-                  <h2 style={{ margin: 0, fontSize: 18 }}>
-                    {isOwner ? "Owner Control Panel" : "Staff Admin Panel"}
-                  </h2>
-                  <div className="muted">
-                    Manage player roles, beatmap ranked statuses, and Bancho sync
-                  </div>
-                </div>
-                <button className="btn primary" onClick={handleSyncAllBeatmaps}>
-                  Sync Beatmaps
-                </button>
-              </div>
-
-              {adminMsg && (
-                <div className="msg ok" style={{ marginBottom: 12 }}>
-                  {adminMsg}
-                </div>
-              )}
-
-              <h3 style={{ margin: "12px 0 8px", fontSize: 15 }}>Users & Roles</h3>
-              <table>
-                <thead>
-                  <tr>
-                    <th>ID</th>
-                    <th>Username</th>
-                    <th>Role</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {adminUsers.map((u) => (
-                    <tr key={u.id}>
-                      <td>#{u.id}</td>
-                      <td>
-                        [{u.country}] {u.username}
-                        <RoleBadge role={u.role} />
-                      </td>
-                      <td>
-                        {isOwner ? (
-                          <select
-                            value={u.role}
-                            onChange={(e) =>
-                              handleRoleChange(u.id, e.target.value as RoleName)
-                            }
-                          >
-                            {ROLES.map((r) => (
-                              <option key={r} value={r}>
-                                {r.toUpperCase()}
-                              </option>
-                            ))}
-                          </select>
-                        ) : (
-                          u.role.toUpperCase()
-                        )}
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-
-              <h3 style={{ margin: "18px 0 8px", fontSize: 15 }}>Cached Beatmaps</h3>
-              {beatmaps.length === 0 ? (
-                <div className="muted">No beatmaps cached yet.</div>
-              ) : (
-                <table>
-                  <thead>
-                    <tr>
-                      <th>Beatmap</th>
-                      <th>Stars</th>
-                      <th>Status</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {beatmaps.map((b) => (
-                      <tr key={b.md5}>
-                        <td>
-                          {b.artist} - {b.title} [{b.version}]
-                        </td>
-                        <td>{b.stars.toFixed(2)}★</td>
-                        <td>
-                          <select
-                            value={b.status}
-                            onChange={(e) =>
-                              handleBeatmapStatusChange(b.md5, Number(e.target.value))
-                            }
-                          >
-                            {BEATMAP_STATUSES.map((st) => (
-                              <option key={st.value} value={st.value}>
-                                {st.label}
-                              </option>
-                            ))}
-                          </select>
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              )}
-            </section>
+            <StaffPanel
+              isOwner={isOwner}
+              adminUsers={adminUsers}
+              beatmaps={beatmaps}
+              adminMsg={adminMsg}
+              onRoleChange={handleRoleChange}
+              onBeatmapStatusChange={handleBeatmapStatusChange}
+              onSyncAllBeatmaps={handleSyncAllBeatmaps}
+            />
           )}
-        </div>
+        </main>
 
-        <aside style={{ display: "flex", flexDirection: "column", gap: 18 }}>
+        <aside className="side-col">
           {!currentUser && (
             <section className="card">
               <div className="tabs">
                 <button
+                  type="button"
                   className={`btn ${authTab === "login" ? "active" : ""}`}
                   onClick={() => {
                     setAuthTab("login");
@@ -586,6 +710,7 @@ export default function App() {
                   Login
                 </button>
                 <button
+                  type="button"
                   className={`btn ${authTab === "register" ? "active" : ""}`}
                   onClick={() => {
                     setAuthTab("register");
@@ -599,6 +724,7 @@ export default function App() {
               <form className="form" onSubmit={handleAuthSubmit}>
                 <input
                   placeholder="Username"
+                  autoComplete="username"
                   value={username}
                   onChange={(e) => setUsername(e.target.value)}
                   required
@@ -607,6 +733,7 @@ export default function App() {
                   <input
                     type="email"
                     placeholder="Email"
+                    autoComplete="email"
                     value={email}
                     onChange={(e) => setEmail(e.target.value)}
                     required
@@ -615,6 +742,7 @@ export default function App() {
                 <input
                   type="password"
                   placeholder="Password"
+                  autoComplete={authTab === "register" ? "new-password" : "current-password"}
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
                   required
@@ -627,8 +755,12 @@ export default function App() {
                     onChange={(e) => setCountry(e.target.value.toUpperCase())}
                   />
                 )}
-                <button className="btn primary" type="submit">
-                  {authTab === "login" ? "Login" : "Create Account"}
+                <button className="btn primary" type="submit" disabled={authBusy}>
+                  {authBusy
+                    ? "Submitting..."
+                    : authTab === "login"
+                      ? "Login"
+                      : "Create Account"}
                 </button>
                 {statusMsg && (
                   <div className={`msg ${statusMsg.ok ? "ok" : "err"}`}>{statusMsg.text}</div>
@@ -637,44 +769,49 @@ export default function App() {
             </section>
           )}
 
-          <section className="card">
-            <h2 style={{ marginTop: 0, fontSize: 18 }}>Connect osu!stable</h2>
-            <p className="muted" style={{ marginBottom: 8 }}>
-              Launch <code>osu!.exe</code> with the devserver flag:
-            </p>
-            <code>osu!.exe -devserver {window.location.host}</code>
-            {isStaff && (
-              <p className="muted" style={{ marginTop: 10, marginBottom: 0 }}>
-                Bancho chat: <code>!help</code>, <code>!sync</code>, <code>!rank ranked</code>
-                {isOwner ? (
-                  <>
-                    , <code>!setrole &lt;user&gt; &lt;role&gt;</code>
-                  </>
-                ) : null}
-              </p>
-            )}
-          </section>
+          {activeView !== "connect" && (
+            <ConnectGuideCard command={devserverCmd} isStaff={isStaff} isOwner={isOwner} />
+          )}
 
           <section className="card">
-            <h2 style={{ marginTop: 0, fontSize: 18 }}>Online Now ({online.length})</h2>
+            <div className="section-head" style={{ marginBottom: 10 }}>
+              <h2 style={{ margin: 0, fontSize: 18 }}>Online Players ({online.length})</h2>
+            </div>
             {online.length === 0 ? (
-              <div className="muted">No players connected to Bancho.</div>
+              <div className="empty-state">
+                No players are currently connected on Bancho. Server is online and ready for{" "}
+                <code>osu!stable</code> logins.
+              </div>
             ) : (
-              <ul style={{ margin: 0, paddingLeft: 18 }}>
+              <ul className="online-list">
                 {online.map((p) => (
-                  <li key={p.user_id}>
-                    <button
-                      className="link-btn"
-                      onClick={() => openProfile(p.user_id, mode)}
-                    >
-                      <strong>{p.username}</strong>
-                    </button>
-                    <RoleBadge role={p.role} /> — {p.info_text || "Idle"}
+                  <li key={p.user_id} className="online-item">
+                    <div className="player-cell">
+                      <img
+                        className="avatar-xs"
+                        src={`/a/${p.user_id}`}
+                        alt=""
+                        width={22}
+                        height={22}
+                      />
+                      <CountryChip code={p.country} />
+                      <button
+                        type="button"
+                        className="link-btn"
+                        onClick={() => openProfile(p.user_id, mode)}
+                      >
+                        <strong>{p.username}</strong>
+                      </button>
+                      <RoleBadge role={p.role} />
+                    </div>
+                    <span className="muted">{p.info_text || "Idle"}</span>
                   </li>
                 ))}
               </ul>
             )}
           </section>
+
+          {activeView !== "connect" && <CommunityPanel stats={stats} />}
         </aside>
       </div>
     </div>

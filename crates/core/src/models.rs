@@ -181,6 +181,47 @@ pub struct UserScoreEntry {
     pub created_at: String,
 }
 
+/// Public recent ranking-eligible score activity shown on the community homepage.
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct RecentScoreActivity {
+    pub id: i64,
+    pub user_id: i64,
+    pub username: String,
+    pub country: String,
+    pub beatmap_md5: String,
+    pub beatmap_title: String,
+    pub beatmap_version: String,
+    pub mode: i64,
+    pub score: i64,
+    pub max_combo: i64,
+    pub mods: i64,
+    pub grade: String,
+    pub accuracy: f64,
+    pub pp: f64,
+    pub verification_status: String,
+    pub ranking_eligible: bool,
+    pub created_at: String,
+}
+
+/// Public score metadata used to package raw LZMA replay frames as a `.osr` file download.
+#[derive(Debug, Clone, FromRow)]
+pub struct ReplayScoreMetadata {
+    pub id: i64,
+    pub mode: i64,
+    pub beatmap_md5: String,
+    pub username: String,
+    pub count_300: i64,
+    pub count_100: i64,
+    pub count_50: i64,
+    pub count_geki: i64,
+    pub count_katu: i64,
+    pub count_miss: i64,
+    pub score: i64,
+    pub max_combo: i64,
+    pub perfect: i64,
+    pub mods: i64,
+}
+
 /// Parameters for persisting a newly submitted play.
 #[derive(Debug, Clone)]
 pub struct NewScoreInput {

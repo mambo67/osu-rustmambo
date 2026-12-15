@@ -1158,6 +1158,59 @@ pub fn simulate_replay_against_beatmap(
     })
 }
 
+/// Wraps raw LZMA replay frames with a standard osu!stable `.osr` binary header when needed.
+pub fn encode_osr_file(meta: &crate::models::ReplayScoreMetadata, raw_or_osr: &[u8]) -> Vec<u8> {
+    if looks_like_osr_header(raw_or_osr) {
+        return raw_or_osr.to_vec();
+    }
+
+    let mut out = Vec::with_capacity(raw_or_osr.len() + 128);
+    out.push((meta.mode.clamp(0, 3)) as u8);
+    out.extend_from_slice(&20250101_i32.to_le_bytes());
+    write_osu_string(&mut out, &meta.beatmap_md5);
+    write_osu_string(&mut out, &meta.username);
+    let replay_hash = format!("{:x}", md5::compute(raw_or_osr));
+    write_osu_string(&mut out, &replay_hash);
+    out.extend_from_slice(&(meta.count_300.clamp(0, u16::MAX as i64) as u16).to_le_bytes());
+    out.extend_from_slice(&(meta.count_100.clamp(0, u16::MAX as i64) as u16).to_le_bytes());
+    out.extend_from_slice(&(meta.count_50.clamp(0, u16::MAX as i64) as u16).to_le_bytes());
+    out.extend_from_slice(&(meta.count_geki.clamp(0, u16::MAX as i64) as u16).to_le_bytes());
+    out.extend_from_slice(&(meta.count_katu.clamp(0, u16::MAX as i64) as u16).to_le_bytes());
+    out.extend_from_slice(&(meta.count_miss.clamp(0, u16::MAX as i64) as u16).to_le_bytes());
+    out.extend_from_slice(&(meta.score.clamp(0, i32::MAX as i64) as i32).to_le_bytes());
+    out.extend_from_slice(&(meta.max_combo.clamp(0, u16::MAX as i64) as u16).to_le_bytes());
+    out.push(if meta.perfect != 0 { 1 } else { 0 });
+    out.extend_from_slice(&(meta.mods as u32).to_le_bytes());
+    write_osu_string(&mut out, ""); // life_bar
+    // Windows FileTime epoch baseline for replay compatibility
+    out.extend_from_slice(&638_700_000_000_000_000_i64.to_le_bytes());
+    out.extend_from_slice(&(raw_or_osr.len() as i32).to_le_bytes());
+    out.extend_from_slice(raw_or_osr);
+    out.extend_from_slice(&meta.id.to_le_bytes());
+    out
+}
+
+fn write_osu_string(buf: &mut Vec<u8>, s: &str) {
+    if s.is_empty() {
+        buf.push(0x00);
+    } else {
+        buf.push(0x0b);
+        let mut len = s.len();
+        loop {
+            let mut byte = (len & 0x7f) as u8;
+            len >>= 7;
+            if len != 0 {
+                byte |= 0x80;
+            }
+            buf.push(byte);
+            if len == 0 {
+                break;
+            }
+        }
+        buf.extend_from_slice(s.as_bytes());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1167,27 +1220,6 @@ mod tests {
         let mut out = Vec::new();
         lzma_rs::lzma_compress(&mut BufReader::new(frames.as_bytes()), &mut out).unwrap();
         out
-    }
-
-    fn write_osu_string(buf: &mut Vec<u8>, s: &str) {
-        if s.is_empty() {
-            buf.push(0x00);
-        } else {
-            buf.push(0x0b);
-            let mut len = s.len();
-            loop {
-                let mut byte = (len & 0x7f) as u8;
-                len >>= 7;
-                if len != 0 {
-                    byte |= 0x80;
-                }
-                buf.push(byte);
-                if len == 0 {
-                    break;
-                }
-            }
-            buf.extend_from_slice(s.as_bytes());
-        }
     }
 
     fn build_osr(md5: &str, player: &str, mods: u32, score: i32, combo: u16, lzma: &[u8]) -> Vec<u8> {

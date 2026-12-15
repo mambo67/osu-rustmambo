@@ -21,6 +21,10 @@ pub struct ServerConfig {
     pub allowed_origins: Vec<String>,
     /// Proxy IPs trusted to supply `CF-Connecting-IP` / `X-Forwarded-For` (default: local cloudflared).
     pub trusted_proxies: Vec<String>,
+    /// Optional community Discord invite URL shown only when configured.
+    pub discord_url: Option<String>,
+    /// Optional server announcements shown on the homepage.
+    pub announcements: Vec<String>,
     pub bot_id: i32,
     pub bot_name: String,
 }
@@ -39,6 +43,8 @@ impl Default for ServerConfig {
             owner_username: None,
             allowed_origins: Vec::new(),
             trusted_proxies: vec!["127.0.0.1".to_string(), "::1".to_string()],
+            discord_url: None,
+            announcements: Vec::new(),
             bot_id: 1,
             bot_name: "BanchoBot".to_string(),
         }

@@ -146,6 +146,8 @@ fn build_router(state: AppState) -> Router {
         .route("/stats", get(api::server_stats))
         .route("/online", get(api::online_players))
         .route("/leaderboard", get(api::leaderboard))
+        .route("/scores/recent", get(api::recent_scores))
+        .route("/replays/{score_id}", get(api::download_replay))
         .route("/beatmaps", get(api::list_beatmaps))
         .route("/beatmaps/sync", post(api::sync_beatmaps))
         .route("/users/{id}", get(api::get_user))

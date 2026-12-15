@@ -1,0 +1,191 @@
+import type { UserProfile } from "../types";
+import {
+  formatEligibleAccuracy,
+  formatLeaderboardRank,
+  formatScoreNumber,
+  formatUtcTimestamp,
+  MODES,
+} from "../utils";
+import { CountryChip, RoleBadge } from "./Badges";
+import { ScoreCard } from "./ScoreCard";
+
+interface ProfileViewProps {
+  profile: UserProfile | null;
+  loading: boolean;
+  error: string | null;
+  mode: number;
+  onModeChange: (mode: number) => void;
+  onClose: () => void;
+  onRetry: () => void;
+}
+
+export function ProfileView({
+  profile,
+  loading,
+  error,
+  mode,
+  onModeChange,
+  onClose,
+  onRetry,
+}: ProfileViewProps) {
+  const activeMode = MODES.find((m) => m.id === mode) ?? MODES[0];
+
+  if (loading && !profile) {
+    return (
+      <section className="card">
+        <div className="skeleton skeleton-title" />
+        <div className="skeleton-grid">
+          <div className="skeleton skeleton-box" />
+          <div className="skeleton skeleton-box" />
+          <div className="skeleton skeleton-box" />
+        </div>
+        <div className="skeleton skeleton-row" />
+        <div className="skeleton skeleton-row" />
+      </section>
+    );
+  }
+
+  if (error) {
+    return (
+      <section className="card">
+        <div className="msg err" style={{ marginBottom: 12 }}>
+          Failed to load player profile: {error}
+        </div>
+        <div style={{ display: "flex", gap: 8 }}>
+          <button type="button" className="btn primary" onClick={onRetry}>
+            Retry
+          </button>
+          <button type="button" className="btn" onClick={onClose}>
+            Back to Leaderboard
+          </button>
+        </div>
+      </section>
+    );
+  }
+
+  if (!profile) return null;
+
+  const rankedScore = profile.stats?.ranked_score ?? 0;
+  const totalScore = profile.stats?.total_score ?? 0;
+  const pp = profile.stats?.pp ?? 0;
+  const playcount = profile.stats?.playcount ?? 0;
+  const rankDisplay = formatLeaderboardRank(profile.global_rank, rankedScore, pp);
+  const accDisplay = formatEligibleAccuracy(profile.stats?.accuracy, rankedScore, pp);
+
+  return (
+    <section className="card profile-panel">
+      <div className="profile-header">
+        <div className="profile-identity">
+          <img
+            className="avatar-lg"
+            src={`/a/${profile.user.id}`}
+            alt={`${profile.user.username} avatar`}
+            width={68}
+            height={68}
+          />
+          <div>
+            <div className="profile-title-row">
+              <CountryChip code={profile.user.country} />
+              <h2 className="profile-username">{profile.user.username}</h2>
+              <RoleBadge role={profile.user.role} />
+              <span className={`presence-pill ${profile.online ? "online" : "offline"}`}>
+                {profile.online ? "Online on Bancho" : "Offline"}
+              </span>
+            </div>
+            <div className="muted">
+              Member since {formatUtcTimestamp(profile.user.created_at)}
+            </div>
+          </div>
+        </div>
+
+        <button type="button" className="btn" onClick={onClose}>
+          Back to Leaderboard
+        </button>
+      </div>
+
+      <div className="tabs" style={{ marginTop: 14 }}>
+        {MODES.map((m) => (
+          <button
+            type="button"
+            key={m.id}
+            className={`btn ${mode === m.id ? "active" : ""}`}
+            onClick={() => onModeChange(m.id)}
+          >
+            {m.label}
+            {m.experimental && <span className="mode-beta-pill">{m.statusTag}</span>}
+          </button>
+        ))}
+      </div>
+
+      {activeMode.experimental && (
+        <div className="notice-banner" style={{ marginBottom: 14 }}>
+          <strong>{activeMode.label} ({activeMode.statusTag}):</strong> Full frame-by-frame
+          replay simulation is active for <code>osu!standard</code> only; replays in this mode
+          use structural LZMA verification (<code>structural_only</code>).
+        </div>
+      )}
+
+      <div className="profile-stats-grid">
+        <div className="mini-stat">
+          <span className="muted">Global Rank</span>
+          <strong>{rankDisplay}</strong>
+        </div>
+        <div className="mini-stat">
+          <span className="muted">Performance</span>
+          <strong>{pp > 0 ? `${pp.toFixed(pp < 10 ? 2 : 0)}pp` : "0pp"}</strong>
+        </div>
+        <div className="mini-stat">
+          <span className="muted">Accuracy</span>
+          <strong>{accDisplay}</strong>
+        </div>
+        <div className="mini-stat">
+          <span className="muted">Play Count</span>
+          <strong>{formatScoreNumber(playcount)}</strong>
+        </div>
+        <div className="mini-stat">
+          <span className="muted">Ranked Score</span>
+          <strong>{formatScoreNumber(rankedScore)}</strong>
+        </div>
+        <div className="mini-stat">
+          <span className="muted">Total Score</span>
+          <strong>{formatScoreNumber(totalScore)}</strong>
+        </div>
+      </div>
+
+      <div className="profile-section">
+        <div className="section-head">
+          <h3>Top Plays (Ranking-Eligible)</h3>
+          <span className="muted">{profile.top_scores.length} play(s)</span>
+        </div>
+        {profile.top_scores.length === 0 ? (
+          <div className="empty-state">
+            No ranking-eligible scores in {activeMode.label} yet. Legacy <code>unverified</code>{" "}
+            and Relax <code>cursor_simulated</code> plays appear in Recent History below.
+          </div>
+        ) : (
+          <div className="score-list">
+            {profile.top_scores.map((s) => (
+              <ScoreCard key={s.id} score={s} />
+            ))}
+          </div>
+        )}
+      </div>
+
+      <div className="profile-section">
+        <div className="section-head">
+          <h3>Recent History</h3>
+          <span className="muted">{profile.recent_scores.length} recent play(s)</span>
+        </div>
+        {profile.recent_scores.length === 0 ? (
+          <div className="empty-state">No recent plays recorded in {activeMode.label}.</div>
+        ) : (
+          <div className="score-list">
+            {profile.recent_scores.map((s) => (
+              <ScoreCard key={s.id} score={s} />
+            ))}
+          </div>
+        )}
+      </div>
+    </section>
+  );
+}
