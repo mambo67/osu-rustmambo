@@ -129,6 +129,7 @@ pub struct BeatmapScoreEntry {
     pub perfect: i64,
     pub mods: i64,
     pub pp: f64,
+    pub verification_status: String,
     pub created_at: String,
 }
 
@@ -146,6 +147,7 @@ pub struct UserScoreEntry {
     pub grade: String,
     pub accuracy: f64,
     pub pp: f64,
+    pub verification_status: String,
     pub created_at: String,
 }
 
@@ -170,6 +172,7 @@ pub struct NewScoreInput {
     pub pp: f64,
     pub passed: bool,
     pub beatmap_ranked: bool,
+    pub verification_status: String,
 }
 
 /// Updated player summary returned after saving a submitted score.

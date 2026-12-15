@@ -146,6 +146,7 @@ pub async fn health(State(state): State<AppState>) -> impl IntoResponse {
         "server_name": state.config.server_name,
         "domain": state.config.domain,
         "port": state.config.port,
+        "commit": env!("OSU_GIT_COMMIT"),
     }))
 }
 

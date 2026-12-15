@@ -1,10 +1,48 @@
 //! Verification and parsing of osu!stable replay payloads (`.osr` and raw LZMA streams).
 
 use std::io::{Cursor, Write};
+use std::path::Path;
 
+use rosu_pp::model::hit_object::HitObjectKind;
+use rosu_pp::model::mode::GameMode;
+use rosu_pp::Beatmap;
 use thiserror::Error;
 
 const MAX_DECOMPRESSED_REPLAY_BYTES: usize = 16 * 1024 * 1024; // 16 MiB zip-bomb cap
+const MOD_HR: u32 = 1 << 4;
+const MOD_RELAX: u32 = 1 << 7;
+const MOD_AUTOPILOT: u32 = 1 << 13;
+const CLICK_KEY_MASK: u32 = 0x0f; // M1 (1) | M2 (2) | K1 (4) | K2 (8)
+
+/// Explicit classification of how thoroughly a submitted score's replay was verified.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReplayVerificationTier {
+    /// Full `.osu` Beatmap cursor + click-edge + OD hit-window + achievable combo simulation passed.
+    SimulatedVerified,
+    /// `.osu` cursor + OD window reachability simulated (used for Relax where auto-click omits key presses).
+    CursorSimulated,
+    /// Structural LZMA / `.osr` header + frame syntax valid, without full hit-object simulation.
+    StructuralOnly,
+}
+
+impl ReplayVerificationTier {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::SimulatedVerified => "simulated_verified",
+            Self::CursorSimulated => "cursor_simulated",
+            Self::StructuralOnly => "structural_only",
+        }
+    }
+}
+
+/// A single decoded osu! replay input frame at beatmap audio timestamp `time_ms`.
+#[derive(Debug, Clone, Copy)]
+pub struct ReplayFrame {
+    pub time_ms: i64,
+    pub x: f32,
+    pub y: f32,
+    pub keys: u32,
+}
 
 /// Expected metadata from the decrypted score submission payload used to cross-check `.osr` headers.
 #[derive(Debug, Clone)]
@@ -31,6 +69,21 @@ pub struct VerifiedReplay {
     pub frame_count: usize,
     pub duration_ms: i64,
     pub had_osr_header: bool,
+    pub frames: Vec<ReplayFrame>,
+}
+
+/// Summary produced by simulating replay frames against the `.osu` beatmap.
+#[derive(Debug, Clone)]
+pub struct ReplaySimulationResult {
+    pub tier: ReplayVerificationTier,
+    pub simulated_300: usize,
+    pub simulated_100: usize,
+    pub simulated_50: usize,
+    pub simulated_miss: usize,
+    pub achievable_combo_upper: u32,
+    pub simulated_accuracy: f64,
+    pub total_objects: usize,
+    pub note: &'static str,
 }
 
 #[derive(Debug, Error)]
@@ -51,6 +104,8 @@ pub enum ReplayError {
     MalformedFrames,
     #[error("replay contains too few gameplay frames")]
     InsufficientFrames,
+    #[error("replay simulation failed: {0}")]
+    SimulationMismatch(&'static str),
 }
 
 struct LimitedWriter {
@@ -261,7 +316,7 @@ pub fn verify_replay_payload(
     }
 
     let text = std::str::from_utf8(&writer.buf).map_err(|_| ReplayError::InvalidUtf8)?;
-    let (frame_count, duration_ms) = parse_and_validate_frames(text)?;
+    let (frame_count, duration_ms, frames) = parse_and_validate_frames(text)?;
 
     if expected.passed && (frame_count < 5 || duration_ms <= 0) {
         return Err(ReplayError::InsufficientFrames);
@@ -272,12 +327,15 @@ pub fn verify_replay_payload(
         frame_count,
         duration_ms,
         had_osr_header,
+        frames,
     })
 }
 
-fn parse_and_validate_frames(text: &str) -> Result<(usize, i64), ReplayError> {
+fn parse_and_validate_frames(text: &str) -> Result<(usize, i64, Vec<ReplayFrame>), ReplayError> {
     let mut frame_count = 0usize;
     let mut duration_ms = 0i64;
+    let mut cur_time_ms = 0i64;
+    let mut frames = Vec::new();
 
     for token in text.split(',').filter(|s| !s.trim().is_empty()) {
         let mut fields = token.split('|');
@@ -303,7 +361,7 @@ fn parse_and_validate_frames(text: &str) -> Result<(usize, i64), ReplayError> {
             .trim()
             .parse::<f32>()
             .map_err(|_| ReplayError::MalformedFrames)?;
-        let _keys = keys_s
+        let keys = keys_s
             .trim()
             .parse::<i64>()
             .map_err(|_| ReplayError::MalformedFrames)?;
@@ -316,13 +374,332 @@ fn parse_and_validate_frames(text: &str) -> Result<(usize, i64), ReplayError> {
         if dt == -12345 {
             continue;
         }
+        cur_time_ms = cur_time_ms.saturating_add(dt);
         frame_count += 1;
         if dt > 0 {
             duration_ms = duration_ms.saturating_add(dt);
         }
+        frames.push(ReplayFrame {
+            time_ms: cur_time_ms,
+            x,
+            y,
+            keys: keys.max(0) as u32,
+        });
     }
 
-    Ok((frame_count, duration_ms))
+    Ok((frame_count, duration_ms, frames))
+}
+
+fn interp_cursor(sorted_frames: &[ReplayFrame], target_ms: f64) -> (f32, f32) {
+    let idx = sorted_frames.partition_point(|f| (f.time_ms as f64) < target_ms);
+    if idx == 0 {
+        return (sorted_frames[0].x, sorted_frames[0].y);
+    }
+    if idx >= sorted_frames.len() {
+        let last = sorted_frames[sorted_frames.len() - 1];
+        return (last.x, last.y);
+    }
+    let a = sorted_frames[idx - 1];
+    let b = sorted_frames[idx];
+    let dt = (b.time_ms - a.time_ms) as f64;
+    if dt <= 0.0 {
+        return (b.x, b.y);
+    }
+    let t = ((target_ms - a.time_ms as f64) / dt).clamp(0.0, 1.0) as f32;
+    (a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t)
+}
+
+/// Evaluates decoded replay frames against the original `.osu` beatmap for `osu!standard`.
+///
+/// Limitations (explicitly tracked via [`ReplayVerificationTier`]):
+/// - Slider tick/repeat tracking and exact ScoreV1 notelock ordering are approximated by slider head hit checks.
+/// - Non-osu!standard modes (`taiko`/`catch`/`mania`) and `Autopilot` return `StructuralOnly`.
+/// - `Relax` omits player click edges (`keys == 0`), so it verifies cursor reachability only (`CursorSimulated`).
+pub fn simulate_replay_against_beatmap(
+    verified: &VerifiedReplay,
+    beatmap_path: &Path,
+    expected: &ExpectedReplayMeta<'_>,
+    beatmap_max_combo: u32,
+) -> Result<ReplaySimulationResult, ReplayError> {
+    let map = Beatmap::from_path(beatmap_path).map_err(|_| ReplayError::MalformedOsr("unreadable .osu beatmap"))?;
+    let total_objects = map.hit_objects.len();
+
+    if map.mode != GameMode::Osu
+        || expected.mode != 0
+        || (expected.mods & MOD_AUTOPILOT) != 0
+        || total_objects == 0
+        || verified.frames.is_empty()
+    {
+        return Ok(ReplaySimulationResult {
+            tier: ReplayVerificationTier::StructuralOnly,
+            simulated_300: 0,
+            simulated_100: 0,
+            simulated_50: 0,
+            simulated_miss: 0,
+            achievable_combo_upper: beatmap_max_combo,
+            simulated_accuracy: 0.0,
+            total_objects,
+            note: "simulation skipped for non-standard mode, autopilot, or empty object list",
+        });
+    }
+
+    let attrs = map.attributes().mods(expected.mods).build();
+    let cs = f64::from(attrs.cs());
+    // Unstacked base circle radius plus modest stack-offset tolerance (stack leniency shifts stacked notes).
+    let effective_radius = (54.4 - 4.48 * cs).max(8.0) + 8.0;
+    let clock_rate = attrs.clock_rate().max(0.1);
+    let hw = attrs.hit_windows();
+    let w300 = hw.od_great.unwrap_or(50.0) * clock_rate;
+    let w100 = hw.od_ok.unwrap_or(100.0) * clock_rate;
+    let w50 = hw.od_meh.unwrap_or(150.0) * clock_rate;
+
+    let is_hr = (expected.mods & MOD_HR) != 0;
+    let is_relax = (expected.mods & MOD_RELAX) != 0;
+
+    let mut frames = verified.frames.clone();
+    frames.sort_by_key(|f| f.time_ms);
+
+    let mut sim_300 = 0usize;
+    let mut sim_100 = 0usize;
+    let mut sim_50 = 0usize;
+    let mut sim_slider_or_spin = 0usize;
+    let mut sim_miss = 0usize;
+    let mut cur_streak = 0usize;
+    let mut max_streak = 0usize;
+
+    if !is_relax {
+        #[derive(Clone, Copy)]
+        struct ClickEvent {
+            time_ms: f64,
+            x: f32,
+            y: f32,
+            used: bool,
+        }
+
+        let mut clicks: Vec<ClickEvent> = Vec::new();
+        let mut prev_mask = 0u32;
+        for f in &frames {
+            let cur_mask = f.keys & CLICK_KEY_MASK;
+            if (!prev_mask & cur_mask) != 0 {
+                clicks.push(ClickEvent {
+                    time_ms: f.time_ms as f64,
+                    x: f.x,
+                    y: f.y,
+                    used: false,
+                });
+            }
+            prev_mask = cur_mask;
+        }
+
+        if expected.passed && total_objects >= 10 && clicks.is_empty() {
+            return Err(ReplayError::SimulationMismatch(
+                "no key press edges recorded in non-relax replay",
+            ));
+        }
+
+        let mut search_from = 0usize;
+        let last_frame_ms = frames[frames.len() - 1].time_ms as f64;
+
+        for obj in &map.hit_objects {
+            let obj_x = f64::from(obj.pos.x);
+            let obj_y = if is_hr {
+                384.0 - f64::from(obj.pos.y)
+            } else {
+                f64::from(obj.pos.y)
+            };
+
+            if let HitObjectKind::Spinner(sp) = obj.kind {
+                if last_frame_ms >= obj.start_time + (sp.duration * 0.5) {
+                    sim_slider_or_spin += 1;
+                    cur_streak += 1;
+                    max_streak = max_streak.max(cur_streak);
+                } else {
+                    sim_miss += 1;
+                    cur_streak = 0;
+                }
+                continue;
+            }
+
+            let min_t = obj.start_time - w50;
+            let max_t = obj.start_time + w50;
+            while search_from < clicks.len() && clicks[search_from].time_ms < min_t {
+                search_from += 1;
+            }
+
+            let mut matched_idx = None;
+            for (idx, c) in clicks.iter().enumerate().skip(search_from) {
+                if c.time_ms > max_t {
+                    break;
+                }
+                if c.used {
+                    continue;
+                }
+                let dist = (f64::from(c.x) - obj_x).hypot(f64::from(c.y) - obj_y);
+                if dist <= effective_radius {
+                    matched_idx = Some(idx);
+                    break;
+                }
+            }
+
+            if let Some(idx) = matched_idx {
+                clicks[idx].used = true;
+                let adt = (clicks[idx].time_ms - obj.start_time).abs();
+                match obj.kind {
+                    HitObjectKind::Circle => {
+                        if adt <= w300 {
+                            sim_300 += 1;
+                        } else if adt <= w100 {
+                            sim_100 += 1;
+                        } else {
+                            sim_50 += 1;
+                        }
+                    }
+                    _ => {
+                        sim_slider_or_spin += 1;
+                    }
+                }
+                cur_streak += 1;
+                max_streak = max_streak.max(cur_streak);
+            } else {
+                sim_miss += 1;
+                cur_streak = 0;
+            }
+        }
+    } else {
+        // Relax mode: auto-click executes on earliest cursor overlap near object time.
+        let last_frame_ms = frames[frames.len() - 1].time_ms as f64;
+        for obj in &map.hit_objects {
+            let obj_x = f64::from(obj.pos.x);
+            let obj_y = if is_hr {
+                384.0 - f64::from(obj.pos.y)
+            } else {
+                f64::from(obj.pos.y)
+            };
+
+            if let HitObjectKind::Spinner(sp) = obj.kind {
+                if last_frame_ms >= obj.start_time + (sp.duration * 0.5) {
+                    sim_slider_or_spin += 1;
+                    cur_streak += 1;
+                    max_streak = max_streak.max(cur_streak);
+                } else {
+                    sim_miss += 1;
+                    cur_streak = 0;
+                }
+                continue;
+            }
+
+            let min_t = obj.start_time - w50;
+            let max_t = obj.start_time + w50;
+            let lo = frames.partition_point(|f| (f.time_ms as f64) < min_t);
+            let hi = frames.partition_point(|f| (f.time_ms as f64) <= max_t);
+
+            let mut best_dt: Option<f64> = None;
+            let (ix, iy) = interp_cursor(&frames, obj.start_time);
+            if (f64::from(ix) - obj_x).hypot(f64::from(iy) - obj_y) <= effective_radius {
+                best_dt = Some(0.0);
+            } else {
+                for f in &frames[lo..hi] {
+                    let dist = (f64::from(f.x) - obj_x).hypot(f64::from(f.y) - obj_y);
+                    if dist <= effective_radius {
+                        let adt = (f.time_ms as f64 - obj.start_time).abs();
+                        best_dt = Some(best_dt.map_or(adt, |cur| cur.min(adt)));
+                    }
+                }
+            }
+
+            if let Some(adt) = best_dt {
+                match obj.kind {
+                    HitObjectKind::Circle => {
+                        if adt <= w300 {
+                            sim_300 += 1;
+                        } else if adt <= w100 {
+                            sim_100 += 1;
+                        } else {
+                            sim_50 += 1;
+                        }
+                    }
+                    _ => {
+                        sim_slider_or_spin += 1;
+                    }
+                }
+                cur_streak += 1;
+                max_streak = max_streak.max(cur_streak);
+            } else {
+                sim_miss += 1;
+                cur_streak = 0;
+            }
+        }
+    }
+
+    let hit_slack = (total_objects / 25).max(1);
+    let slider_combo_slack = beatmap_max_combo.saturating_sub(total_objects as u32);
+    let achievable_combo_upper = (max_streak as u32)
+        .saturating_add(slider_combo_slack)
+        .saturating_add(hit_slack as u32);
+
+    let sim_hits_upper = sim_300 + sim_100 + sim_50 + sim_slider_or_spin + hit_slack;
+    let max_possible_300 = (sim_300 + sim_slider_or_spin + hit_slack).min(total_objects);
+    let upper_100 = sim_100.min(total_objects.saturating_sub(max_possible_300));
+    let upper_50 = sim_50.min(total_objects.saturating_sub(max_possible_300 + upper_100));
+    let simulated_accuracy = if total_objects > 0 {
+        ((300 * max_possible_300 + 100 * upper_100 + 50 * upper_50) as f64
+            / (300.0 * total_objects as f64))
+            * 100.0
+    } else {
+        100.0
+    };
+
+    if expected.passed {
+        let claimed_hits =
+            expected.count_300 as usize + expected.count_100 as usize + expected.count_50 as usize;
+        if claimed_hits > sim_hits_upper {
+            return Err(ReplayError::SimulationMismatch(
+                "claimed hits exceed simulated beatmap hits",
+            ));
+        }
+
+        if (expected.max_combo as u32) > achievable_combo_upper {
+            return Err(ReplayError::SimulationMismatch(
+                "claimed max_combo exceeds simulated achievable combo",
+            ));
+        }
+
+        let claimed_total = claimed_hits + expected.count_miss as usize;
+        if claimed_total > 0 {
+            let claimed_acc = ((300 * expected.count_300 as usize
+                + 100 * expected.count_100 as usize
+                + 50 * expected.count_50 as usize) as f64
+                / (300.0 * claimed_total as f64))
+                * 100.0;
+            if claimed_acc > simulated_accuracy + 8.0 {
+                return Err(ReplayError::SimulationMismatch(
+                    "claimed accuracy exceeds simulated hit windows",
+                ));
+            }
+        }
+    }
+
+    let tier = if is_relax {
+        ReplayVerificationTier::CursorSimulated
+    } else {
+        ReplayVerificationTier::SimulatedVerified
+    };
+
+    Ok(ReplaySimulationResult {
+        tier,
+        simulated_300: sim_300 + sim_slider_or_spin,
+        simulated_100: sim_100,
+        simulated_50: sim_50,
+        simulated_miss: sim_miss,
+        achievable_combo_upper,
+        simulated_accuracy,
+        total_objects,
+        note: if is_relax {
+            "relax cursor reachability verified against .osu"
+        } else {
+            "cursor position, key click edges, OD hit windows, and achievable combo verified against .osu"
+        },
+    })
 }
 
 #[cfg(test)]
@@ -442,5 +819,92 @@ mod tests {
             verify_replay_payload(&bad_frames, &sample_meta()),
             Err(ReplayError::MalformedFrames)
         ));
+    }
+
+    fn write_sample_osu_map(path: &std::path::Path) {
+        let osu = "osu file format v14\n\n\
+[General]\nMode: 0\n\n\
+[Difficulty]\nHPDrainRate:5\nCircleSize:4\nOverallDifficulty:8\nApproachRate:9\nSliderMultiplier:1.4\nSliderTickRate:1\n\n\
+[TimingPoints]\n0,500,4,1,0,100,1,0\n\n\
+[HitObjects]\n\
+100,100,1000,1,0,0:0:0:0:\n\
+200,100,1500,1,0,0:0:0:0:\n\
+300,100,2000,1,0,0:0:0:0:\n\
+400,100,2500,1,0,0:0:0:0:\n\
+100,200,3000,1,0,0:0:0:0:\n\
+200,200,3500,1,0,0:0:0:0:\n\
+300,200,4000,1,0,0:0:0:0:\n\
+400,200,4500,1,0,0:0:0:0:\n\
+100,300,5000,1,0,0:0:0:0:\n\
+200,300,5500,1,0,0:0:0:0:\n";
+        std::fs::write(path, osu).unwrap();
+    }
+
+    fn build_valid_10_circle_frames() -> String {
+        // Intro negative skip frame followed by exact cursor + click edges on all 10 circles.
+        "0|256|192|0,-100|256|192|0,\
+         1100|100|100|1,50|100|100|0,\
+         450|200|100|2,50|200|100|0,\
+         450|300|100|1,50|300|100|0,\
+         450|400|100|2,50|400|100|0,\
+         450|100|200|1,50|100|200|0,\
+         450|200|200|2,50|200|200|0,\
+         450|300|200|1,50|300|200|0,\
+         450|400|200|2,50|400|200|0,\
+         450|100|300|1,50|100|300|0,\
+         450|200|300|2,50|200|300|0,\
+         -12345|0|0|123"
+            .to_string()
+    }
+
+    #[test]
+    fn simulates_genuine_and_rejects_spoofed_replays_against_osu() {
+        let tmp_osu = std::env::temp_dir().join("osu_sim_test_10obj.osu");
+        write_sample_osu_map(&tmp_osu);
+
+        let lzma = compress_frames(&build_valid_10_circle_frames());
+        let expected_fc = ExpectedReplayMeta {
+            beatmap_md5: "00112233445566778899aabbccddeeff",
+            username: "SamplePlayer",
+            mode: 0,
+            score: 120_000,
+            max_combo: 10,
+            count_300: 10,
+            count_100: 0,
+            count_50: 0,
+            count_geki: 2,
+            count_katu: 0,
+            count_miss: 0,
+            mods: 0,
+            passed: true,
+        };
+        let verified = verify_replay_payload(&lzma, &expected_fc).unwrap();
+        let sim = simulate_replay_against_beatmap(&verified, &tmp_osu, &expected_fc, 10).unwrap();
+        assert_eq!(sim.tier, ReplayVerificationTier::SimulatedVerified);
+        assert_eq!(sim.simulated_300, 10);
+        assert_eq!(sim.simulated_miss, 0);
+
+        // Relax mode classifies as CursorSimulated (not full SimulatedVerified).
+        let relax_frames = build_valid_10_circle_frames().replace("|1,", "|0,").replace("|2,", "|0,");
+        let relax_lzma = compress_frames(&relax_frames);
+        let mut relax_meta = expected_fc.clone();
+        relax_meta.mods = MOD_RELAX;
+        let v_relax = verify_replay_payload(&relax_lzma, &relax_meta).unwrap();
+        let sim_relax = simulate_replay_against_beatmap(&v_relax, &tmp_osu, &relax_meta, 10).unwrap();
+        assert_eq!(sim_relax.tier, ReplayVerificationTier::CursorSimulated);
+
+        // Normal play with zero click edges must be rejected!
+        let err_noclick = simulate_replay_against_beatmap(&v_relax, &tmp_osu, &expected_fc, 10);
+        assert!(matches!(err_noclick, Err(ReplayError::SimulationMismatch(_))));
+
+        // Replay whose cursor stays far away from circles must reject claimed FC!
+        let wrong_cursor = compress_frames(
+            "1000|10|10|1,50|10|10|0,450|10|10|1,50|10|10|0,450|10|10|1,50|10|10|0,-12345|0|0|1",
+        );
+        let v_wrong = verify_replay_payload(&wrong_cursor, &expected_fc).unwrap();
+        let err_wrong = simulate_replay_against_beatmap(&v_wrong, &tmp_osu, &expected_fc, 10);
+        assert!(matches!(err_wrong, Err(ReplayError::SimulationMismatch(_))));
+
+        let _ = std::fs::remove_file(&tmp_osu);
     }
 }

@@ -195,74 +195,75 @@ pub fn decrypt_cbc_pkcs7(
     Ok(out)
 }
 
+fn sub_bytes(state: &mut [u8; 32]) {
+    for s in state.iter_mut() {
+        *s = SBOX[*s as usize];
+    }
+}
+
+fn shift_rows(state: &mut [u8; 32]) {
+    const SHIFTS: [usize; 4] = [0, 1, 3, 4];
+    for (row, &shift) in SHIFTS.iter().enumerate() {
+        if shift == 0 {
+            continue;
+        }
+        let mut row_bytes = [0u8; NB];
+        for col in 0..NB {
+            row_bytes[col] = state[col * 4 + row];
+        }
+        for col in 0..NB {
+            state[col * 4 + row] = row_bytes[(col + shift) % NB];
+        }
+    }
+}
+
+fn mix_columns(state: &mut [u8; 32]) {
+    for col in 0..NB {
+        let idx = col * 4;
+        let a0 = state[idx];
+        let a1 = state[idx + 1];
+        let a2 = state[idx + 2];
+        let a3 = state[idx + 3];
+        state[idx] = gf_mul(a0, 2) ^ gf_mul(a1, 3) ^ a2 ^ a3;
+        state[idx + 1] = a0 ^ gf_mul(a1, 2) ^ gf_mul(a2, 3) ^ a3;
+        state[idx + 2] = a0 ^ a1 ^ gf_mul(a2, 2) ^ gf_mul(a3, 3);
+        state[idx + 3] = gf_mul(a0, 3) ^ a1 ^ a2 ^ gf_mul(a3, 2);
+    }
+}
+
+/// Encrypts a plaintext buffer using Rijndael-256 (256-bit block, 256-bit key) CBC + PKCS#7.
+pub fn encrypt_cbc_pkcs7(plaintext: &[u8], key: &[u8; 32], iv: &[u8; 32]) -> Vec<u8> {
+    let round_keys = expand_key(key);
+    let pad = 32 - (plaintext.len() % 32);
+    let mut padded = plaintext.to_vec();
+    padded.extend(std::iter::repeat_n(pad as u8, pad));
+
+    let mut out = Vec::with_capacity(padded.len());
+    let mut prev = *iv;
+    for chunk in padded.as_chunks::<32>().0 {
+        let mut state = [0u8; 32];
+        for i in 0..32 {
+            state[i] = chunk[i] ^ prev[i];
+        }
+        add_round_key(&mut state, &round_keys[0]);
+        for round_key in round_keys.iter().take(NR).skip(1) {
+            sub_bytes(&mut state);
+            shift_rows(&mut state);
+            mix_columns(&mut state);
+            add_round_key(&mut state, round_key);
+        }
+        sub_bytes(&mut state);
+        shift_rows(&mut state);
+        add_round_key(&mut state, &round_keys[NR]);
+        out.extend_from_slice(&state);
+        prev = state;
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn sub_bytes(state: &mut [u8; 32]) {
-        for s in state.iter_mut() {
-            *s = SBOX[*s as usize];
-        }
-    }
-
-    fn shift_rows(state: &mut [u8; 32]) {
-        const SHIFTS: [usize; 4] = [0, 1, 3, 4];
-        for (row, &shift) in SHIFTS.iter().enumerate() {
-            if shift == 0 {
-                continue;
-            }
-            let mut row_bytes = [0u8; NB];
-            for col in 0..NB {
-                row_bytes[col] = state[col * 4 + row];
-            }
-            for col in 0..NB {
-                state[col * 4 + row] = row_bytes[(col + shift) % NB];
-            }
-        }
-    }
-
-    fn mix_columns(state: &mut [u8; 32]) {
-        for col in 0..NB {
-            let idx = col * 4;
-            let a0 = state[idx];
-            let a1 = state[idx + 1];
-            let a2 = state[idx + 2];
-            let a3 = state[idx + 3];
-            state[idx] = gf_mul(a0, 2) ^ gf_mul(a1, 3) ^ a2 ^ a3;
-            state[idx + 1] = a0 ^ gf_mul(a1, 2) ^ gf_mul(a2, 3) ^ a3;
-            state[idx + 2] = a0 ^ a1 ^ gf_mul(a2, 2) ^ gf_mul(a3, 3);
-            state[idx + 3] = gf_mul(a0, 3) ^ a1 ^ a2 ^ gf_mul(a3, 2);
-        }
-    }
-
-    fn encrypt_cbc_pkcs7(plaintext: &[u8], key: &[u8; 32], iv: &[u8; 32]) -> Vec<u8> {
-        let round_keys = expand_key(key);
-        let pad = 32 - (plaintext.len() % 32);
-        let mut padded = plaintext.to_vec();
-        padded.extend(std::iter::repeat_n(pad as u8, pad));
-
-        let mut out = Vec::with_capacity(padded.len());
-        let mut prev = *iv;
-        for chunk in padded.as_chunks::<32>().0 {
-            let mut state = [0u8; 32];
-            for i in 0..32 {
-                state[i] = chunk[i] ^ prev[i];
-            }
-            add_round_key(&mut state, &round_keys[0]);
-            for round_key in round_keys.iter().take(NR).skip(1) {
-                sub_bytes(&mut state);
-                shift_rows(&mut state);
-                mix_columns(&mut state);
-                add_round_key(&mut state, round_key);
-            }
-            sub_bytes(&mut state);
-            shift_rows(&mut state);
-            add_round_key(&mut state, &round_keys[NR]);
-            out.extend_from_slice(&state);
-            prev = state;
-        }
-        out
-    }
 
     #[test]
     fn roundtrip_cbc_score_payload() {

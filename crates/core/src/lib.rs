@@ -20,7 +20,10 @@ pub use pp::{
     calculate_pp_breakdown, calculate_pp_from_file, format_mods, parse_mods_str, PpBreakdown,
     PpSummary,
 };
-pub use replay::{verify_replay_payload, ExpectedReplayMeta, ReplayError, VerifiedReplay};
+pub use replay::{
+    simulate_replay_against_beatmap, verify_replay_payload, ExpectedReplayMeta, ReplayError,
+    ReplayFrame, ReplaySimulationResult, ReplayVerificationTier, VerifiedReplay,
+};
 
 use thiserror::Error;
 
