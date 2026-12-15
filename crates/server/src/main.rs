@@ -35,9 +35,17 @@ async fn main() -> anyhow::Result<()> {
 
     let db = Database::connect(&config.database_url).await?;
 
-    // Optional CLI flag: `--promote-owner <username>` to safely grant Owner role.
+    // Optional CLI flags: `--version` / `-V` and `--promote-owner <username>`.
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
+        if arg == "--version" || arg == "-V" {
+            println!(
+                "osu!RustMambo {} ({})",
+                env!("CARGO_PKG_VERSION"),
+                env!("OSU_GIT_COMMIT")
+            );
+            return Ok(());
+        }
         if arg == "--promote-owner" {
             let username = args
                 .next()
@@ -62,7 +70,10 @@ async fn main() -> anyhow::Result<()> {
     let app = build_router(state);
 
     let listener = tokio::net::TcpListener::bind(&bind_addr).await?;
-    info!("{server_name} all-in-one server listening on http://{bind_addr}");
+    info!(
+        commit = env!("OSU_GIT_COMMIT"),
+        "{server_name} all-in-one server listening on http://{bind_addr}"
+    );
     info!("osu!stable client launch flag: -devserver {bind_addr}");
 
     axum::serve(
@@ -200,6 +211,9 @@ async fn shutdown_signal() {
     let _ = tokio::signal::ctrl_c().await;
     info!("Shutdown signal received, stopping server...");
 }
+
+#[cfg(test)]
+mod e2e_tests;
 
 #[cfg(test)]
 mod tests {

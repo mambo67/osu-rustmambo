@@ -343,6 +343,7 @@ impl Database {
                 s.perfect,
                 s.mods,
                 s.pp,
+                s.verification_status,
                 s.created_at
              FROM scores s
              JOIN users u ON u.id = s.user_id
@@ -381,6 +382,7 @@ impl Database {
                 s.perfect,
                 s.mods,
                 s.pp,
+                s.verification_status,
                 s.created_at
              FROM scores s
              JOIN users u ON u.id = s.user_id
@@ -400,9 +402,29 @@ impl Database {
         &self,
         input: &NewScoreInput,
     ) -> Result<ScoreSubmissionOutcome, CoreError> {
-        let old_rank = self.get_global_rank(input.user_id, input.mode).await?;
-        let old_stats = self
-            .get_user_stats(input.user_id, input.mode)
+        let mut conn = self.pool.acquire().await?;
+        sqlx::query("BEGIN IMMEDIATE").execute(&mut *conn).await?;
+
+        let result: Result<ScoreSubmissionOutcome, CoreError> = async {
+            let old_rank: i32 = sqlx::query_as::<_, (i64,)>(
+                "SELECT COUNT(*) + 1 FROM user_stats s
+                 JOIN users u ON u.id = s.user_id
+                 WHERE s.mode = ?1 AND u.id != 1
+                   AND s.pp > COALESCE((SELECT pp FROM user_stats WHERE user_id = ?2 AND mode = ?1), 0.0)",
+            )
+            .bind(input.mode)
+            .bind(input.user_id)
+            .fetch_one(&mut *conn)
+            .await
+            .map(|(r,)| r as i32)?;
+
+            let old_stats = sqlx::query_as::<_, UserStatsRecord>(
+                "SELECT user_id, mode, total_score, ranked_score, playcount, accuracy, pp
+                 FROM user_stats WHERE user_id = ?1 AND mode = ?2",
+            )
+            .bind(input.user_id)
+            .bind(input.mode)
+            .fetch_optional(&mut *conn)
             .await?
             .unwrap_or(UserStatsRecord {
                 user_id: input.user_id,
@@ -414,154 +436,175 @@ impl Database {
                 pp: 0.0,
             });
 
-        let mut tx = self.pool.begin().await?;
+            let mut is_new_best = false;
+            let score_status: i64 = if !input.passed {
+                0
+            } else if !input.beatmap_ranked {
+                1
+            } else {
+                let prev_best: Option<(i64, i64)> = sqlx::query_as(
+                    "SELECT id, score FROM scores
+                     WHERE user_id = ?1 AND beatmap_md5 = ?2 AND mode = ?3 AND status = 2
+                     LIMIT 1",
+                )
+                .bind(input.user_id)
+                .bind(&input.beatmap_md5)
+                .bind(input.mode)
+                .fetch_optional(&mut *conn)
+                .await?;
 
-        let mut is_new_best = false;
-        let score_status: i64 = if !input.passed {
-            0
-        } else if !input.beatmap_ranked {
-            1
-        } else {
-            let prev_best: Option<(i64, i64)> = sqlx::query_as(
-                "SELECT id, score FROM scores
-                 WHERE user_id = ?1 AND beatmap_md5 = ?2 AND mode = ?3 AND status = 2
-                 LIMIT 1",
+                match prev_best {
+                    Some((prev_id, prev_score)) if input.score > prev_score => {
+                        sqlx::query("UPDATE scores SET status = 1 WHERE id = ?1")
+                            .bind(prev_id)
+                            .execute(&mut *conn)
+                            .await?;
+                        is_new_best = true;
+                        2
+                    }
+                    Some(_) => 1,
+                    None => {
+                        is_new_best = true;
+                        2
+                    }
+                }
+            };
+
+            let insert_res = sqlx::query(
+                "INSERT INTO scores (
+                    user_id, beatmap_md5, mode, score, max_combo,
+                    count_300, count_100, count_50, count_miss, count_katu, count_geki,
+                    perfect, mods, grade, accuracy, pp, status, verification_status
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
             )
             .bind(input.user_id)
             .bind(&input.beatmap_md5)
             .bind(input.mode)
-            .fetch_optional(&mut *tx)
+            .bind(input.score)
+            .bind(input.max_combo)
+            .bind(input.count_300)
+            .bind(input.count_100)
+            .bind(input.count_50)
+            .bind(input.count_miss)
+            .bind(input.count_katu)
+            .bind(input.count_geki)
+            .bind(if input.perfect { 1_i64 } else { 0_i64 })
+            .bind(input.mods)
+            .bind(&input.grade)
+            .bind(input.accuracy)
+            .bind(input.pp)
+            .bind(score_status)
+            .bind(&input.verification_status)
+            .execute(&mut *conn)
             .await?;
 
-            match prev_best {
-                Some((prev_id, prev_score)) if input.score > prev_score => {
-                    sqlx::query("UPDATE scores SET status = 1 WHERE id = ?1")
-                        .bind(prev_id)
-                        .execute(&mut *tx)
-                        .await?;
-                    is_new_best = true;
-                    2
-                }
-                Some(_) => 1,
-                None => {
-                    is_new_best = true;
-                    2
-                }
+            let score_id = insert_res.last_insert_rowid();
+
+            let top_scores: Vec<(f64, f64, i64)> = sqlx::query_as(
+                "SELECT pp, accuracy, score FROM scores
+                 WHERE user_id = ?1 AND mode = ?2 AND status = 2
+                 ORDER BY pp DESC, score DESC
+                 LIMIT 100",
+            )
+            .bind(input.user_id)
+            .bind(input.mode)
+            .fetch_all(&mut *conn)
+            .await?;
+
+            let (ranked_score_sum,): (i64,) = sqlx::query_as(
+                "SELECT COALESCE(SUM(score), 0) FROM scores
+                 WHERE user_id = ?1 AND mode = ?2 AND status = 2",
+            )
+            .bind(input.user_id)
+            .bind(input.mode)
+            .fetch_one(&mut *conn)
+            .await?;
+
+            let mut weighted_pp = 0.0_f64;
+            let mut weighted_acc_num = 0.0_f64;
+            let mut weighted_acc_den = 0.0_f64;
+            for (idx, (pp, acc, _)) in top_scores.iter().enumerate() {
+                let weight = 0.95_f64.powi(idx as i32);
+                weighted_pp += pp * weight;
+                weighted_acc_num += acc * weight;
+                weighted_acc_den += weight;
             }
-        };
+            let new_accuracy = if weighted_acc_den > 0.0 {
+                weighted_acc_num / weighted_acc_den
+            } else {
+                old_stats.accuracy
+            };
 
-        let insert_res = sqlx::query(
-            "INSERT INTO scores (
-                user_id, beatmap_md5, mode, score, max_combo,
-                count_300, count_100, count_50, count_miss, count_katu, count_geki,
-                perfect, mods, grade, accuracy, pp, status
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
-        )
-        .bind(input.user_id)
-        .bind(&input.beatmap_md5)
-        .bind(input.mode)
-        .bind(input.score)
-        .bind(input.max_combo)
-        .bind(input.count_300)
-        .bind(input.count_100)
-        .bind(input.count_50)
-        .bind(input.count_miss)
-        .bind(input.count_katu)
-        .bind(input.count_geki)
-        .bind(if input.perfect { 1_i64 } else { 0_i64 })
-        .bind(input.mods)
-        .bind(&input.grade)
-        .bind(input.accuracy)
-        .bind(input.pp)
-        .bind(score_status)
-        .execute(&mut *tx)
-        .await?;
+            let new_total_score = old_stats.total_score + input.score;
+            let new_playcount = old_stats.playcount + 1;
 
-        let score_id = insert_res.last_insert_rowid();
+            sqlx::query(
+                "UPDATE user_stats
+                 SET total_score = ?3,
+                     ranked_score = ?4,
+                     playcount = ?5,
+                     accuracy = ?6,
+                     pp = ?7
+                 WHERE user_id = ?1 AND mode = ?2",
+            )
+            .bind(input.user_id)
+            .bind(input.mode)
+            .bind(new_total_score)
+            .bind(ranked_score_sum)
+            .bind(new_playcount)
+            .bind(new_accuracy)
+            .bind(weighted_pp)
+            .execute(&mut *conn)
+            .await?;
 
-        let top_scores: Vec<(f64, f64, i64)> = sqlx::query_as(
-            "SELECT pp, accuracy, score FROM scores
-             WHERE user_id = ?1 AND mode = ?2 AND status = 2
-             ORDER BY pp DESC, score DESC
-             LIMIT 100",
-        )
-        .bind(input.user_id)
-        .bind(input.mode)
-        .fetch_all(&mut *tx)
-        .await?;
+            let new_rank: i32 = sqlx::query_as::<_, (i64,)>(
+                "SELECT COUNT(*) + 1 FROM user_stats s
+                 JOIN users u ON u.id = s.user_id
+                 WHERE s.mode = ?1 AND u.id != 1
+                   AND s.pp > COALESCE((SELECT pp FROM user_stats WHERE user_id = ?2 AND mode = ?1), 0.0)",
+            )
+            .bind(input.mode)
+            .bind(input.user_id)
+            .fetch_one(&mut *conn)
+            .await
+            .map(|(r,)| r as i32)?;
 
-        let (ranked_score_sum,): (i64,) = sqlx::query_as(
-            "SELECT COALESCE(SUM(score), 0) FROM scores
-             WHERE user_id = ?1 AND mode = ?2 AND status = 2",
-        )
-        .bind(input.user_id)
-        .bind(input.mode)
-        .fetch_one(&mut *tx)
-        .await?;
+            let updated_stats = UserStatsRecord {
+                user_id: input.user_id,
+                mode: input.mode,
+                total_score: new_total_score,
+                ranked_score: ranked_score_sum,
+                playcount: new_playcount,
+                accuracy: new_accuracy,
+                pp: weighted_pp,
+            };
 
-        let mut weighted_pp = 0.0_f64;
-        let mut weighted_acc_num = 0.0_f64;
-        let mut weighted_acc_den = 0.0_f64;
-        for (idx, (pp, acc, _)) in top_scores.iter().enumerate() {
-            let weight = 0.95_f64.powi(idx as i32);
-            weighted_pp += pp * weight;
-            weighted_acc_num += acc * weight;
-            weighted_acc_den += weight;
+            Ok(ScoreSubmissionOutcome {
+                score_id,
+                is_new_best,
+                old_rank,
+                new_rank,
+                old_pp: old_stats.pp,
+                new_pp: weighted_pp,
+                old_ranked_score: old_stats.ranked_score,
+                new_ranked_score: ranked_score_sum,
+                old_accuracy: old_stats.accuracy,
+                new_accuracy,
+                stats: updated_stats,
+            })
         }
-        let new_accuracy = if weighted_acc_den > 0.0 {
-            weighted_acc_num / weighted_acc_den
-        } else {
-            old_stats.accuracy
-        };
+        .await;
 
-        let new_total_score = old_stats.total_score + input.score;
-        let new_playcount = old_stats.playcount + 1;
-
-        sqlx::query(
-            "UPDATE user_stats
-             SET total_score = ?3,
-                 ranked_score = ?4,
-                 playcount = ?5,
-                 accuracy = ?6,
-                 pp = ?7
-             WHERE user_id = ?1 AND mode = ?2",
-        )
-        .bind(input.user_id)
-        .bind(input.mode)
-        .bind(new_total_score)
-        .bind(ranked_score_sum)
-        .bind(new_playcount)
-        .bind(new_accuracy)
-        .bind(weighted_pp)
-        .execute(&mut *tx)
-        .await?;
-
-        tx.commit().await?;
-
-        let new_rank = self.get_global_rank(input.user_id, input.mode).await?;
-        let updated_stats = UserStatsRecord {
-            user_id: input.user_id,
-            mode: input.mode,
-            total_score: new_total_score,
-            ranked_score: ranked_score_sum,
-            playcount: new_playcount,
-            accuracy: new_accuracy,
-            pp: weighted_pp,
-        };
-
-        Ok(ScoreSubmissionOutcome {
-            score_id,
-            is_new_best,
-            old_rank,
-            new_rank,
-            old_pp: old_stats.pp,
-            new_pp: weighted_pp,
-            old_ranked_score: old_stats.ranked_score,
-            new_ranked_score: ranked_score_sum,
-            old_accuracy: old_stats.accuracy,
-            new_accuracy,
-            stats: updated_stats,
-        })
+        match result {
+            Ok(outcome) => {
+                sqlx::query("COMMIT").execute(&mut *conn).await?;
+                Ok(outcome)
+            }
+            Err(e) => {
+                let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+                Err(e)
+            }
+        }
     }
 
     /// Returns a player's top PP plays for their Web UI profile.
@@ -584,6 +627,7 @@ impl Database {
                 s.grade,
                 s.accuracy,
                 s.pp,
+                s.verification_status,
                 s.created_at
              FROM scores s
              LEFT JOIN beatmaps b ON b.md5 = s.beatmap_md5
@@ -619,6 +663,7 @@ impl Database {
                 s.grade,
                 s.accuracy,
                 s.pp,
+                s.verification_status,
                 s.created_at
              FROM scores s
              LEFT JOIN beatmaps b ON b.md5 = s.beatmap_md5

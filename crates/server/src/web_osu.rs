@@ -8,8 +8,8 @@ use axum::{
 use bancho_protocol::PacketWriter;
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use osu_aio_core::{
-    calculate_pp_from_file, rijndael256, verify_replay_payload, BeatmapScoreEntry,
-    ExpectedReplayMeta, NewScoreInput,
+    calculate_pp_from_file, rijndael256, simulate_replay_against_beatmap, verify_replay_payload,
+    BeatmapScoreEntry, ExpectedReplayMeta, NewScoreInput, ReplayVerificationTier,
 };
 use serde::Deserialize;
 use tracing::{info, warn};
@@ -336,34 +336,33 @@ pub async fn submit_score(
     }
 
     // Verify replay payload (raw LZMA stream or full `.osr` file) + frame syntax.
-    let verified_replay_bytes: Option<Vec<u8>> = match replay_bytes
+    let expected_meta = ExpectedReplayMeta {
+        beatmap_md5: &beatmap_md5,
+        username: &user.username,
+        mode: mode as u8,
+        score: score.min(i32::MAX as i64) as i32,
+        max_combo: max_combo.min(u16::MAX as i64) as u16,
+        count_300: count_300.min(u16::MAX as i64) as u16,
+        count_100: count_100.min(u16::MAX as i64) as u16,
+        count_50: count_50.min(u16::MAX as i64) as u16,
+        count_geki: count_geki.min(u16::MAX as i64) as u16,
+        count_katu: count_katu.min(u16::MAX as i64) as u16,
+        count_miss: count_miss.min(u16::MAX as i64) as u16,
+        mods: mods as u32,
+        passed,
+    };
+
+    let verified_replay = match replay_bytes
         .as_deref()
         .filter(|b| !b.is_empty() && b.len() <= 10 * 1024 * 1024)
     {
-        Some(raw) => {
-            let expected = ExpectedReplayMeta {
-                beatmap_md5: &beatmap_md5,
-                username: &user.username,
-                mode: mode as u8,
-                score: score.min(i32::MAX as i64) as i32,
-                max_combo: max_combo.min(u16::MAX as i64) as u16,
-                count_300: count_300.min(u16::MAX as i64) as u16,
-                count_100: count_100.min(u16::MAX as i64) as u16,
-                count_50: count_50.min(u16::MAX as i64) as u16,
-                count_geki: count_geki.min(u16::MAX as i64) as u16,
-                count_katu: count_katu.min(u16::MAX as i64) as u16,
-                count_miss: count_miss.min(u16::MAX as i64) as u16,
-                mods: mods as u32,
-                passed,
-            };
-            match verify_replay_payload(raw, &expected) {
-                Ok(v) => Some(v.raw_lzma_bytes),
-                Err(e) => {
-                    warn!(username = %user.username, "rejected invalid replay payload: {e}");
-                    return (StatusCode::BAD_REQUEST, "error: no").into_response();
-                }
+        Some(raw) => match verify_replay_payload(raw, &expected_meta) {
+            Ok(v) => Some(v),
+            Err(e) => {
+                warn!(username = %user.username, "rejected invalid replay payload: {e}");
+                return (StatusCode::BAD_REQUEST, "error: no").into_response();
             }
-        }
+        },
         None => {
             if passed && leaderboard_ranked {
                 warn!(username = %user.username, "rejected ranked score without replay payload");
@@ -373,9 +372,15 @@ pub async fn submit_score(
         }
     };
 
-    let pp = if let Some(path) = osu_path {
+    let mut verification_status = if verified_replay.is_some() {
+        ReplayVerificationTier::StructuralOnly.as_str().to_string()
+    } else {
+        "unverified".to_string()
+    };
+
+    let pp = if let Some(ref path) = osu_path {
         match calculate_pp_from_file(
-            &path,
+            path,
             mods as u32,
             max_combo as u32,
             accuracy,
@@ -403,6 +408,25 @@ pub async fn submit_score(
                         return (StatusCode::BAD_REQUEST, "error: no").into_response();
                     }
                 }
+                if let Some(ref verified) = verified_replay {
+                    match simulate_replay_against_beatmap(
+                        verified,
+                        path,
+                        &expected_meta,
+                        summary.max_combo,
+                    ) {
+                        Ok(sim) => {
+                            verification_status = sim.tier.as_str().to_string();
+                        }
+                        Err(e) => {
+                            warn!(
+                                username = %user.username,
+                                "rejected score failing .osu replay simulation: {e}"
+                            );
+                            return (StatusCode::BAD_REQUEST, "error: no").into_response();
+                        }
+                    }
+                }
                 if passed && awards_pp {
                     summary.pp
                 } else {
@@ -417,6 +441,8 @@ pub async fn submit_score(
     } else {
         0.0
     };
+
+    let verified_replay_bytes = verified_replay.map(|v| v.raw_lzma_bytes);
 
     let old_total_score = state
         .db
@@ -448,6 +474,7 @@ pub async fn submit_score(
             pp,
             passed,
             beatmap_ranked: leaderboard_ranked,
+            verification_status,
         })
         .await
     {

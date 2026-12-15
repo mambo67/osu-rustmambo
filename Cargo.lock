@@ -1272,6 +1272,8 @@ dependencies = [
  "base64 0.22.1",
  "chrono",
  "dashmap",
+ "lzma-rs",
+ "md5",
  "mime_guess",
  "osu-aio-core",
  "reqwest",
