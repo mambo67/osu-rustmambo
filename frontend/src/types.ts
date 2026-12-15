@@ -1,0 +1,145 @@
+export type RoleName = "owner" | "admin" | "mod" | "bat" | "supporter" | "player";
+
+export type VerificationStatus =
+  | "simulated_verified"
+  | "cursor_simulated"
+  | "structural_only"
+  | "unverified"
+  | string;
+
+export interface AuthUser {
+  id: number;
+  username: string;
+  email?: string;
+  country: string;
+  privileges: number;
+  role: RoleName;
+  created_at?: string;
+}
+
+export interface HealthResponse {
+  status: string;
+  server_name: string;
+  domain: string;
+  port: number;
+  commit?: string;
+}
+
+export interface ServerStats {
+  server_name: string;
+  domain?: string;
+  online_users: number;
+  registered_users: number;
+  total_scores: number;
+  total_beatmaps: number;
+  registration_enabled: boolean;
+  discord_url?: string | null;
+  announcements?: string[];
+}
+
+export interface LeaderboardRow {
+  rank: number;
+  user_id: number;
+  username: string;
+  country: string;
+  role: RoleName;
+  pp: number;
+  accuracy: number;
+  playcount: number;
+  ranked_score: number;
+  total_score: number;
+}
+
+export interface OnlinePlayer {
+  user_id: number;
+  username: string;
+  country: string;
+  role: RoleName;
+  info_text: string;
+  pp: number;
+}
+
+export interface UserScoreEntry {
+  id: number;
+  beatmap_md5: string;
+  beatmap_title: string;
+  beatmap_version: string;
+  mode: number;
+  score: number;
+  max_combo: number;
+  mods: number;
+  grade: string;
+  accuracy: number;
+  pp: number;
+  status: number;
+  verification_status: VerificationStatus;
+  ranking_eligible: boolean;
+  has_replay: boolean;
+  created_at: string;
+}
+
+export interface RecentScoreActivity {
+  id: number;
+  user_id: number;
+  username: string;
+  country: string;
+  beatmap_md5: string;
+  beatmap_title: string;
+  beatmap_version: string;
+  mode: number;
+  score: number;
+  max_combo: number;
+  mods: number;
+  grade: string;
+  accuracy: number;
+  pp: number;
+  verification_status: VerificationStatus;
+  ranking_eligible: boolean;
+  has_replay: boolean;
+  created_at: string;
+}
+
+export interface UserProfile {
+  user: {
+    id: number;
+    username: string;
+    safe_name: string;
+    country: string;
+    privileges: number;
+    role: RoleName;
+    created_at: string;
+  };
+  mode: number;
+  global_rank: number;
+  online: boolean;
+  stats: {
+    user_id: number;
+    mode: number;
+    pp: number;
+    accuracy: number;
+    playcount: number;
+    ranked_score: number;
+    total_score: number;
+  } | null;
+  top_scores: UserScoreEntry[];
+  recent_scores: UserScoreEntry[];
+}
+
+export interface BeatmapRow {
+  id: number;
+  set_id: number;
+  md5: string;
+  title: string;
+  artist: string;
+  version: string;
+  status: number;
+  stars: number;
+}
+
+export interface ModeMeta {
+  id: number;
+  label: string;
+  shortLabel: string;
+  experimental: boolean;
+  statusTag: string;
+}

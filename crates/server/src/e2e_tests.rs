@@ -537,6 +537,52 @@ async fn e2e_osu_stable_gameplay_and_replay_verification_flow() {
     assert_eq!(after_rx["stats"]["ranked_score"], 12_000);
     assert_eq!(after_rx["stats"]["total_score"], 15_000);
     assert_eq!(after_rx["stats"]["playcount"], 2);
+    assert!(after_rx["user"].get("email").is_none(), "public user profile must not leak email");
+    assert_eq!(after_rx["top_scores"][0]["has_replay"], true);
+
+    // 11. Public `/api/scores/recent` returns only ranking-eligible plays and no private data
+    let recent_public: Value = client
+        .get(format!("{}/api/scores/recent?limit=5", env.base_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let recent_arr = recent_public.as_array().unwrap();
+    assert_eq!(recent_arr.len(), 1);
+    assert_eq!(recent_arr[0]["id"], score_id);
+    assert_eq!(recent_arr[0]["has_replay"], true);
+    assert!(recent_arr[0].get("email").is_none());
+
+    // 12. Public Web `.osr` download packages a valid `.osr` header matching the stored score
+    let web_osr = client
+        .get(format!("{}/api/replays/{}", env.base_url, score_id))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(web_osr.status(), reqwest::StatusCode::OK);
+    let osr_dl_bytes = web_osr.bytes().await.unwrap();
+    let verified_dl = osu_aio_core::verify_replay_payload(
+        &osr_dl_bytes,
+        &osu_aio_core::ExpectedReplayMeta {
+            beatmap_md5: &beatmap_md5,
+            username: "TestGamer",
+            mode: 0,
+            score: 12_000,
+            max_combo: 10,
+            count_300: 10,
+            count_100: 0,
+            count_50: 0,
+            count_geki: 2,
+            count_katu: 0,
+            count_miss: 0,
+            mods: 0,
+            passed: true,
+        },
+    )
+    .unwrap();
+    assert!(verified_dl.had_osr_header);
 }
 
 #[tokio::test]

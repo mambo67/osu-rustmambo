@@ -7,8 +7,8 @@ use sqlx::SqlitePool;
 use crate::auth::{hash_plaintext_password, to_safe_name, verify_osu_md5, verify_plaintext_password};
 use crate::models::{
     is_score_ranking_eligible, BeatmapRecord, BeatmapScoreEntry, ChannelRecord, LeaderboardEntry,
-    NewScoreInput, ScoreSubmissionOutcome, ServerOverviewStats, UserRecord, UserScoreEntry,
-    UserStatsRecord, PRIV_FULL_OWNER, PRIV_PLAYER,
+    NewScoreInput, RecentScoreActivity, ReplayScoreMetadata, ScoreSubmissionOutcome,
+    ServerOverviewStats, UserRecord, UserScoreEntry, UserStatsRecord, PRIV_FULL_OWNER, PRIV_PLAYER,
 };
 use crate::CoreError;
 
@@ -761,6 +761,76 @@ impl Database {
             .fetch_all(&self.pool)
             .await?;
         Ok(rows)
+    }
+
+    /// Returns the latest ranking-eligible public score activities across all players.
+    pub async fn get_recent_eligible_scores(
+        &self,
+        limit: i64,
+    ) -> Result<Vec<RecentScoreActivity>, CoreError> {
+        let sql = format!(
+            "SELECT
+                s.id,
+                s.user_id,
+                u.username,
+                u.country,
+                s.beatmap_md5,
+                COALESCE(b.artist || ' - ' || b.title, s.beatmap_md5) AS beatmap_title,
+                COALESCE(b.version, 'Unknown') AS beatmap_version,
+                s.mode,
+                s.score,
+                s.max_combo,
+                s.mods,
+                s.grade,
+                s.accuracy,
+                s.pp,
+                s.verification_status,
+                1 AS ranking_eligible,
+                s.created_at
+             FROM scores s
+             JOIN users u ON u.id = s.user_id
+             LEFT JOIN beatmaps b ON b.md5 = s.beatmap_md5
+             WHERE u.id != 1 AND {RANKING_ELIGIBLE_PREDICATE}
+             ORDER BY s.id DESC
+             LIMIT ?1"
+        );
+        let rows = sqlx::query_as::<_, RecentScoreActivity>(&sql)
+            .bind(limit.clamp(1, 20))
+            .fetch_all(&self.pool)
+            .await?;
+        Ok(rows)
+    }
+
+    /// Fetches public score metadata required to package a `.osr` download for `score_id`.
+    pub async fn get_score_for_replay_download(
+        &self,
+        score_id: i64,
+    ) -> Result<Option<ReplayScoreMetadata>, CoreError> {
+        let row = sqlx::query_as::<_, ReplayScoreMetadata>(
+            "SELECT
+                s.id,
+                s.mode,
+                s.beatmap_md5,
+                u.username,
+                s.count_300,
+                s.count_100,
+                s.count_50,
+                s.count_geki,
+                s.count_katu,
+                s.count_miss,
+                s.score,
+                s.max_combo,
+                s.perfect,
+                s.mods
+             FROM scores s
+             JOIN users u ON u.id = s.user_id
+             WHERE s.id = ?1 AND u.id != 1
+             LIMIT 1",
+        )
+        .bind(score_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row)
     }
 
     /// Checks whether a score ID exists in the database before serving its `.osr` file.

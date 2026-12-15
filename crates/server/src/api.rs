@@ -1,13 +1,15 @@
 use std::net::{IpAddr, SocketAddr};
+use std::path::PathBuf;
 
 use axum::{
     extract::{ConnectInfo, Path, Query, State},
-    http::{header, HeaderMap, StatusCode},
+    http::{header, HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
     Json,
 };
 use osu_aio_core::{
-    is_admin_or_owner, is_owner, privileges_for_role, role_from_privileges, CoreError, UserRecord,
+    encode_osr_file, is_admin_or_owner, is_owner, privileges_for_role, role_from_privileges,
+    CoreError, UserRecord, UserScoreEntry,
 };
 use serde::{Deserialize, Serialize};
 
@@ -153,16 +155,146 @@ pub async fn health(State(state): State<AppState>) -> impl IntoResponse {
 /// `GET /api/stats`
 pub async fn server_stats(State(state): State<AppState>) -> Response {
     match state.db.get_overview_stats().await {
-        Ok(overview) => Json(serde_json::json!({
-            "server_name": state.config.server_name,
-            "online_users": state.sessions.len(),
-            "registered_users": overview.registered_users,
-            "total_scores": overview.total_scores,
-            "total_beatmaps": overview.total_beatmaps,
-            "registration_enabled": state.config.registration_enabled,
-        }))
-        .into_response(),
+        Ok(overview) => {
+            let discord_url = state
+                .config
+                .discord_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            Json(serde_json::json!({
+                "server_name": state.config.server_name,
+                "domain": state.config.domain,
+                "online_users": state.sessions.len(),
+                "registered_users": overview.registered_users,
+                "total_scores": overview.total_scores,
+                "total_beatmaps": overview.total_beatmaps,
+                "registration_enabled": state.config.registration_enabled,
+                "discord_url": discord_url,
+                "announcements": state.config.announcements,
+            }))
+            .into_response()
+        }
         Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+fn replay_file_exists(data_dir: &str, score_id: i64) -> bool {
+    PathBuf::from(data_dir)
+        .join("replays")
+        .join(format!("{score_id}.osr"))
+        .is_file()
+}
+
+fn serialize_user_score(data_dir: &str, s: &UserScoreEntry) -> serde_json::Value {
+    serde_json::json!({
+        "id": s.id,
+        "beatmap_md5": s.beatmap_md5,
+        "beatmap_title": s.beatmap_title,
+        "beatmap_version": s.beatmap_version,
+        "mode": s.mode,
+        "score": s.score,
+        "max_combo": s.max_combo,
+        "mods": s.mods,
+        "grade": s.grade,
+        "accuracy": s.accuracy,
+        "pp": s.pp,
+        "status": s.status,
+        "verification_status": s.verification_status,
+        "ranking_eligible": s.ranking_eligible,
+        "has_replay": replay_file_exists(data_dir, s.id),
+        "created_at": s.created_at,
+    })
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RecentScoresQuery {
+    pub limit: Option<i64>,
+}
+
+/// `GET /api/scores/recent?limit=5`
+pub async fn recent_scores(
+    State(state): State<AppState>,
+    Query(q): Query<RecentScoresQuery>,
+) -> Response {
+    let limit = q.limit.unwrap_or(5).clamp(1, 20);
+    match state.db.get_recent_eligible_scores(limit).await {
+        Ok(rows) => {
+            let enriched: Vec<serde_json::Value> = rows
+                .into_iter()
+                .map(|s| {
+                    serde_json::json!({
+                        "id": s.id,
+                        "user_id": s.user_id,
+                        "username": s.username,
+                        "country": s.country,
+                        "beatmap_md5": s.beatmap_md5,
+                        "beatmap_title": s.beatmap_title,
+                        "beatmap_version": s.beatmap_version,
+                        "mode": s.mode,
+                        "score": s.score,
+                        "max_combo": s.max_combo,
+                        "mods": s.mods,
+                        "grade": s.grade,
+                        "accuracy": s.accuracy,
+                        "pp": s.pp,
+                        "verification_status": s.verification_status,
+                        "ranking_eligible": s.ranking_eligible,
+                        "has_replay": replay_file_exists(&state.config.data_dir, s.id),
+                        "created_at": s.created_at,
+                    })
+                })
+                .collect();
+            Json(enriched).into_response()
+        }
+        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+const MAX_PUBLIC_REPLAY_BYTES: u64 = 10 * 1024 * 1024;
+
+/// `GET /api/replays/{score_id}` — serves a playable `.osr` file for any score with a saved replay.
+pub async fn download_replay(
+    State(state): State<AppState>,
+    Path(score_id): Path<i64>,
+) -> Response {
+    if score_id <= 0 {
+        return json_error(StatusCode::BAD_REQUEST, "invalid score id");
+    }
+
+    let meta = match state.db.get_score_for_replay_download(score_id).await {
+        Ok(Some(m)) => m,
+        Ok(None) => return json_error(StatusCode::NOT_FOUND, "score not found"),
+        Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+
+    let replay_path = PathBuf::from(&state.config.data_dir)
+        .join("replays")
+        .join(format!("{score_id}.osr"));
+
+    let Ok(file_meta) = tokio::fs::metadata(&replay_path).await else {
+        return json_error(StatusCode::NOT_FOUND, "replay file not available");
+    };
+    if file_meta.len() > MAX_PUBLIC_REPLAY_BYTES {
+        return json_error(StatusCode::PAYLOAD_TOO_LARGE, "replay file too large");
+    }
+
+    match tokio::fs::read(&replay_path).await {
+        Ok(bytes) => {
+            let osr = encode_osr_file(&meta, &bytes);
+            let mut res = (StatusCode::OK, osr).into_response();
+            res.headers_mut().insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/x-osu-replay"),
+            );
+            if let Ok(cd) = HeaderValue::from_str(&format!(
+                "attachment; filename=\"osu-rustmambo-replay-{score_id}.osr\""
+            )) {
+                res.headers_mut().insert(header::CONTENT_DISPOSITION, cd);
+            }
+            res
+        }
+        Err(_) => json_error(StatusCode::NOT_FOUND, "replay file not available"),
     }
 }
 
@@ -232,16 +364,22 @@ pub async fn get_user(
 
     let stats = state.db.get_user_stats(user.id, mode).await.ok().flatten();
     let global_rank = state.db.get_global_rank(user.id, mode).await.unwrap_or(0);
-    let top_scores = state
+    let top_scores: Vec<serde_json::Value> = state
         .db
         .get_user_top_scores(user.id, mode, 10)
         .await
-        .unwrap_or_default();
-    let recent_scores = state
+        .unwrap_or_default()
+        .iter()
+        .map(|s| serialize_user_score(&state.config.data_dir, s))
+        .collect();
+    let recent_scores: Vec<serde_json::Value> = state
         .db
         .get_user_recent_scores(user.id, mode, 10)
         .await
-        .unwrap_or_default();
+        .unwrap_or_default()
+        .iter()
+        .map(|s| serialize_user_score(&state.config.data_dir, s))
+        .collect();
 
     Json(serde_json::json!({
         "user": serialize_public_user(&user),

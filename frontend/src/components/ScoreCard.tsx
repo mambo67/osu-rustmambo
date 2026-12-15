@@ -1,0 +1,88 @@
+import type { RecentScoreActivity, UserScoreEntry } from "../types";
+import {
+  formatMods,
+  formatScoreNumber,
+  formatUtcTimestamp,
+} from "../utils";
+import { CountryChip, GradeBadge, VerificationBadge } from "./Badges";
+
+type ScoreLike = UserScoreEntry | RecentScoreActivity;
+
+interface ScoreCardProps {
+  score: ScoreLike;
+  onOpenPlayer?: (userId: number) => void;
+}
+
+function isActivity(score: ScoreLike): score is RecentScoreActivity {
+  return "username" in score && "user_id" in score;
+}
+
+export function ScoreCard({ score, onOpenPlayer }: ScoreCardProps) {
+  const modsLabel = formatMods(score.mods);
+
+  return (
+    <article className="score-card">
+      <div className="score-card-left">
+        <GradeBadge grade={score.grade} />
+        <div className="score-card-info">
+          <div className="score-card-title">
+            {score.beatmap_title}{" "}
+            <span className="muted">[{score.beatmap_version}]</span>
+          </div>
+          <div className="score-card-meta">
+            {isActivity(score) && (
+              <span className="score-player-inline">
+                <CountryChip code={score.country} />
+                {onOpenPlayer ? (
+                  <button
+                    type="button"
+                    className="link-btn"
+                    onClick={() => onOpenPlayer(score.user_id)}
+                  >
+                    <strong>{score.username}</strong>
+                  </button>
+                ) : (
+                  <strong>{score.username}</strong>
+                )}
+              </span>
+            )}
+            <span>{formatScoreNumber(score.score)} pts</span>
+            <span>{score.max_combo}x</span>
+            <span className="mods-pill">{modsLabel}</span>
+            <VerificationBadge status={score.verification_status} />
+            {!score.ranking_eligible && (
+              <span
+                className="eligibility-pill"
+                title="Excluded from ranked PP and competitive leaderboards"
+              >
+                Unranked
+              </span>
+            )}
+            <span className="muted">{formatUtcTimestamp(score.created_at)}</span>
+          </div>
+        </div>
+      </div>
+
+      <div className="score-card-right">
+        <div className="score-metrics">
+          <strong className="score-pp">
+            {score.ranking_eligible || score.pp > 0
+              ? `${score.pp.toFixed(score.pp < 10 ? 2 : 0)}pp`
+              : "0pp"}
+          </strong>
+          <span className="muted">{score.accuracy.toFixed(2)}%</span>
+        </div>
+        {score.has_replay && (
+          <a
+            className="btn btn-sm"
+            href={`/api/replays/${score.id}`}
+            download={`osu-rustmambo-replay-${score.id}.osr`}
+            title="Download .osr replay file"
+          >
+            .osr
+          </a>
+        )}
+      </div>
+    </article>
+  );
+}
