@@ -416,7 +416,9 @@ async fn handle_chat_command(
                     privileges_for_role(role_name),
                 ) {
                     (Some(target), Some(new_privs)) if target.id != 1 => {
-                        if let Ok(Some(updated)) =
+                        if target.id == user_id as i64 && !is_owner(new_privs) {
+                            "Owners cannot demote themselves.".to_string()
+                        } else if let Ok(Some(updated)) =
                             state.db.update_user_privileges(target.id, new_privs).await
                         {
                             if let Some(t_tok) = state

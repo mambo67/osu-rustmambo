@@ -7,14 +7,17 @@ mod web_osu;
 
 use axum::{
     extract::State,
-    http::{HeaderMap, Uri},
+    http::{header, HeaderMap, HeaderValue, Method, Uri},
     response::{IntoResponse, Response},
     routing::{get, patch, post},
     Router,
 };
-use osu_aio_core::{Database, ServerConfig};
-use tower_http::{cors::CorsLayer, trace::TraceLayer};
-use tracing::info;
+use osu_aio_core::{Database, ServerConfig, PRIV_FULL_OWNER};
+use tower_http::{
+    cors::{AllowOrigin, CorsLayer},
+    trace::TraceLayer,
+};
+use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
 use crate::state::AppState;
@@ -29,6 +32,27 @@ async fn main() -> anyhow::Result<()> {
     std::fs::create_dir_all(&config.data_dir)?;
 
     let db = Database::connect(&config.database_url).await?;
+
+    // Optional CLI flag: `--promote-owner <username>` to safely grant Owner role.
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        if arg == "--promote-owner" {
+            let username = args
+                .next()
+                .ok_or_else(|| anyhow::anyhow!("--promote-owner requires a username"))?;
+            promote_owner_user(&db, &username).await?;
+            return Ok(());
+        }
+    }
+
+    if let Some(ref owner_name) = config.owner_username {
+        if !owner_name.trim().is_empty() {
+            if let Err(e) = promote_owner_user(&db, owner_name).await {
+                warn!(username = %owner_name, "owner_username bootstrap skipped: {e}");
+            }
+        }
+    }
+
     let bind_addr = config.bind_addr();
     let server_name = config.server_name.clone();
     let state = AppState::new(config, db);
@@ -46,7 +70,47 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
+async fn promote_owner_user(db: &Database, username: &str) -> anyhow::Result<()> {
+    let user = db
+        .get_user_by_name(username)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("user '{username}' not found"))?;
+    if user.id == 1 {
+        anyhow::bail!("cannot promote BanchoBot");
+    }
+    db.update_user_privileges(user.id, PRIV_FULL_OWNER).await?;
+    info!(username = %user.username, user_id = user.id, "Promoted account to Owner");
+    Ok(())
+}
+
+fn build_cors_layer(domain: &str) -> CorsLayer {
+    let domain = domain.to_ascii_lowercase();
+    CorsLayer::new()
+        .allow_origin(AllowOrigin::predicate(move |origin: &HeaderValue, _| {
+            let Ok(origin_str) = origin.to_str() else {
+                return false;
+            };
+            let host = origin_str
+                .strip_prefix("https://")
+                .or_else(|| origin_str.strip_prefix("http://"))
+                .unwrap_or("")
+                .split(':')
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+
+            host == "localhost"
+                || host == "127.0.0.1"
+                || host == domain
+                || host.ends_with(&format!(".{domain}"))
+        }))
+        .allow_methods([Method::GET, Method::POST, Method::PATCH, Method::OPTIONS])
+        .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE])
+}
+
 fn build_router(state: AppState) -> Router {
+    let cors = build_cors_layer(&state.config.domain);
+
     let api_routes = Router::new()
         .route("/health", get(api::health))
         .route("/stats", get(api::server_stats))
@@ -84,7 +148,7 @@ fn build_router(state: AppState) -> Router {
         .route("/d/{set_id}", get(web_osu::beatmap_download))
         .route("/a/{id}", get(assets::serve_avatar))
         .fallback(assets::serve_spa)
-        .layer(CorsLayer::permissive())
+        .layer(cors)
         .layer(TraceLayer::new_for_http())
         .with_state(state)
 }

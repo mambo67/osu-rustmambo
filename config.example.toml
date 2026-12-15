@@ -11,6 +11,12 @@ data_dir = "data"
 # Allow users to register from the embedded Web UI
 registration_enabled = true
 
+# Security: keep false in production and promote your owner account via:
+#   cargo run --release --bin osu-aio-server -- --promote-owner YourUsername
+# or set owner_username = "YourUsername" below.
+auto_owner_first_user = false
+# owner_username = "YourUsername"
+
 # Built-in BanchoBot identity
 bot_id = 1
 bot_name = "BanchoBot"
