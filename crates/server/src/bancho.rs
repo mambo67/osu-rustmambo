@@ -1,0 +1,646 @@
+use axum::{
+    body::Bytes,
+    extract::State,
+    http::{header, HeaderMap, HeaderValue, StatusCode},
+    response::{Html, IntoResponse, Response},
+};
+use bancho_protocol::{
+    packets::decode_client_packets, ClientPacket, LoginPayload, PacketWriter, UserAction,
+};
+use chrono::Utc;
+use osu_aio_core::{
+    calculate_pp_breakdown, format_mods, is_admin_or_owner, is_owner, parse_mods_str,
+    privileges_for_role, role_from_privileges, CoreError,
+};
+use tracing::{debug, info, warn};
+use uuid::Uuid;
+
+use crate::state::AppState;
+
+const BANCHO_PROTOCOL_VERSION: i32 = 19;
+
+/// Handles browser/health GET requests directed at the Bancho host (`c.*`).
+pub async fn handle_bancho_get(State(state): State<AppState>) -> impl IntoResponse {
+    let online = state.sessions.len();
+    Html(format!(
+        "<h1>{} Bancho</h1><p>Online players: {}</p>",
+        state.config.server_name, online
+    ))
+}
+
+/// Handles all Bancho `POST /` traffic (both initial login and subsequent packet polling).
+pub async fn handle_bancho_post(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let token = headers
+        .get("osu-token")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    match token {
+        None => handle_login(state, &headers, &body).await,
+        Some(token) => handle_packets(state, token, &body).await,
+    }
+}
+
+async fn handle_login(state: AppState, headers: &HeaderMap, body: &[u8]) -> Response {
+    let payload = match LoginPayload::parse(body) {
+        Ok(p) => p,
+        Err(e) => {
+            warn!("malformed Bancho login payload: {e}");
+            return bancho_error_response(-5, "Malformed login request");
+        }
+    };
+
+    let user = match state
+        .db
+        .authenticate_bancho(&payload.username, &payload.password_md5)
+        .await
+    {
+        Ok(u) => u,
+        Err(CoreError::InvalidCredentials) => {
+            return bancho_error_response(-1, "Invalid username or password");
+        }
+        Err(e) => {
+            warn!("database error during Bancho login: {e}");
+            return bancho_error_response(-5, "Internal server error");
+        }
+    };
+
+    let user_id = user.id as i32;
+    let stats = state
+        .db
+        .get_user_stats(user.id, 0)
+        .await
+        .ok()
+        .flatten();
+    let global_rank = state.db.get_global_rank(user.id, 0).await.unwrap_or(0);
+
+    // Replace any stale session for this user.
+    state.disconnect_user(user_id);
+
+    let cf_country = headers
+        .get("cf-ipcountry")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|c| c.len() == 2 && !c.eq_ignore_ascii_case("xx") && !c.eq_ignore_ascii_case("t1"))
+        .map(|c| c.to_ascii_uppercase());
+
+    let effective_country = cf_country.unwrap_or_else(|| user.country.clone());
+    let cf_lat = headers
+        .get("cf-iplatitude")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<f32>().ok())
+        .unwrap_or(0.0);
+    let cf_lon = headers
+        .get("cf-iplongitude")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<f32>().ok())
+        .unwrap_or(0.0);
+
+    let token = Uuid::new_v4().to_string();
+    let mut session = AppState::build_session(
+        user_id,
+        user.username.clone(),
+        effective_country,
+        cf_lat,
+        cf_lon,
+        payload.utc_offset,
+        user.privileges as i32,
+        stats.as_ref().map(|s| s.ranked_score).unwrap_or(0),
+        stats.as_ref().map(|s| s.total_score).unwrap_or(0),
+        stats.as_ref().map(|s| s.accuracy as f32).unwrap_or(100.0),
+        stats.as_ref().map(|s| s.playcount as i32).unwrap_or(0),
+        global_rank,
+        stats
+            .as_ref()
+            .map(|s| s.pp.round().clamp(0.0, u16::MAX as f64) as u16)
+            .unwrap_or(0),
+    );
+
+    let mut writer = PacketWriter::new();
+    writer.write_user_id(user_id);
+    writer.write_protocol_version(BANCHO_PROTOCOL_VERSION);
+    writer.write_login_permissions(session.privileges);
+
+    let presence = session.presence_data();
+    let stats_pkt = session.stats_data();
+    writer.write_user_presence(&presence);
+    writer.write_user_stats(&stats_pkt);
+
+    // Send public channels and auto-join defaults.
+    if let Ok(channels) = state.db.list_channels().await {
+        for ch in &channels {
+            writer.write_channel_info(&ch.name, &ch.topic, 1);
+            if ch.auto_join != 0 {
+                session.channels.insert(ch.name.clone());
+                writer.write_channel_join_success(&ch.name);
+            }
+        }
+    }
+    writer.write_channel_info_end();
+
+    // Send BanchoBot presence + welcome notification.
+    writer.write_user_presence(&bancho_protocol::UserPresenceData {
+        user_id: state.config.bot_id,
+        username: state.config.bot_name.clone(),
+        utc_offset: 7,
+        country_code: osu_aio_core::models::country_code_to_id("TH"),
+        bancho_privileges: 31,
+        mode: 0,
+        longitude: 100.5018,
+        latitude: 13.7563,
+        global_rank: 0,
+    });
+    writer.write_friends_list(&[]);
+    writer.write_notification(&format!(
+        "Welcome to {}! Running pure-Rust single-package server.",
+        state.config.server_name
+    ));
+
+    // Send already-online players to the newly connected player.
+    for peer in state.sessions.iter() {
+        writer.write_user_presence(&peer.presence_data());
+        writer.write_user_stats(&peer.stats_data());
+    }
+
+    // Broadcast the newly connected player to all other online sessions.
+    let mut peer_announce = PacketWriter::new();
+    peer_announce.write_user_presence(&presence);
+    peer_announce.write_user_stats(&stats_pkt);
+    state.broadcast_except(Some(user_id), &peer_announce.finish());
+
+    state.user_tokens.insert(user_id, token.clone());
+    state.sessions.insert(token.clone(), session);
+
+    info!(
+        username = %user.username,
+        user_id,
+        version = %payload.osu_version,
+        "Bancho player logged in"
+    );
+
+    bancho_ok_response(&token, writer.finish())
+}
+
+async fn handle_packets(state: AppState, token: &str, body: &[u8]) -> Response {
+    let Some((user_id, username)) = state
+        .sessions
+        .get(token)
+        .map(|s| (s.user_id, s.username.clone()))
+    else {
+        // Ask the client to reconnect cleanly if session expired or server restarted.
+        let mut writer = PacketWriter::new();
+        writer.write_packet(bancho_protocol::ServerPacketId::Restart, &0_i32.to_le_bytes());
+        return bancho_ok_response("no", writer.finish());
+    };
+
+    if let Some(mut s) = state.sessions.get_mut(token) {
+        s.last_ping = Utc::now();
+    }
+
+    let incoming = match decode_client_packets(body) {
+        Ok(pkts) => pkts,
+        Err(e) => {
+            warn!(user_id, "failed to decode Bancho client packets: {e}");
+            Vec::new()
+        }
+    };
+
+    let mut logout_requested = false;
+
+    for packet in incoming {
+        match packet {
+            ClientPacket::Pong => {}
+            ClientPacket::Logout => {
+                logout_requested = true;
+            }
+            ClientPacket::ChangeAction(action) => {
+                handle_change_action(&state, token, user_id, action).await;
+            }
+            ClientPacket::RequestStatusUpdate => {
+                if let Some(mut session) = state.sessions.get_mut(token) {
+                    let mut w = PacketWriter::new();
+                    w.write_user_stats(&session.stats_data());
+                    session.enqueue(&w.finish());
+                }
+            }
+            ClientPacket::SendPublicMessage { channel, content } => {
+                debug!(%username, %channel, %content, "public chat message");
+                let mut w = PacketWriter::new();
+                w.write_send_message(&username, &content, &channel, user_id);
+                state.broadcast_channel(&channel, user_id, &w.finish());
+
+                if content.trim().starts_with('!') {
+                    handle_chat_command(&state, token, user_id, &username, &channel, &content)
+                        .await;
+                }
+            }
+            ClientPacket::SendPrivateMessage { target, content } => {
+                if target.eq_ignore_ascii_case(&state.config.bot_name) {
+                    handle_bot_pm(&state, token, user_id, &username, &content).await;
+                } else if let Some(target_id) = state.find_online_user_id(&target) {
+                    let mut w = PacketWriter::new();
+                    w.write_send_message(&username, &content, &username, user_id);
+                    state.enqueue_for_user(target_id, &w.finish());
+                }
+            }
+            ClientPacket::ChannelJoin(channel) => {
+                if let Some(mut session) = state.sessions.get_mut(token) {
+                    session.channels.insert(channel.clone());
+                    let mut w = PacketWriter::new();
+                    w.write_channel_join_success(&channel);
+                    session.enqueue(&w.finish());
+                }
+            }
+            ClientPacket::ChannelPart(channel) => {
+                if let Some(mut session) = state.sessions.get_mut(token) {
+                    session.channels.remove(&channel);
+                }
+            }
+            ClientPacket::UserStatsRequest(ids) => {
+                let mut w = PacketWriter::new();
+                for target_id in ids {
+                    if let Some(target_token) = state.user_tokens.get(&target_id) {
+                        if let Some(target_session) = state.sessions.get(target_token.value()) {
+                            w.write_user_stats(&target_session.stats_data());
+                        }
+                    }
+                }
+                if let Some(mut session) = state.sessions.get_mut(token) {
+                    session.enqueue(&w.finish());
+                }
+            }
+            ClientPacket::UserPresenceRequest(ids) => {
+                let mut w = PacketWriter::new();
+                for target_id in ids {
+                    if let Some(target_token) = state.user_tokens.get(&target_id) {
+                        if let Some(target_session) = state.sessions.get(target_token.value()) {
+                            w.write_user_presence(&target_session.presence_data());
+                        }
+                    }
+                }
+                if let Some(mut session) = state.sessions.get_mut(token) {
+                    session.enqueue(&w.finish());
+                }
+            }
+            ClientPacket::UserPresenceRequestAll => {
+                let mut w = PacketWriter::new();
+                for peer in state.sessions.iter() {
+                    w.write_user_presence(&peer.presence_data());
+                }
+                if let Some(mut session) = state.sessions.get_mut(token) {
+                    session.enqueue(&w.finish());
+                }
+            }
+            ClientPacket::Unknown { id, len } => {
+                debug!(user_id, packet_id = id, len, "ignored unimplemented client packet");
+            }
+        }
+    }
+
+    if logout_requested {
+        state.disconnect_user(user_id);
+        info!(%username, user_id, "Bancho player logged out");
+        return bancho_ok_response(token, Vec::new());
+    }
+
+    let outgoing = state
+        .sessions
+        .get_mut(token)
+        .map(|mut s| s.drain_queue())
+        .unwrap_or_default();
+
+    bancho_ok_response(token, outgoing)
+}
+
+async fn handle_chat_command(
+    state: &AppState,
+    token: &str,
+    user_id: i32,
+    username: &str,
+    channel: &str,
+    content: &str,
+) {
+    let mut parts = content.split_whitespace();
+    let cmd = parts.next().unwrap_or_default().to_ascii_lowercase();
+
+    let (privileges, current_md5) = match state.sessions.get(token) {
+        Some(s) => (s.privileges as i64, s.action.beatmap_md5.clone()),
+        None => return,
+    };
+
+    let reply = match cmd.as_str() {
+        "!help" => {
+            if is_owner(privileges) {
+                "Commands: !np [mods] | !roll [max] | !sync | !rank <ranked|approved|qualified|loved|unranked> | !setrole <user> <role> (or /np in PM to BanchoBot)".to_string()
+            } else if is_admin_or_owner(privileges) {
+                "Commands: !np [mods] | !roll [max] | !sync | !rank <ranked|approved|qualified|loved|unranked> (or /np in PM to BanchoBot)"
+                    .to_string()
+            } else {
+                "Commands: !help | !np [mods] | !roll [max] (or send /np in PM to BanchoBot)"
+                    .to_string()
+            }
+        }
+        "!np" | "!pp" => {
+            let mods_override = parts.next().map(parse_mods_str);
+            build_np_reply(state, token, None, mods_override).await
+        }
+        "!roll" => {
+            let max = parts
+                .next()
+                .and_then(|s| s.parse::<u128>().ok())
+                .filter(|&m| m > 0 && m <= 1_000_000)
+                .unwrap_or(100);
+            let roll = (Uuid::new_v4().as_u128() % max) + 1;
+            format!("{username} rolls {roll} point(s)!")
+        }
+        "!sync" => {
+            if !is_admin_or_owner(privileges) {
+                "Permission denied: admin or owner required.".to_string()
+            } else if current_md5.is_empty() {
+                "Select a beatmap in osu! first, then run !sync.".to_string()
+            } else {
+                match crate::beatmap_cache::fetch_and_store_beatmap_by_md5(state, &current_md5)
+                    .await
+                {
+                    Some((bm, _)) => format!(
+                        "Synced {} - {} [{}] (status={})",
+                        bm.artist, bm.title, bm.version, bm.status
+                    ),
+                    None => "Beatmap not found on Bancho mirror.".to_string(),
+                }
+            }
+        }
+        "!rank" => {
+            if !is_admin_or_owner(privileges) {
+                "Permission denied: admin or owner required.".to_string()
+            } else if current_md5.is_empty() {
+                "Select a beatmap in osu! first, then run !rank <status>.".to_string()
+            } else {
+                let status_arg = parts.next().unwrap_or_default().to_ascii_lowercase();
+                let new_status = match status_arg.as_str() {
+                    "ranked" | "2" => Some(2),
+                    "approved" | "3" => Some(3),
+                    "qualified" | "4" => Some(4),
+                    "loved" | "5" => Some(5),
+                    "unranked" | "pending" | "0" => Some(0),
+                    _ => None,
+                };
+                match new_status {
+                    Some(st) => {
+                        let _ = crate::beatmap_cache::ensure_beatmap(state, &current_md5).await;
+                        match state.db.update_beatmap_status(&current_md5, st).await {
+                            Ok(Some(bm)) => format!(
+                                "Updated {} - {} [{}] status to {status_arg} ({st}).",
+                                bm.artist, bm.title, bm.version
+                            ),
+                            _ => "Beatmap must be cached first before changing status.".to_string(),
+                        }
+                    }
+                    None => "Usage: !rank <ranked|approved|qualified|loved|unranked>".to_string(),
+                }
+            }
+        }
+        "!setrole" => {
+            if !is_owner(privileges) {
+                "Permission denied: owner required.".to_string()
+            } else {
+                let target_name = parts.next().unwrap_or_default();
+                let role_name = parts.next().unwrap_or_default();
+                match (
+                    state.db.get_user_by_name(target_name).await.ok().flatten(),
+                    privileges_for_role(role_name),
+                ) {
+                    (Some(target), Some(new_privs)) if target.id != 1 => {
+                        if let Ok(Some(updated)) =
+                            state.db.update_user_privileges(target.id, new_privs).await
+                        {
+                            if let Some(t_tok) = state
+                                .user_tokens
+                                .get(&(target.id as i32))
+                                .map(|v| v.value().clone())
+                            {
+                                if let Some(mut s) = state.sessions.get_mut(&t_tok) {
+                                    s.privileges = new_privs as i32;
+                                }
+                            }
+                            format!(
+                                "Updated {} role to {}.",
+                                updated.username,
+                                role_from_privileges(updated.privileges).to_uppercase()
+                            )
+                        } else {
+                            "Failed to update user role.".to_string()
+                        }
+                    }
+                    _ => "Usage: !setrole <username> <owner|admin|mod|bat|supporter|player>"
+                        .to_string(),
+                }
+            }
+        }
+        _ => return,
+    };
+
+    let mut bot_msg = PacketWriter::new();
+    bot_msg.write_send_message(&state.config.bot_name, &reply, channel, state.config.bot_id);
+    let bytes = bot_msg.finish();
+    state.broadcast_channel(channel, state.config.bot_id, &bytes);
+    // Also ensure sender receives the bot response even if they haven't explicitly joined the channel.
+    if state
+        .sessions
+        .get(token)
+        .map(|s| !s.channels.contains(channel))
+        .unwrap_or(false)
+    {
+        state.enqueue_for_user(user_id, &bytes);
+    }
+}
+
+async fn handle_bot_pm(
+    state: &AppState,
+    token: &str,
+    user_id: i32,
+    username: &str,
+    content: &str,
+) {
+    let trimmed = content.trim();
+    let reply = if let Some((beatmap_id, mods_from_msg)) = parse_np_message(trimmed) {
+        build_np_reply(state, token, Some(beatmap_id), mods_from_msg).await
+    } else if trimmed.eq_ignore_ascii_case("!np")
+        || trimmed.to_ascii_lowercase().starts_with("!np ")
+        || trimmed.eq_ignore_ascii_case("!pp")
+        || trimmed.to_ascii_lowercase().starts_with("!pp ")
+    {
+        let mods_arg = trimmed.split_whitespace().nth(1).map(parse_mods_str);
+        build_np_reply(state, token, None, mods_arg).await
+    } else if trimmed.eq_ignore_ascii_case("!help") {
+        "Send /np (Now Playing) or !np [mods] (e.g. !np +HDHR) to calculate Star Rating & PP!"
+            .to_string()
+    } else if trimmed.to_ascii_lowercase().starts_with("!roll") {
+        let max = trimmed
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse::<u128>().ok())
+            .filter(|&m| m > 0 && m <= 1_000_000)
+            .unwrap_or(100);
+        let roll = (Uuid::new_v4().as_u128() % max) + 1;
+        format!("{username} rolls {roll} point(s)!")
+    } else {
+        "Tip: Press /np in-game or type !np [mods] to inspect PP values!".to_string()
+    };
+
+    let mut w = PacketWriter::new();
+    w.write_send_message(&state.config.bot_name, &reply, username, state.config.bot_id);
+    state.enqueue_for_user(user_id, &w.finish());
+}
+
+async fn build_np_reply(
+    state: &AppState,
+    token: &str,
+    beatmap_id: Option<i64>,
+    mods_override: Option<u32>,
+) -> String {
+    let (session_md5, session_id, session_mods) = state
+        .sessions
+        .get(token)
+        .map(|s| (s.action.beatmap_md5.clone(), s.action.beatmap_id, s.action.mods))
+        .unwrap_or_default();
+
+    let mods = mods_override.unwrap_or(session_mods);
+
+    let resolved = if let Some(bid) = beatmap_id {
+        crate::beatmap_cache::ensure_beatmap_by_id(state, bid).await
+    } else if !session_md5.is_empty() {
+        crate::beatmap_cache::ensure_beatmap(state, &session_md5).await
+    } else if session_id > 0 {
+        crate::beatmap_cache::ensure_beatmap_by_id(state, session_id as i64).await
+    } else {
+        None
+    };
+
+    let Some((bm, osu_path)) = resolved else {
+        return "Could not find beatmap metadata. Select a beatmap or share a /np link.".to_string();
+    };
+
+    let Some(path) = osu_path else {
+        return format!(
+            "{} - {} [{}] ({:.2}★) — .osu file unavailable for PP calculation.",
+            bm.artist, bm.title, bm.version, bm.stars
+        );
+    };
+
+    match calculate_pp_breakdown(&path, mods) {
+        Ok(pp) => format!(
+            "[https://osu.ppy.sh/b/{} {} - {} [{}]] {} ({:.2}★) | 100%: {:.0}pp | 99%: {:.0}pp | 98%: {:.0}pp | 95%: {:.0}pp",
+            bm.id,
+            bm.artist,
+            bm.title,
+            bm.version,
+            format_mods(mods),
+            pp.stars,
+            pp.pp_100,
+            pp.pp_99,
+            pp.pp_98,
+            pp.pp_95
+        ),
+        Err(e) => format!("Failed to calculate PP for {} - {}: {e}", bm.artist, bm.title),
+    }
+}
+
+/// Extracts `(beatmap_id, optional_mods)` from an osu! `/np` chat message.
+fn parse_np_message(msg: &str) -> Option<(i64, Option<u32>)> {
+    let beatmap_id = extract_beatmap_id_from_text(msg)?;
+    let mods = msg
+        .split_whitespace()
+        .rev()
+        .find(|w| w.starts_with('+') && w.len() >= 3)
+        .map(parse_mods_str);
+    Some((beatmap_id, mods))
+}
+
+fn extract_beatmap_id_from_text(text: &str) -> Option<i64> {
+    for marker in ["/b/", "/beatmaps/", "#osu/", "#taiko/", "#fruits/", "#mania/"] {
+        if let Some(pos) = text.find(marker) {
+            let after = &text[pos + marker.len()..];
+            let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if let Ok(id) = digits.parse::<i64>() {
+                if id > 0 {
+                    return Some(id);
+                }
+            }
+        }
+    }
+    None
+}
+
+async fn handle_change_action(state: &AppState, token: &str, user_id: i32, action: UserAction) {
+    let mode = action.mode as i64;
+    let db_stats = state.db.get_user_stats(user_id as i64, mode).await.ok().flatten();
+    let global_rank = state.db.get_global_rank(user_id as i64, mode).await.unwrap_or(0);
+
+    let stats_packet = {
+        let Some(mut session) = state.sessions.get_mut(token) else {
+            return;
+        };
+        session.action = action;
+        if let Some(s) = db_stats {
+            session.ranked_score = s.ranked_score;
+            session.total_score = s.total_score;
+            session.accuracy = s.accuracy as f32;
+            session.playcount = s.playcount as i32;
+            session.pp = s.pp.round().clamp(0.0, u16::MAX as f64) as u16;
+        }
+        session.global_rank = global_rank;
+        session.stats_data()
+    };
+
+    let mut w = PacketWriter::new();
+    w.write_user_stats(&stats_packet);
+    state.broadcast_except(None, &w.finish());
+}
+
+fn bancho_ok_response(token: &str, bytes: Vec<u8>) -> Response {
+    let mut res = (StatusCode::OK, bytes).into_response();
+    if let Ok(val) = HeaderValue::from_str(token) {
+        res.headers_mut().insert("cho-token", val);
+    }
+    res.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/octet-stream"),
+    );
+    res
+}
+
+fn bancho_error_response(code: i32, message: &str) -> Response {
+    let mut writer = PacketWriter::new();
+    writer.write_user_id(code);
+    writer.write_notification(message);
+    bancho_ok_response("no", writer.finish())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_osu_np_links() {
+        assert_eq!(
+            parse_np_message("[https://osu.ppy.sh/b/75 Kenji Ninuma - DISCO PRINCE [Normal]]"),
+            Some((75, None))
+        );
+        assert_eq!(
+            parse_np_message(
+                "is listening to [https://osu.ppy.sh/beatmapsets/1#osu/75 Kenji Ninuma - DISCO PRINCE] +HDHR"
+            ),
+            Some((75, Some(8 | 16)))
+        );
+        assert_eq!(
+            parse_np_message("is playing [https://osu.ppy.sh/beatmaps/961944 Map] +DT"),
+            Some((961944, Some(64)))
+        );
+    }
+}

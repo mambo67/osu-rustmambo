@@ -1,0 +1,279 @@
+use std::collections::{HashSet, VecDeque};
+use std::sync::Arc;
+
+use bancho_protocol::{PacketWriter, UserAction, UserPresenceData, UserStatsData};
+use chrono::{DateTime, Utc};
+use dashmap::DashMap;
+use tokio::sync::Mutex;
+use osu_aio_core::models::{
+    country_code_to_id, default_coords_for_country, role_from_privileges,
+};
+use osu_aio_core::{Database, ServerConfig};
+use serde::Serialize;
+
+/// Public summary of an online player exposed to the Web API.
+#[derive(Debug, Clone, Serialize)]
+pub struct OnlinePlayerSummary {
+    pub user_id: i32,
+    pub username: String,
+    pub country: String,
+    pub role: &'static str,
+    pub mode: u8,
+    pub action: u8,
+    pub info_text: String,
+    pub pp: u16,
+    pub global_rank: i32,
+}
+
+/// Active Bancho player session held in memory.
+#[derive(Debug, Clone)]
+pub struct BanchoSession {
+    pub user_id: i32,
+    pub username: String,
+    pub country: String,
+    pub country_code: u8,
+    pub latitude: f32,
+    pub longitude: f32,
+    pub utc_offset: i8,
+    pub privileges: i32,
+    pub action: UserAction,
+    pub ranked_score: i64,
+    pub total_score: i64,
+    pub accuracy: f32,
+    pub playcount: i32,
+    pub global_rank: i32,
+    pub pp: u16,
+    pub channels: HashSet<String>,
+    pub queue: Vec<u8>,
+    pub last_ping: DateTime<Utc>,
+}
+
+impl BanchoSession {
+    /// Builds a Bancho `UserPresenceData` snapshot from this session.
+    pub fn presence_data(&self) -> UserPresenceData {
+        UserPresenceData {
+            user_id: self.user_id,
+            username: self.username.clone(),
+            utc_offset: self.utc_offset,
+            country_code: self.country_code,
+            bancho_privileges: (self.privileges & 0x1f) as u8,
+            mode: self.action.mode,
+            longitude: self.longitude,
+            latitude: self.latitude,
+            global_rank: self.global_rank,
+        }
+    }
+
+    /// Builds a Bancho `UserStatsData` snapshot from this session.
+    pub fn stats_data(&self) -> UserStatsData {
+        UserStatsData {
+            user_id: self.user_id,
+            action: self.action.clone(),
+            ranked_score: self.ranked_score,
+            accuracy: self.accuracy,
+            playcount: self.playcount,
+            total_score: self.total_score,
+            global_rank: self.global_rank,
+            pp: self.pp,
+        }
+    }
+
+    /// Appends serialized bytes into this session's outgoing packet queue.
+    pub fn enqueue(&mut self, bytes: &[u8]) {
+        self.queue.extend_from_slice(bytes);
+    }
+
+    /// Drains and returns all queued outgoing packets for the HTTP response.
+    pub fn drain_queue(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.queue)
+    }
+}
+
+/// Cached osu!direct search response with expiration timestamp.
+#[derive(Debug, Clone)]
+pub struct CachedDirectSearch {
+    pub expires_at: std::time::Instant,
+    pub body: String,
+}
+
+/// Shared application state passed to all Axum handlers.
+#[derive(Clone)]
+pub struct AppState {
+    pub config: Arc<ServerConfig>,
+    pub db: Database,
+    pub http: reqwest::Client,
+    /// Active Bancho sessions keyed by `osu-token`.
+    pub sessions: Arc<DashMap<String, BanchoSession>>,
+    /// Reverse lookup from `user_id` to active `osu-token`.
+    pub user_tokens: Arc<DashMap<i32, String>>,
+    /// Active Web UI bearer tokens mapped to `user_id`.
+    pub web_tokens: Arc<DashMap<String, i64>>,
+    /// Sliding-window timestamps per user ID for mirror/osu!direct rate limiting.
+    pub mirror_rate_limits: Arc<DashMap<i64, VecDeque<std::time::Instant>>>,
+    /// Global sliding-window timestamps for unauthenticated/shared mirror calls.
+    pub mirror_global_window: Arc<Mutex<VecDeque<std::time::Instant>>>,
+    /// Short-lived cache for osu!direct search results.
+    pub direct_search_cache: Arc<DashMap<String, CachedDirectSearch>>,
+}
+
+impl AppState {
+    pub fn new(config: ServerConfig, db: Database) -> Self {
+        let http = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(10))
+            .user_agent(format!(
+                "osu-aio-server/0.1 (https://{})",
+                config.domain
+            ))
+            .build()
+            .unwrap_or_default();
+
+        Self {
+            config: Arc::new(config),
+            db,
+            http,
+            sessions: Arc::new(DashMap::new()),
+            user_tokens: Arc::new(DashMap::new()),
+            web_tokens: Arc::new(DashMap::new()),
+            mirror_rate_limits: Arc::new(DashMap::new()),
+            mirror_global_window: Arc::new(Mutex::new(VecDeque::new())),
+            direct_search_cache: Arc::new(DashMap::new()),
+        }
+    }
+
+    /// Checks a per-user sliding-window rate limit (20 requests / 60s) and global cap (60 / 60s)
+    /// to protect upstream beatmap mirrors from abuse.
+    pub async fn allow_mirror_request(&self, user_id: i64) -> bool {
+        let now = std::time::Instant::now();
+        let window = std::time::Duration::from_secs(60);
+
+        {
+            let mut global = self.mirror_global_window.lock().await;
+            while global
+                .front()
+                .is_some_and(|t| now.duration_since(*t) > window)
+            {
+                global.pop_front();
+            }
+            if global.len() >= 60 {
+                return false;
+            }
+            global.push_back(now);
+        }
+
+        let mut entry = self.mirror_rate_limits.entry(user_id).or_default();
+        while entry
+            .front()
+            .is_some_and(|t| now.duration_since(*t) > window)
+        {
+            entry.pop_front();
+        }
+        if entry.len() >= 20 {
+            return false;
+        }
+        entry.push_back(now);
+        true
+    }
+
+    /// Enqueues serialized packets for every online session except `exclude_user_id`.
+    pub fn broadcast_except(&self, exclude_user_id: Option<i32>, bytes: &[u8]) {
+        for mut entry in self.sessions.iter_mut() {
+            if Some(entry.user_id) != exclude_user_id {
+                entry.enqueue(bytes);
+            }
+        }
+    }
+
+    /// Enqueues serialized packets for members joined to `channel`, excluding `sender_id`.
+    pub fn broadcast_channel(&self, channel: &str, sender_id: i32, bytes: &[u8]) {
+        for mut entry in self.sessions.iter_mut() {
+            if entry.user_id != sender_id && entry.channels.contains(channel) {
+                entry.enqueue(bytes);
+            }
+        }
+    }
+
+    /// Enqueues serialized packets for a specific online user ID if connected.
+    pub fn enqueue_for_user(&self, user_id: i32, bytes: &[u8]) {
+        if let Some(token_ref) = self.user_tokens.get(&user_id) {
+            if let Some(mut session) = self.sessions.get_mut(token_ref.value()) {
+                session.enqueue(bytes);
+            }
+        }
+    }
+
+    /// Finds an online user's ID by username (case-insensitive).
+    pub fn find_online_user_id(&self, username: &str) -> Option<i32> {
+        self.sessions
+            .iter()
+            .find(|s| s.username.eq_ignore_ascii_case(username))
+            .map(|s| s.user_id)
+    }
+
+    /// Disconnects any existing session for `user_id` and notifies peers.
+    pub fn disconnect_user(&self, user_id: i32) {
+        if let Some((_, old_token)) = self.user_tokens.remove(&user_id) {
+            self.sessions.remove(&old_token);
+            let mut writer = PacketWriter::new();
+            writer.write_user_logout(user_id);
+            self.broadcast_except(Some(user_id), &writer.finish());
+        }
+    }
+
+    /// Lists all currently online players for the Web API.
+    pub fn online_players(&self) -> Vec<OnlinePlayerSummary> {
+        self.sessions
+            .iter()
+            .map(|s| OnlinePlayerSummary {
+                user_id: s.user_id,
+                username: s.username.clone(),
+                country: s.country.clone(),
+                role: role_from_privileges(s.privileges as i64),
+                mode: s.action.mode,
+                action: s.action.action,
+                info_text: s.action.info_text.clone(),
+                pp: s.pp,
+                global_rank: s.global_rank,
+            })
+            .collect()
+    }
+
+    /// Creates a new `BanchoSession` struct from DB records and login metadata.
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_session(
+        user_id: i32,
+        username: String,
+        country: String,
+        latitude: f32,
+        longitude: f32,
+        utc_offset: i8,
+        privileges: i32,
+        ranked_score: i64,
+        total_score: i64,
+        accuracy: f32,
+        playcount: i32,
+        global_rank: i32,
+        pp: u16,
+    ) -> BanchoSession {
+        let (def_lat, def_lon) = default_coords_for_country(&country);
+        BanchoSession {
+            user_id,
+            username,
+            country_code: country_code_to_id(&country),
+            country,
+            latitude: if latitude != 0.0 { latitude } else { def_lat },
+            longitude: if longitude != 0.0 { longitude } else { def_lon },
+            utc_offset,
+            privileges,
+            action: UserAction::default(),
+            ranked_score,
+            total_score,
+            accuracy,
+            playcount,
+            global_rank,
+            pp,
+            channels: HashSet::new(),
+            queue: Vec::new(),
+            last_ping: Utc::now(),
+        }
+    }
+}

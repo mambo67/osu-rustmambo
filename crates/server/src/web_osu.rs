@@ -1,0 +1,658 @@
+use std::path::PathBuf;
+
+use axum::{
+    extract::{Multipart, Path, Query, State},
+    http::{header, HeaderValue, StatusCode},
+    response::{IntoResponse, Redirect, Response},
+};
+use bancho_protocol::PacketWriter;
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
+use osu_aio_core::{
+    calculate_pp_from_file, rijndael256, BeatmapScoreEntry, NewScoreInput,
+};
+use serde::Deserialize;
+use tracing::{info, warn};
+
+use crate::beatmap_cache;
+use crate::state::AppState;
+
+#[derive(Debug, Deserialize)]
+pub struct AuthQuery {
+    pub u: Option<String>,
+    pub h: Option<String>,
+    pub c: Option<String>,
+    pub m: Option<i64>,
+}
+
+/// `/web/osu-getfriends.php` — returns newline-separated friend IDs.
+pub async fn get_friends(
+    State(state): State<AppState>,
+    Query(q): Query<AuthQuery>,
+) -> impl IntoResponse {
+    if let (Some(u), Some(h)) = (q.u.as_deref(), q.h.as_deref()) {
+        if state.db.authenticate_bancho(u, h).await.is_err() {
+            return (StatusCode::UNAUTHORIZED, "").into_response();
+        }
+    }
+    (StatusCode::OK, "").into_response()
+}
+
+/// `/web/bancho_connect.php` — client pre-connect check.
+pub async fn bancho_connect() -> impl IntoResponse {
+    (StatusCode::OK, "th")
+}
+
+/// `/web/check-updates.php` — stub returning empty update list so client doesn't stall.
+pub async fn check_updates() -> impl IntoResponse {
+    (StatusCode::OK, "[]")
+}
+
+/// `/web/osu-osz2-getscores.php` — returns beatmap status + personal best + leaderboard scores.
+pub async fn get_scores(
+    State(state): State<AppState>,
+    Query(q): Query<AuthQuery>,
+) -> impl IntoResponse {
+    let user = match (q.u.as_deref(), q.h.as_deref()) {
+        (Some(u), Some(h)) => match state.db.authenticate_bancho(u, h).await {
+            Ok(user) => Some(user),
+            Err(_) => return (StatusCode::UNAUTHORIZED, "error: pass").into_response(),
+        },
+        _ => None,
+    };
+
+    let beatmap_md5 = q.c.unwrap_or_default();
+    if beatmap_md5.is_empty() {
+        return (StatusCode::OK, "-1|false").into_response();
+    }
+
+    let mode = q.m.unwrap_or(0).clamp(0, 3);
+    let beatmap = beatmap_cache::ensure_beatmap(&state, &beatmap_md5)
+        .await
+        .map(|(b, _)| b);
+
+    let Some(b) = beatmap else {
+        // Not submitted on Bancho
+        return (StatusCode::OK, "-1|false").into_response();
+    };
+
+    let status = b.status;
+    let beatmap_id = b.id;
+    let set_id = b.set_id;
+    let header_title = format!("{} - {}", b.artist, b.title);
+
+    let scores = state
+        .db
+        .get_beatmap_scores(&beatmap_md5, mode, 50)
+        .await
+        .unwrap_or_default();
+
+    let personal_best = match user {
+        Some(ref u) => state
+            .db
+            .get_user_beatmap_best(u.id, &beatmap_md5, mode)
+            .await
+            .ok()
+            .flatten()
+            .map(|pb| {
+                let rank = scores
+                    .iter()
+                    .position(|s| s.id == pb.id)
+                    .map(|idx| idx + 1)
+                    .unwrap_or(1);
+                format_osu_score_line(&state.config.data_dir, &pb, rank)
+            })
+            .unwrap_or_default(),
+        None => String::new(),
+    };
+
+    let mut out = format!(
+        "{}|false|{}|{}|{}|0|\n0\n{}\n10.0\n{}\n",
+        status,
+        beatmap_id,
+        set_id,
+        scores.len(),
+        header_title,
+        personal_best
+    );
+
+    for (idx, s) in scores.iter().enumerate() {
+        out.push_str(&format_osu_score_line(&state.config.data_dir, s, idx + 1));
+        out.push('\n');
+    }
+
+    (StatusCode::OK, out).into_response()
+}
+
+fn format_osu_score_line(data_dir: &str, s: &BeatmapScoreEntry, rank: usize) -> String {
+    let replay_path = PathBuf::from(data_dir)
+        .join("replays")
+        .join(format!("{}.osr", s.id));
+    let has_replay = if replay_path.exists() { 1 } else { 0 };
+    format!(
+        "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|0|{}",
+        s.id,
+        s.username,
+        s.score,
+        s.max_combo,
+        s.count_50,
+        s.count_100,
+        s.count_300,
+        s.count_miss,
+        s.count_katu,
+        s.count_geki,
+        s.perfect,
+        s.mods,
+        s.user_id,
+        rank,
+        has_replay,
+    )
+}
+
+/// `/web/osu-submit-modular-selector.php` — decrypts submitted score, computes PP via `rosu-pp`,
+/// stores score & replay, updates player stats, and returns the osu!stable chart response.
+pub async fn submit_score(
+    State(state): State<AppState>,
+    mut multipart: Multipart,
+) -> impl IntoResponse {
+    let mut score_b64: Option<String> = None;
+    let mut iv_b64: Option<String> = None;
+    let mut osuver: Option<String> = None;
+    let mut pass_md5: Option<String> = None;
+    let mut replay_bytes: Option<Vec<u8>> = None;
+    let mut quit_flag = false;
+
+    while let Ok(Some(field)) = multipart.next_field().await {
+        let name = field.name().unwrap_or_default().to_string();
+        let has_filename = field.file_name().is_some();
+
+        match name.as_str() {
+            "score" if has_filename => {
+                if let Ok(bytes) = field.bytes().await {
+                    replay_bytes = Some(bytes.to_vec());
+                }
+            }
+            "score" => {
+                if let Ok(text) = field.text().await {
+                    score_b64 = Some(text);
+                }
+            }
+            "iv" => {
+                if let Ok(text) = field.text().await {
+                    iv_b64 = Some(text);
+                }
+            }
+            "osuver" => {
+                if let Ok(text) = field.text().await {
+                    osuver = Some(text);
+                }
+            }
+            "pass" => {
+                if let Ok(text) = field.text().await {
+                    pass_md5 = Some(text);
+                }
+            }
+            "x" => {
+                if let Ok(text) = field.text().await {
+                    quit_flag = text.trim() == "1";
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let (Some(score_b64), Some(iv_b64), Some(osuver), Some(pass_md5)) =
+        (score_b64, iv_b64, osuver, pass_md5)
+    else {
+        return (StatusCode::BAD_REQUEST, "error: no").into_response();
+    };
+
+    let Ok(cipher) = BASE64.decode(score_b64.trim()) else {
+        return (StatusCode::BAD_REQUEST, "error: no").into_response();
+    };
+    let Ok(iv_vec) = BASE64.decode(iv_b64.trim()) else {
+        return (StatusCode::BAD_REQUEST, "error: no").into_response();
+    };
+    let Ok(iv): Result<[u8; 32], _> = iv_vec.try_into() else {
+        return (StatusCode::BAD_REQUEST, "error: no").into_response();
+    };
+
+    let key = build_score_key(&osuver);
+    let plain_bytes = match rijndael256::decrypt_cbc_pkcs7(&cipher, &key, &iv) {
+        Ok(p) => p,
+        Err(e) => {
+            warn!("failed to decrypt submitted score: {e}");
+            return (StatusCode::BAD_REQUEST, "error: no").into_response();
+        }
+    };
+
+    let Ok(plain_str) = std::str::from_utf8(&plain_bytes) else {
+        return (StatusCode::BAD_REQUEST, "error: no").into_response();
+    };
+    let parts: Vec<&str> = plain_str.split(':').collect();
+    if parts.len() < 16 {
+        warn!(len = parts.len(), "unexpected score payload field count");
+        return (StatusCode::BAD_REQUEST, "error: no").into_response();
+    }
+
+    let beatmap_md5 = parts[0].trim().to_string();
+    let username = parts[1].trim();
+
+    let user = match state.db.authenticate_bancho(username, pass_md5.trim()).await {
+        Ok(u) => u,
+        Err(_) => return (StatusCode::UNAUTHORIZED, "error: pass").into_response(),
+    };
+
+    let count_300: i64 = parts[3].parse().unwrap_or(0);
+    let count_100: i64 = parts[4].parse().unwrap_or(0);
+    let count_50: i64 = parts[5].parse().unwrap_or(0);
+    let count_geki: i64 = parts[6].parse().unwrap_or(0);
+    let count_katu: i64 = parts[7].parse().unwrap_or(0);
+    let count_miss: i64 = parts[8].parse().unwrap_or(0);
+    let score: i64 = parts[9].parse().unwrap_or(0);
+    let max_combo: i64 = parts[10].parse().unwrap_or(0);
+    let perfect = parts[11].eq_ignore_ascii_case("true") || parts[11] == "1";
+    let grade = parts[12].trim().to_string();
+    let mods: i64 = parts[13].parse().unwrap_or(0);
+    let passed = !quit_flag && (parts[14].eq_ignore_ascii_case("true") || parts[14] == "1");
+    let mode: i64 = parts[15].parse::<i64>().unwrap_or(0).clamp(0, 3);
+
+    let accuracy = compute_accuracy(mode, count_300, count_100, count_50, count_miss, count_katu, count_geki);
+
+    let cached_map = beatmap_cache::ensure_beatmap(&state, &beatmap_md5).await;
+    let (beatmap_id, set_id, leaderboard_ranked, awards_pp, osu_path) = match cached_map {
+        Some((b, path)) => (
+            b.id,
+            b.set_id,
+            matches!(b.status, 2..=5),
+            matches!(b.status, 2 | 3),
+            path,
+        ),
+        None => (0, 0, false, false, None),
+    };
+
+    let pp = if passed && awards_pp {
+        match osu_path {
+            Some(path) => calculate_pp_from_file(
+                &path,
+                mods as u32,
+                max_combo as u32,
+                accuracy,
+                count_miss as u32,
+            )
+            .map(|res| res.pp)
+            .unwrap_or(0.0),
+            None => 0.0,
+        }
+    } else {
+        0.0
+    };
+
+    let old_total_score = state
+        .db
+        .get_user_stats(user.id, mode)
+        .await
+        .ok()
+        .flatten()
+        .map(|s| s.total_score)
+        .unwrap_or(0);
+
+    let outcome = match state
+        .db
+        .save_score_and_update_stats(&NewScoreInput {
+            user_id: user.id,
+            beatmap_md5: beatmap_md5.clone(),
+            mode,
+            score,
+            max_combo,
+            count_300,
+            count_100,
+            count_50,
+            count_miss,
+            count_katu,
+            count_geki,
+            perfect,
+            mods,
+            grade,
+            accuracy,
+            pp,
+            passed,
+            beatmap_ranked: leaderboard_ranked,
+        })
+        .await
+    {
+        Ok(o) => o,
+        Err(e) => {
+            warn!("failed to save submitted score: {e}");
+            return (StatusCode::INTERNAL_SERVER_ERROR, "error: no").into_response();
+        }
+    };
+
+    if passed {
+        if let Some(bytes) = replay_bytes.filter(|b| !b.is_empty() && b.len() <= 10 * 1024 * 1024) {
+            let replay_path = PathBuf::from(&state.config.data_dir)
+                .join("replays")
+                .join(format!("{}.osr", outcome.score_id));
+            if let Some(parent) = replay_path.parent() {
+                let _ = tokio::fs::create_dir_all(parent).await;
+            }
+            let _ = tokio::fs::write(&replay_path, &bytes).await;
+        }
+    }
+
+    // Push updated stats to live Bancho session + peers.
+    let user_id_i32 = user.id as i32;
+    if let Some(token) = state
+        .user_tokens
+        .get(&user_id_i32)
+        .map(|t| t.value().clone())
+    {
+        let stats_packet = state.sessions.get_mut(&token).map(|mut s| {
+            s.ranked_score = outcome.stats.ranked_score;
+            s.total_score = outcome.stats.total_score;
+            s.accuracy = outcome.stats.accuracy as f32;
+            s.playcount = outcome.stats.playcount as i32;
+            s.global_rank = outcome.new_rank;
+            s.pp = outcome.stats.pp.round().clamp(0.0, u16::MAX as f64) as u16;
+            s.stats_data()
+        });
+        if let Some(pkt) = stats_packet {
+            let mut w = PacketWriter::new();
+            w.write_user_stats(&pkt);
+            state.broadcast_except(None, &w.finish());
+        }
+    }
+
+    info!(
+        username = %user.username,
+        beatmap_md5 = %beatmap_md5,
+        score,
+        pp = format!("{pp:.2}"),
+        passed,
+        "Score submitted"
+    );
+
+    let response_body = format!(
+        "beatmapId:{beatmap_id}|beatmapSetId:{set_id}|beatmapPlaycount:1|beatmapPasscount:1|approvedDate:\n\
+         chartId:overall|chartUrl:{public_url}/|chartName:Overall Ranking|rankBefore:{old_rank}|rankAfter:{new_rank}|maxComboBefore:0|maxComboAfter:{max_combo}|accuracyBefore:{old_acc:.2}|accuracyAfter:{new_acc:.2}|rankedScoreBefore:{old_rs}|rankedScoreAfter:{new_rs}|totalScoreBefore:{old_ts}|totalScoreAfter:{new_ts}|ppBefore:{old_pp:.0}|ppAfter:{new_pp:.0}|onlineScoreId:{score_id}",
+        public_url = state.config.public_base_url(),
+        old_rank = outcome.old_rank,
+        new_rank = outcome.new_rank,
+        old_acc = outcome.old_accuracy,
+        new_acc = outcome.new_accuracy,
+        old_rs = outcome.old_ranked_score,
+        new_rs = outcome.new_ranked_score,
+        old_ts = old_total_score,
+        new_ts = outcome.stats.total_score,
+        old_pp = outcome.old_pp,
+        new_pp = outcome.new_pp,
+        score_id = outcome.score_id,
+    );
+
+    (StatusCode::OK, response_body).into_response()
+}
+
+fn build_score_key(osuver: &str) -> [u8; 32] {
+    let raw = format!("osu!-scoreburgr---------{}", osuver.trim());
+    let mut key = [0u8; 32];
+    let bytes = raw.as_bytes();
+    let len = bytes.len().min(32);
+    key[..len].copy_from_slice(&bytes[..len]);
+    key
+}
+
+fn compute_accuracy(
+    mode: i64,
+    c300: i64,
+    c100: i64,
+    c50: i64,
+    cmiss: i64,
+    ckatu: i64,
+    cgeki: i64,
+) -> f64 {
+    match mode {
+        1 => {
+            let total = (c300 + c100 + cmiss) as f64;
+            if total == 0.0 {
+                100.0
+            } else {
+                ((c300 as f64 + 0.5 * c100 as f64) / total) * 100.0
+            }
+        }
+        2 => {
+            let total = (c300 + c100 + c50 + ckatu + cmiss) as f64;
+            if total == 0.0 {
+                100.0
+            } else {
+                ((c300 + c100 + c50) as f64 / total) * 100.0
+            }
+        }
+        3 => {
+            let total = (cgeki + c300 + ckatu + c100 + c50 + cmiss) as f64 * 300.0;
+            if total == 0.0 {
+                100.0
+            } else {
+                ((300 * (cgeki + c300) + 200 * ckatu + 100 * c100 + 50 * c50) as f64 / total)
+                    * 100.0
+            }
+        }
+        _ => {
+            let total = (c300 + c100 + c50 + cmiss) as f64 * 300.0;
+            if total == 0.0 {
+                100.0
+            } else {
+                ((300 * c300 + 100 * c100 + 50 * c50) as f64 / total) * 100.0
+            }
+        }
+    }
+}
+
+/// `/d/{set_id}` — redirects beatmap download requests to a public osu! mirror.
+pub async fn beatmap_download(Path(set_id): Path<i64>) -> Response {
+    let target = format!("https://catboy.best/d/{set_id}");
+    Redirect::temporary(&target).into_response()
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ReplayQuery {
+    pub u: Option<String>,
+    pub h: Option<String>,
+    pub c: Option<i64>,
+}
+
+const MAX_REPLAY_BYTES: u64 = 10 * 1024 * 1024; // 10 MiB
+
+/// `/web/osu-getreplay.php` — serves saved `.osr` replay frames for a verified database score ID.
+pub async fn get_replay(
+    State(state): State<AppState>,
+    Query(q): Query<ReplayQuery>,
+) -> Response {
+    if let (Some(u), Some(h)) = (q.u.as_deref(), q.h.as_deref()) {
+        if state.db.authenticate_bancho(u, h).await.is_err() {
+            return (StatusCode::UNAUTHORIZED, "").into_response();
+        }
+    } else {
+        return (StatusCode::UNAUTHORIZED, "").into_response();
+    }
+
+    let Some(score_id) = q.c.filter(|&id| id > 0) else {
+        return (StatusCode::BAD_REQUEST, "").into_response();
+    };
+
+    match state.db.score_exists(score_id).await {
+        Ok(true) => {}
+        Ok(false) => return (StatusCode::NOT_FOUND, "").into_response(),
+        Err(_) => return (StatusCode::INTERNAL_SERVER_ERROR, "").into_response(),
+    }
+
+    let replay_path = PathBuf::from(&state.config.data_dir)
+        .join("replays")
+        .join(format!("{score_id}.osr"));
+
+    let Ok(meta) = tokio::fs::metadata(&replay_path).await else {
+        return (StatusCode::NOT_FOUND, "").into_response();
+    };
+    if meta.len() > MAX_REPLAY_BYTES {
+        return (StatusCode::PAYLOAD_TOO_LARGE, "").into_response();
+    }
+
+    match tokio::fs::read(&replay_path).await {
+        Ok(bytes) => {
+            let mut res = (StatusCode::OK, bytes).into_response();
+            res.headers_mut().insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/octet-stream"),
+            );
+            res
+        }
+        Err(_) => (StatusCode::NOT_FOUND, "").into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct DirectSearchQuery {
+    pub u: String,
+    pub h: String,
+    #[serde(default = "default_direct_ranked")]
+    pub r: i64,
+    #[serde(default)]
+    pub q: String,
+    #[serde(default = "default_direct_mode")]
+    pub m: i64,
+    #[serde(default)]
+    pub p: i64,
+}
+
+fn default_direct_ranked() -> i64 {
+    0
+}
+
+fn default_direct_mode() -> i64 {
+    -1
+}
+
+/// `/web/osu-search.php` — osu!direct beatmapset search with short-lived cache and rate limit.
+pub async fn osu_direct_search(
+    State(state): State<AppState>,
+    Query(q): Query<DirectSearchQuery>,
+) -> Response {
+    let Ok(user) = state.db.authenticate_bancho(&q.u, &q.h).await else {
+        return (StatusCode::UNAUTHORIZED, "").into_response();
+    };
+
+    let cache_key = format!("{}|{}|{}|{}", q.r, q.m, q.p, q.q.trim().to_ascii_lowercase());
+    let now = std::time::Instant::now();
+    if let Some(cached) = state.direct_search_cache.get(&cache_key) {
+        if cached.expires_at > now {
+            return (StatusCode::OK, cached.body.clone()).into_response();
+        }
+    }
+
+    if !state.allow_mirror_request(user.id).await {
+        return (
+            StatusCode::OK,
+            "-1\nRate limit exceeded. Please wait a moment before searching again.",
+        )
+            .into_response();
+    }
+
+    let sets = match beatmap_cache::search_beatmapsets(&state, &q.q, q.r, q.m, q.p).await {
+        Ok(s) => s,
+        Err(_) => {
+            return (
+                StatusCode::OK,
+                "-1\nFailed to retrieve data from the beatmap mirror.",
+            )
+                .into_response()
+        }
+    };
+
+    let count_header = if sets.len() >= 100 { 101 } else { sets.len() };
+    let mut lines = Vec::with_capacity(sets.len() + 1);
+    lines.push(count_header.to_string());
+    for set in &sets {
+        lines.push(format_direct_set_line(set, true));
+    }
+    let body = lines.join("\n");
+
+    state.direct_search_cache.insert(
+        cache_key,
+        crate::state::CachedDirectSearch {
+            expires_at: now + std::time::Duration::from_secs(60),
+            body: body.clone(),
+        },
+    );
+
+    (StatusCode::OK, body).into_response()
+}
+
+#[derive(Debug, Deserialize)]
+pub struct DirectSetQuery {
+    pub u: String,
+    pub h: String,
+    pub s: Option<i64>,
+    pub b: Option<i64>,
+    pub c: Option<String>,
+}
+
+/// `/web/osu-search-set.php` — osu!direct single-set lookup by set ID, beatmap ID, or MD5.
+pub async fn osu_direct_search_set(
+    State(state): State<AppState>,
+    Query(q): Query<DirectSetQuery>,
+) -> Response {
+    let Ok(user) = state.db.authenticate_bancho(&q.u, &q.h).await else {
+        return (StatusCode::UNAUTHORIZED, "").into_response();
+    };
+
+    if !state.allow_mirror_request(user.id).await {
+        return (StatusCode::TOO_MANY_REQUESTS, "").into_response();
+    }
+
+    let Some(set) =
+        beatmap_cache::fetch_beatmapset_for_direct(&state, q.s, q.b, q.c.as_deref()).await
+    else {
+        return (StatusCode::OK, "").into_response();
+    };
+
+    (StatusCode::OK, format_direct_set_line(&set, false)).into_response()
+}
+
+fn format_direct_set_line(set: &beatmap_cache::DirectBeatmapSet, include_diffs: bool) -> String {
+    let status = beatmap_cache::mirror_status_to_osu_stable(set.ranked, set.status.as_deref());
+    let has_video = if set.video { 1 } else { 0 };
+    let last_updated = if set.last_updated.is_empty() {
+        "2026-01-01T00:00:00Z".to_string()
+    } else {
+        set.last_updated.clone()
+    };
+
+    let artist = sanitize_direct_field(&set.artist);
+    let title = sanitize_direct_field(&set.title);
+    let creator = sanitize_direct_field(&set.creator);
+
+    let base = format!(
+        "{}.osz|{}|{}|{}|{}|10.0|{}|{}|0|{}|0|0|0",
+        set.id, artist, title, creator, status, last_updated, set.id, has_video
+    );
+
+    if !include_diffs {
+        return base;
+    }
+
+    let diffs: Vec<String> = set
+        .beatmaps
+        .iter()
+        .map(|bm| {
+            let diff_name = sanitize_direct_field(&bm.version).replace([',', '@'], " ");
+            format!(
+                "[{:.2}*] {} {{cs: {} / od: {} / ar: {} / hp: {}}}@{}",
+                bm.difficulty_rating, diff_name, bm.cs, bm.accuracy, bm.ar, bm.drain, bm.mode_int
+            )
+        })
+        .collect();
+
+    format!("{base}|{}", diffs.join(","))
+}
+
+fn sanitize_direct_field(s: &str) -> String {
+    s.replace('|', " ").replace(['\r', '\n'], " ")
+}
