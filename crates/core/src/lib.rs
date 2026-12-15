@@ -11,10 +11,11 @@ pub mod rijndael256;
 pub use config::ServerConfig;
 pub use db::Database;
 pub use models::{
-    is_admin_or_owner, is_owner, privileges_for_role, role_from_privileges, BeatmapRecord,
-    BeatmapScoreEntry, ChannelRecord, LeaderboardEntry, NewScoreInput, ScoreSubmissionOutcome,
-    ServerOverviewStats, UserRecord, UserScoreEntry, UserStatsRecord, PRIV_ADMIN, PRIV_BAT,
-    PRIV_DEVELOPER, PRIV_FULL_OWNER, PRIV_MOD, PRIV_OWNER, PRIV_PLAYER, PRIV_SUPPORTER,
+    is_admin_or_owner, is_owner, is_score_ranking_eligible, privileges_for_role,
+    role_from_privileges, BeatmapRecord, BeatmapScoreEntry, ChannelRecord, LeaderboardEntry,
+    NewScoreInput, ScoreSubmissionOutcome, ServerOverviewStats, UserRecord, UserScoreEntry,
+    UserStatsRecord, PRIV_ADMIN, PRIV_BAT, PRIV_DEVELOPER, PRIV_FULL_OWNER, PRIV_MOD, PRIV_OWNER,
+    PRIV_PLAYER, PRIV_SUPPORTER, UNRANKED_MODS_MASK,
 };
 pub use pp::{
     calculate_pp_breakdown, calculate_pp_from_file, format_mods, parse_mods_str, PpBreakdown,

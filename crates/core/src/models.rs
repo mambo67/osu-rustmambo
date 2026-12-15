@@ -30,6 +30,34 @@ pub fn role_from_privileges(privileges: i64) -> &'static str {
     }
 }
 
+/// Bitmask of osu! mods disqualified from competitive PP and ranked leaderboards:
+/// Relax (1<<7) | Autoplay (1<<11) | Autopilot (1<<13) | Cinema (1<<22) | Target (1<<23) | ScoreV2 (1<<29).
+pub const UNRANKED_MODS_MASK: i64 =
+    (1 << 7) | (1 << 11) | (1 << 13) | (1 << 22) | (1 << 23) | (1 << 29);
+
+/// Explicit server-wide ranking eligibility policy for a score row.
+///
+/// - Personal best status must be ranked (`status == 2`)
+/// - Unranked mods (`UNRANKED_MODS_MASK`) are never ranking-eligible
+/// - `osu!standard` (`mode == 0`) requires full `.osu` replay simulation (`"simulated_verified"`)
+/// - Other modes (`Taiko`/`Catch`/`Mania`) allow `"simulated_verified"` or `"structural_only"`
+/// - Legacy `"unverified"` and Relax `"cursor_simulated"` scores are NEVER ranking-eligible
+pub fn is_score_ranking_eligible(
+    mode: i64,
+    status: i64,
+    mods: i64,
+    verification_status: &str,
+) -> bool {
+    if status != 2 || (mods & UNRANKED_MODS_MASK) != 0 {
+        return false;
+    }
+    match verification_status {
+        "simulated_verified" => true,
+        "structural_only" => mode != 0,
+        _ => false,
+    }
+}
+
 /// Maps a role name to its corresponding `privileges` bitmask.
 pub fn privileges_for_role(role: &str) -> Option<i64> {
     match role.trim().to_ascii_lowercase().as_str() {
@@ -147,7 +175,9 @@ pub struct UserScoreEntry {
     pub grade: String,
     pub accuracy: f64,
     pub pp: f64,
+    pub status: i64,
     pub verification_status: String,
+    pub ranking_eligible: bool,
     pub created_at: String,
 }
 

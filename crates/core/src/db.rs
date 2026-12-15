@@ -6,11 +6,14 @@ use sqlx::SqlitePool;
 
 use crate::auth::{hash_plaintext_password, to_safe_name, verify_osu_md5, verify_plaintext_password};
 use crate::models::{
-    BeatmapRecord, BeatmapScoreEntry, ChannelRecord, LeaderboardEntry, NewScoreInput,
-    ScoreSubmissionOutcome, ServerOverviewStats, UserRecord, UserScoreEntry, UserStatsRecord,
-    PRIV_FULL_OWNER, PRIV_PLAYER,
+    is_score_ranking_eligible, BeatmapRecord, BeatmapScoreEntry, ChannelRecord, LeaderboardEntry,
+    NewScoreInput, ScoreSubmissionOutcome, ServerOverviewStats, UserRecord, UserScoreEntry,
+    UserStatsRecord, PRIV_FULL_OWNER, PRIV_PLAYER,
 };
 use crate::CoreError;
+
+/// SQL predicate matching `models::is_score_ranking_eligible` (`UNRANKED_MODS_MASK = 549464192`).
+const RANKING_ELIGIBLE_PREDICATE: &str = "(s.status = 2 AND (s.mods & 549464192) = 0 AND (s.verification_status = 'simulated_verified' OR (s.mode != 0 AND s.verification_status = 'structural_only')))";
 
 /// Async SQLite database wrapper with embedded migrations.
 #[derive(Clone)]
@@ -41,7 +44,99 @@ impl Database {
             .await?;
 
         sqlx::migrate!("./migrations").run(&pool).await?;
-        Ok(Self { pool })
+        let db = Self { pool };
+        db.recalculate_all_ranking_stats().await?;
+        Ok(db)
+    }
+
+    async fn recompute_user_mode_stats_on_conn(
+        conn: &mut sqlx::SqliteConnection,
+        user_id: i64,
+        mode: i64,
+    ) -> Result<(f64, i64, f64), CoreError> {
+        let top_sql = format!(
+            "SELECT s.pp, s.accuracy FROM scores s
+             WHERE s.user_id = ?1 AND s.mode = ?2 AND {RANKING_ELIGIBLE_PREDICATE}
+             ORDER BY s.pp DESC, s.score DESC
+             LIMIT 100"
+        );
+        let top_scores: Vec<(f64, f64)> = sqlx::query_as(&top_sql)
+            .bind(user_id)
+            .bind(mode)
+            .fetch_all(&mut *conn)
+            .await?;
+
+        let ranked_sql = format!(
+            "SELECT COALESCE(SUM(s.score), 0) FROM scores s
+             WHERE s.user_id = ?1 AND s.mode = ?2 AND {RANKING_ELIGIBLE_PREDICATE}"
+        );
+        let (ranked_score_sum,): (i64,) = sqlx::query_as(&ranked_sql)
+            .bind(user_id)
+            .bind(mode)
+            .fetch_one(&mut *conn)
+            .await?;
+
+        let mut weighted_pp = 0.0_f64;
+        let mut weighted_acc_num = 0.0_f64;
+        let mut weighted_acc_den = 0.0_f64;
+        for (idx, (pp, acc)) in top_scores.iter().enumerate() {
+            let weight = 0.95_f64.powi(idx as i32);
+            weighted_pp += pp * weight;
+            weighted_acc_num += acc * weight;
+            weighted_acc_den += weight;
+        }
+        let new_accuracy = if weighted_acc_den > 0.0 {
+            weighted_acc_num / weighted_acc_den
+        } else {
+            100.0
+        };
+
+        sqlx::query(
+            "UPDATE user_stats
+             SET ranked_score = ?3,
+                 accuracy = ?4,
+                 pp = ?5
+             WHERE user_id = ?1 AND mode = ?2",
+        )
+        .bind(user_id)
+        .bind(mode)
+        .bind(ranked_score_sum)
+        .bind(new_accuracy)
+        .bind(weighted_pp)
+        .execute(&mut *conn)
+        .await?;
+
+        Ok((weighted_pp, ranked_score_sum, new_accuracy))
+    }
+
+    /// Recalculates `pp`, `ranked_score`, and `accuracy` for all players strictly from ranking-eligible scores.
+    /// Does not delete or modify historical `scores`, `total_score`, or `playcount`.
+    pub async fn recalculate_all_ranking_stats(&self) -> Result<(), CoreError> {
+        let mut conn = self.pool.acquire().await?;
+        sqlx::query("BEGIN IMMEDIATE").execute(&mut *conn).await?;
+
+        let res: Result<(), CoreError> = async {
+            let rows: Vec<(i64, i64)> =
+                sqlx::query_as("SELECT user_id, mode FROM user_stats WHERE user_id != 1")
+                    .fetch_all(&mut *conn)
+                    .await?;
+            for (user_id, mode) in rows {
+                Self::recompute_user_mode_stats_on_conn(&mut conn, user_id, mode).await?;
+            }
+            Ok(())
+        }
+        .await;
+
+        match res {
+            Ok(()) => {
+                sqlx::query("COMMIT").execute(&mut *conn).await?;
+                Ok(())
+            }
+            Err(e) => {
+                let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+                Err(e)
+            }
+        }
     }
 
     /// Registers a new user and initializes stats rows for modes 0..=3.
@@ -212,7 +307,7 @@ impl Database {
         Ok(stats)
     }
 
-    /// Computes a player's 1-based global PP rank for a mode.
+    /// Computes a player's 1-based global PP rank for a mode (tie-broken by eligible `ranked_score`).
     pub async fn get_global_rank(&self, user_id: i64, mode: i64) -> Result<i32, CoreError> {
         let row: Option<(i64,)> = sqlx::query_as(
             "SELECT COUNT(*) + 1
@@ -220,7 +315,13 @@ impl Database {
              JOIN users u ON u.id = s.user_id
              WHERE s.mode = ?1
                AND u.id != 1
-               AND s.pp > COALESCE((SELECT pp FROM user_stats WHERE user_id = ?2 AND mode = ?1), 0)",
+               AND (
+                 s.pp > COALESCE((SELECT pp FROM user_stats WHERE user_id = ?2 AND mode = ?1), 0.0)
+                 OR (
+                   s.pp = COALESCE((SELECT pp FROM user_stats WHERE user_id = ?2 AND mode = ?1), 0.0)
+                   AND s.ranked_score > COALESCE((SELECT ranked_score FROM user_stats WHERE user_id = ?2 AND mode = ?1), 0)
+                 )
+               )",
         )
         .bind(mode)
         .bind(user_id)
@@ -320,14 +421,14 @@ impl Database {
         Ok(())
     }
 
-    /// Fetches the top scores on a beatmap (status = 2 personal best per player).
+    /// Fetches the top ranking-eligible scores on a beatmap (one personal best per player).
     pub async fn get_beatmap_scores(
         &self,
         beatmap_md5: &str,
         mode: i64,
         limit: i64,
     ) -> Result<Vec<BeatmapScoreEntry>, CoreError> {
-        let rows = sqlx::query_as::<_, BeatmapScoreEntry>(
+        let sql = format!(
             "SELECT
                 s.id,
                 s.user_id,
@@ -347,26 +448,27 @@ impl Database {
                 s.created_at
              FROM scores s
              JOIN users u ON u.id = s.user_id
-             WHERE s.beatmap_md5 = ?1 AND s.mode = ?2 AND s.status = 2
+             WHERE s.beatmap_md5 = ?1 AND s.mode = ?2 AND {RANKING_ELIGIBLE_PREDICATE}
              ORDER BY s.score DESC, s.id ASC
-             LIMIT ?3",
-        )
-        .bind(beatmap_md5)
-        .bind(mode)
-        .bind(limit.clamp(1, 100))
-        .fetch_all(&self.pool)
-        .await?;
+             LIMIT ?3"
+        );
+        let rows = sqlx::query_as::<_, BeatmapScoreEntry>(&sql)
+            .bind(beatmap_md5)
+            .bind(mode)
+            .bind(limit.clamp(1, 100))
+            .fetch_all(&self.pool)
+            .await?;
         Ok(rows)
     }
 
-    /// Fetches a specific player's personal best score on a beatmap.
+    /// Fetches a specific player's ranking-eligible personal best score on a beatmap.
     pub async fn get_user_beatmap_best(
         &self,
         user_id: i64,
         beatmap_md5: &str,
         mode: i64,
     ) -> Result<Option<BeatmapScoreEntry>, CoreError> {
-        let row = sqlx::query_as::<_, BeatmapScoreEntry>(
+        let sql = format!(
             "SELECT
                 s.id,
                 s.user_id,
@@ -386,14 +488,15 @@ impl Database {
                 s.created_at
              FROM scores s
              JOIN users u ON u.id = s.user_id
-             WHERE s.user_id = ?1 AND s.beatmap_md5 = ?2 AND s.mode = ?3 AND s.status = 2
-             LIMIT 1",
-        )
-        .bind(user_id)
-        .bind(beatmap_md5)
-        .bind(mode)
-        .fetch_optional(&self.pool)
-        .await?;
+             WHERE s.user_id = ?1 AND s.beatmap_md5 = ?2 AND s.mode = ?3 AND {RANKING_ELIGIBLE_PREDICATE}
+             LIMIT 1"
+        );
+        let row = sqlx::query_as::<_, BeatmapScoreEntry>(&sql)
+            .bind(user_id)
+            .bind(beatmap_md5)
+            .bind(mode)
+            .fetch_optional(&self.pool)
+            .await?;
         Ok(row)
     }
 
@@ -437,21 +540,27 @@ impl Database {
             });
 
             let mut is_new_best = false;
+            let new_eligible = input.passed
+                && input.beatmap_ranked
+                && is_score_ranking_eligible(input.mode, 2, input.mods, &input.verification_status);
+
             let score_status: i64 = if !input.passed {
                 0
-            } else if !input.beatmap_ranked {
+            } else if !new_eligible {
                 1
             } else {
-                let prev_best: Option<(i64, i64)> = sqlx::query_as(
-                    "SELECT id, score FROM scores
-                     WHERE user_id = ?1 AND beatmap_md5 = ?2 AND mode = ?3 AND status = 2
-                     LIMIT 1",
-                )
-                .bind(input.user_id)
-                .bind(&input.beatmap_md5)
-                .bind(input.mode)
-                .fetch_optional(&mut *conn)
-                .await?;
+                let prev_sql = format!(
+                    "SELECT s.id, s.score FROM scores s
+                     WHERE s.user_id = ?1 AND s.beatmap_md5 = ?2 AND s.mode = ?3
+                       AND {RANKING_ELIGIBLE_PREDICATE}
+                     LIMIT 1"
+                );
+                let prev_best: Option<(i64, i64)> = sqlx::query_as(&prev_sql)
+                    .bind(input.user_id)
+                    .bind(&input.beatmap_md5)
+                    .bind(input.mode)
+                    .fetch_optional(&mut *conn)
+                    .await?;
 
                 match prev_best {
                     Some((prev_id, prev_score)) if input.score > prev_score => {
@@ -492,7 +601,7 @@ impl Database {
             .bind(input.mods)
             .bind(&input.grade)
             .bind(input.accuracy)
-            .bind(input.pp)
+            .bind(if new_eligible { input.pp } else { 0.0 })
             .bind(score_status)
             .bind(&input.verification_status)
             .execute(&mut *conn)
@@ -500,40 +609,8 @@ impl Database {
 
             let score_id = insert_res.last_insert_rowid();
 
-            let top_scores: Vec<(f64, f64, i64)> = sqlx::query_as(
-                "SELECT pp, accuracy, score FROM scores
-                 WHERE user_id = ?1 AND mode = ?2 AND status = 2
-                 ORDER BY pp DESC, score DESC
-                 LIMIT 100",
-            )
-            .bind(input.user_id)
-            .bind(input.mode)
-            .fetch_all(&mut *conn)
-            .await?;
-
-            let (ranked_score_sum,): (i64,) = sqlx::query_as(
-                "SELECT COALESCE(SUM(score), 0) FROM scores
-                 WHERE user_id = ?1 AND mode = ?2 AND status = 2",
-            )
-            .bind(input.user_id)
-            .bind(input.mode)
-            .fetch_one(&mut *conn)
-            .await?;
-
-            let mut weighted_pp = 0.0_f64;
-            let mut weighted_acc_num = 0.0_f64;
-            let mut weighted_acc_den = 0.0_f64;
-            for (idx, (pp, acc, _)) in top_scores.iter().enumerate() {
-                let weight = 0.95_f64.powi(idx as i32);
-                weighted_pp += pp * weight;
-                weighted_acc_num += acc * weight;
-                weighted_acc_den += weight;
-            }
-            let new_accuracy = if weighted_acc_den > 0.0 {
-                weighted_acc_num / weighted_acc_den
-            } else {
-                old_stats.accuracy
-            };
+            let (weighted_pp, ranked_score_sum, new_accuracy) =
+                Self::recompute_user_mode_stats_on_conn(&mut conn, input.user_id, input.mode).await?;
 
             let new_total_score = old_stats.total_score + input.score;
             let new_playcount = old_stats.playcount + 1;
@@ -541,19 +618,13 @@ impl Database {
             sqlx::query(
                 "UPDATE user_stats
                  SET total_score = ?3,
-                     ranked_score = ?4,
-                     playcount = ?5,
-                     accuracy = ?6,
-                     pp = ?7
+                     playcount = ?4
                  WHERE user_id = ?1 AND mode = ?2",
             )
             .bind(input.user_id)
             .bind(input.mode)
             .bind(new_total_score)
-            .bind(ranked_score_sum)
             .bind(new_playcount)
-            .bind(new_accuracy)
-            .bind(weighted_pp)
             .execute(&mut *conn)
             .await?;
 
@@ -561,7 +632,13 @@ impl Database {
                 "SELECT COUNT(*) + 1 FROM user_stats s
                  JOIN users u ON u.id = s.user_id
                  WHERE s.mode = ?1 AND u.id != 1
-                   AND s.pp > COALESCE((SELECT pp FROM user_stats WHERE user_id = ?2 AND mode = ?1), 0.0)",
+                   AND (
+                     s.pp > COALESCE((SELECT pp FROM user_stats WHERE user_id = ?2 AND mode = ?1), 0.0)
+                     OR (
+                       s.pp = COALESCE((SELECT pp FROM user_stats WHERE user_id = ?2 AND mode = ?1), 0.0)
+                       AND s.ranked_score > COALESCE((SELECT ranked_score FROM user_stats WHERE user_id = ?2 AND mode = ?1), 0)
+                     )
+                   )",
             )
             .bind(input.mode)
             .bind(input.user_id)
@@ -607,14 +684,14 @@ impl Database {
         }
     }
 
-    /// Returns a player's top PP plays for their Web UI profile.
+    /// Returns a player's ranking-eligible top PP plays for their Web UI profile.
     pub async fn get_user_top_scores(
         &self,
         user_id: i64,
         mode: i64,
         limit: i64,
     ) -> Result<Vec<UserScoreEntry>, CoreError> {
-        let rows = sqlx::query_as::<_, UserScoreEntry>(
+        let sql = format!(
             "SELECT
                 s.id,
                 s.beatmap_md5,
@@ -627,30 +704,34 @@ impl Database {
                 s.grade,
                 s.accuracy,
                 s.pp,
+                s.status,
                 s.verification_status,
+                1 AS ranking_eligible,
                 s.created_at
              FROM scores s
              LEFT JOIN beatmaps b ON b.md5 = s.beatmap_md5
-             WHERE s.user_id = ?1 AND s.mode = ?2 AND s.status = 2
+             WHERE s.user_id = ?1 AND s.mode = ?2 AND {RANKING_ELIGIBLE_PREDICATE}
              ORDER BY s.pp DESC, s.score DESC
-             LIMIT ?3",
-        )
-        .bind(user_id)
-        .bind(mode)
-        .bind(limit.clamp(1, 50))
-        .fetch_all(&self.pool)
-        .await?;
+             LIMIT ?3"
+        );
+        let rows = sqlx::query_as::<_, UserScoreEntry>(&sql)
+            .bind(user_id)
+            .bind(mode)
+            .bind(limit.clamp(1, 50))
+            .fetch_all(&self.pool)
+            .await?;
         Ok(rows)
     }
 
-    /// Returns a player's most recent submitted plays.
+    /// Returns a player's full recent play history (including legacy/unverified and unranked plays),
+    /// with `verification_status` and `ranking_eligible` explicitly labeled.
     pub async fn get_user_recent_scores(
         &self,
         user_id: i64,
         mode: i64,
         limit: i64,
     ) -> Result<Vec<UserScoreEntry>, CoreError> {
-        let rows = sqlx::query_as::<_, UserScoreEntry>(
+        let sql = format!(
             "SELECT
                 s.id,
                 s.beatmap_md5,
@@ -663,19 +744,22 @@ impl Database {
                 s.grade,
                 s.accuracy,
                 s.pp,
+                s.status,
                 s.verification_status,
+                ({RANKING_ELIGIBLE_PREDICATE}) AS ranking_eligible,
                 s.created_at
              FROM scores s
              LEFT JOIN beatmaps b ON b.md5 = s.beatmap_md5
              WHERE s.user_id = ?1 AND s.mode = ?2
              ORDER BY s.id DESC
-             LIMIT ?3",
-        )
-        .bind(user_id)
-        .bind(mode)
-        .bind(limit.clamp(1, 50))
-        .fetch_all(&self.pool)
-        .await?;
+             LIMIT ?3"
+        );
+        let rows = sqlx::query_as::<_, UserScoreEntry>(&sql)
+            .bind(user_id)
+            .bind(mode)
+            .bind(limit.clamp(1, 50))
+            .fetch_all(&self.pool)
+            .await?;
         Ok(rows)
     }
 
@@ -919,6 +1003,184 @@ mod tests {
         let a_after = db.get_user_by_id(owner_a.id).await.unwrap().unwrap();
         let b_after = db.get_user_by_id(owner_b.id).await.unwrap().unwrap();
         assert!(is_owner(a_after.privileges) || is_owner(b_after.privileges));
+
+        let _ = std::fs::remove_file(&tmp_db);
+        let _ = std::fs::remove_file(format!("{}-wal", tmp_db.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", tmp_db.display()));
+    }
+
+    #[tokio::test]
+    async fn ranking_eligibility_excludes_unverified_structural_and_relax_in_std() {
+        use crate::models::{is_score_ranking_eligible, UNRANKED_MODS_MASK};
+
+        assert_eq!(UNRANKED_MODS_MASK, 549_464_192);
+        assert!(is_score_ranking_eligible(0, 2, 0, "simulated_verified"));
+        assert!(!is_score_ranking_eligible(0, 2, 0, "unverified"));
+        assert!(!is_score_ranking_eligible(0, 2, 0, "structural_only"));
+        assert!(!is_score_ranking_eligible(0, 2, 128, "cursor_simulated"));
+        assert!(!is_score_ranking_eligible(0, 2, 128, "simulated_verified"));
+        assert!(!is_score_ranking_eligible(0, 1, 0, "simulated_verified"));
+        assert!(is_score_ranking_eligible(1, 2, 0, "structural_only"));
+        assert!(!is_score_ranking_eligible(1, 2, 0, "unverified"));
+
+        let tmp_db = std::env::temp_dir().join(format!(
+            "osu_rustmambo_elig_{}.db",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let url = format!("sqlite://{}", tmp_db.display());
+        let db = Database::connect(&url).await.unwrap();
+
+        let verified_user = db
+            .create_user("VerifiedStd", "v@example.com", "password123", "TH", false)
+            .await
+            .unwrap();
+        let legacy_user = db
+            .create_user("LegacyOnly", "l@example.com", "password123", "TH", false)
+            .await
+            .unwrap();
+
+        // Simulate a legacy pre-hardening `unverified` 250pp score (status=2) that inflated stats
+        sqlx::query(
+            "INSERT INTO scores (
+                user_id, beatmap_md5, mode, score, max_combo,
+                count_300, count_100, count_50, count_miss, count_katu, count_geki,
+                perfect, mods, grade, accuracy, pp, status, verification_status
+             ) VALUES (?1, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 0, 500000, 300, 200, 0, 0, 0, 0, 0, 1, 0, 'X', 100.0, 250.0, 2, 'unverified')",
+        )
+        .bind(verified_user.id)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+
+        // Standard `structural_only` score (missing .osu simulation) must also be excluded
+        sqlx::query(
+            "INSERT INTO scores (
+                user_id, beatmap_md5, mode, score, max_combo,
+                count_300, count_100, count_50, count_miss, count_katu, count_geki,
+                perfect, mods, grade, accuracy, pp, status, verification_status
+             ) VALUES (?1, 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', 0, 150000, 120, 100, 0, 0, 0, 0, 0, 1, 0, 'X', 100.0, 120.0, 2, 'structural_only')",
+        )
+        .bind(verified_user.id)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+
+        // Relax `cursor_simulated` score submitted through normal flow
+        db.save_score_and_update_stats(&NewScoreInput {
+            user_id: verified_user.id,
+            beatmap_md5: "cccccccccccccccccccccccccccccccc".to_string(),
+            mode: 0,
+            score: 200_000,
+            max_combo: 150,
+            count_300: 140,
+            count_100: 0,
+            count_50: 0,
+            count_miss: 0,
+            count_katu: 0,
+            count_geki: 10,
+            perfect: true,
+            mods: 128,
+            grade: "X".to_string(),
+            accuracy: 100.0,
+            pp: 0.0,
+            passed: true,
+            beatmap_ranked: true,
+            verification_status: "cursor_simulated".to_string(),
+        })
+        .await
+        .unwrap();
+
+        // Genuine `simulated_verified` No-Mod play (42.5pp, 80_000 ranked score)
+        db.save_score_and_update_stats(&NewScoreInput {
+            user_id: verified_user.id,
+            beatmap_md5: "dddddddddddddddddddddddddddddddd".to_string(),
+            mode: 0,
+            score: 80_000,
+            max_combo: 100,
+            count_300: 95,
+            count_100: 5,
+            count_50: 0,
+            count_miss: 0,
+            count_katu: 2,
+            count_geki: 10,
+            perfect: true,
+            mods: 0,
+            grade: "S".to_string(),
+            accuracy: 98.5,
+            pp: 42.5,
+            passed: true,
+            beatmap_ranked: true,
+            verification_status: "simulated_verified".to_string(),
+        })
+        .await
+        .unwrap();
+
+        // Another user holds a massive `unverified` 500pp legacy score ONLY
+        sqlx::query(
+            "INSERT INTO scores (
+                user_id, beatmap_md5, mode, score, max_combo,
+                count_300, count_100, count_50, count_miss, count_katu, count_geki,
+                perfect, mods, grade, accuracy, pp, status, verification_status
+             ) VALUES (?1, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 0, 999999, 500, 400, 0, 0, 0, 0, 0, 1, 0, 'X', 100.0, 500.0, 2, 'unverified')",
+        )
+        .bind(legacy_user.id)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+
+        db.recalculate_all_ranking_stats().await.unwrap();
+
+        let v_stats = db.get_user_stats(verified_user.id, 0).await.unwrap().unwrap();
+        assert!((v_stats.pp - 42.5).abs() < 1e-6, "got pp={}", v_stats.pp);
+        assert_eq!(v_stats.ranked_score, 80_000);
+        assert!((v_stats.accuracy - 98.5).abs() < 1e-6);
+
+        let l_stats = db.get_user_stats(legacy_user.id, 0).await.unwrap().unwrap();
+        assert!((l_stats.pp - 0.0).abs() < 1e-6);
+        assert_eq!(l_stats.ranked_score, 0);
+
+        // Global rank & leaderboard must put VerifiedStd #1 above LegacyOnly #2
+        assert_eq!(db.get_global_rank(verified_user.id, 0).await.unwrap(), 1);
+        assert_eq!(db.get_global_rank(legacy_user.id, 0).await.unwrap(), 2);
+        let lb = db.get_leaderboard(0, 10).await.unwrap();
+        assert_eq!(lb[0].username, "VerifiedStd");
+        assert_eq!(lb[0].ranked_score, 80_000);
+
+        // top_scores must exclude unverified, structural_only (std), and cursor_simulated scores
+        let top = db.get_user_top_scores(verified_user.id, 0, 20).await.unwrap();
+        assert_eq!(top.len(), 1);
+        assert_eq!(top[0].verification_status, "simulated_verified");
+        assert!(top[0].ranking_eligible);
+
+        // recent_scores MUST preserve all 4 historical scores without deleting/reclassifying
+        let recent = db.get_user_recent_scores(verified_user.id, 0, 20).await.unwrap();
+        assert_eq!(recent.len(), 4);
+        assert_eq!(recent.iter().filter(|s| s.ranking_eligible).count(), 1);
+        assert_eq!(
+            recent.iter().filter(|s| s.verification_status == "unverified").count(),
+            1
+        );
+
+        // Bancho beatmap leaderboard must exclude unverified scores on `aaaa...` and include verified on `dddd...`
+        assert!(db
+            .get_beatmap_scores("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", 0, 50)
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(db
+            .get_beatmap_scores("cccccccccccccccccccccccccccccccc", 0, 50)
+            .await
+            .unwrap()
+            .is_empty());
+        let d_scores = db
+            .get_beatmap_scores("dddddddddddddddddddddddddddddddd", 0, 50)
+            .await
+            .unwrap();
+        assert_eq!(d_scores.len(), 1);
+        assert_eq!(d_scores[0].score, 80_000);
 
         let _ = std::fs::remove_file(&tmp_db);
         let _ = std::fs::remove_file(format!("{}-wal", tmp_db.display()));

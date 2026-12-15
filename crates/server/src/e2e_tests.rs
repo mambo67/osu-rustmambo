@@ -525,6 +525,18 @@ async fn e2e_osu_stable_gameplay_and_replay_verification_flow() {
         after_rx["recent_scores"][0]["verification_status"],
         "cursor_simulated"
     );
+    assert_eq!(after_rx["recent_scores"][0]["ranking_eligible"], false);
+    assert_eq!(
+        after_rx["recent_scores"][1]["verification_status"],
+        "simulated_verified"
+    );
+    assert_eq!(after_rx["recent_scores"][1]["ranking_eligible"], true);
+
+    // 10. Verify Relax score did NOT inflate ranked_score, PP, or top_scores (while total_score/playcount kept history)
+    assert_eq!(after_rx["top_scores"].as_array().unwrap().len(), 1);
+    assert_eq!(after_rx["stats"]["ranked_score"], 12_000);
+    assert_eq!(after_rx["stats"]["total_score"], 15_000);
+    assert_eq!(after_rx["stats"]["playcount"], 2);
 }
 
 #[tokio::test]
