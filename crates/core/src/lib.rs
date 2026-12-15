@@ -5,6 +5,7 @@ pub mod config;
 pub mod db;
 pub mod models;
 pub mod pp;
+pub mod replay;
 pub mod rijndael256;
 
 pub use config::ServerConfig;
@@ -19,6 +20,7 @@ pub use pp::{
     calculate_pp_breakdown, calculate_pp_from_file, format_mods, parse_mods_str, PpBreakdown,
     PpSummary,
 };
+pub use replay::{verify_replay_payload, ExpectedReplayMeta, ReplayError, VerifiedReplay};
 
 use thiserror::Error;
 

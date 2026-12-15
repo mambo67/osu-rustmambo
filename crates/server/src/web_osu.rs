@@ -8,7 +8,8 @@ use axum::{
 use bancho_protocol::PacketWriter;
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use osu_aio_core::{
-    calculate_pp_from_file, rijndael256, BeatmapScoreEntry, NewScoreInput,
+    calculate_pp_from_file, rijndael256, verify_replay_payload, BeatmapScoreEntry,
+    ExpectedReplayMeta, NewScoreInput,
 };
 use serde::Deserialize;
 use tracing::{info, warn};
@@ -158,6 +159,7 @@ pub async fn submit_score(
     let mut iv_b64: Option<String> = None;
     let mut osuver: Option<String> = None;
     let mut pass_md5: Option<String> = None;
+    let mut bmk_md5: Option<String> = None;
     let mut replay_bytes: Option<Vec<u8>> = None;
     let mut quit_flag = false;
 
@@ -189,6 +191,11 @@ pub async fn submit_score(
             "pass" => {
                 if let Ok(text) = field.text().await {
                     pass_md5 = Some(text);
+                }
+            }
+            "bmk" => {
+                if let Ok(text) = field.text().await {
+                    bmk_md5 = Some(text);
                 }
             }
             "x" => {
@@ -236,6 +243,14 @@ pub async fn submit_score(
 
     let beatmap_md5 = parts[0].trim().to_string();
     let username = parts[1].trim();
+
+    if let Some(ref bmk) = bmk_md5 {
+        let bmk_trimmed = bmk.trim();
+        if !bmk_trimmed.is_empty() && !bmk_trimmed.eq_ignore_ascii_case(&beatmap_md5) {
+            warn!(username, "bmk field does not match decrypted beatmap_md5");
+            return (StatusCode::BAD_REQUEST, "error: no").into_response();
+        }
+    }
 
     let user = match state.db.authenticate_bancho(username, pass_md5.trim()).await {
         Ok(u) => u,
@@ -320,23 +335,84 @@ pub async fn submit_score(
         awards_pp = false;
     }
 
-    if passed && leaderboard_ranked && replay_bytes.as_ref().is_none_or(|b| b.len() < 10) {
-        warn!(username = %user.username, "rejected ranked score without valid replay frames");
-        return (StatusCode::BAD_REQUEST, "error: no").into_response();
-    }
+    // Verify replay payload (raw LZMA stream or full `.osr` file) + frame syntax.
+    let verified_replay_bytes: Option<Vec<u8>> = match replay_bytes
+        .as_deref()
+        .filter(|b| !b.is_empty() && b.len() <= 10 * 1024 * 1024)
+    {
+        Some(raw) => {
+            let expected = ExpectedReplayMeta {
+                beatmap_md5: &beatmap_md5,
+                username: &user.username,
+                mode: mode as u8,
+                score: score.min(i32::MAX as i64) as i32,
+                max_combo: max_combo.min(u16::MAX as i64) as u16,
+                count_300: count_300.min(u16::MAX as i64) as u16,
+                count_100: count_100.min(u16::MAX as i64) as u16,
+                count_50: count_50.min(u16::MAX as i64) as u16,
+                count_geki: count_geki.min(u16::MAX as i64) as u16,
+                count_katu: count_katu.min(u16::MAX as i64) as u16,
+                count_miss: count_miss.min(u16::MAX as i64) as u16,
+                mods: mods as u32,
+                passed,
+            };
+            match verify_replay_payload(raw, &expected) {
+                Ok(v) => Some(v.raw_lzma_bytes),
+                Err(e) => {
+                    warn!(username = %user.username, "rejected invalid replay payload: {e}");
+                    return (StatusCode::BAD_REQUEST, "error: no").into_response();
+                }
+            }
+        }
+        None => {
+            if passed && leaderboard_ranked {
+                warn!(username = %user.username, "rejected ranked score without replay payload");
+                return (StatusCode::BAD_REQUEST, "error: no").into_response();
+            }
+            None
+        }
+    };
 
-    let pp = if passed && awards_pp {
-        match osu_path {
-            Some(path) => calculate_pp_from_file(
-                &path,
-                mods as u32,
-                max_combo as u32,
-                accuracy,
-                count_miss as u32,
-            )
-            .map(|res| res.pp)
-            .unwrap_or(0.0),
-            None => 0.0,
+    let pp = if let Some(path) = osu_path {
+        match calculate_pp_from_file(
+            &path,
+            mods as u32,
+            max_combo as u32,
+            accuracy,
+            count_miss as u32,
+        ) {
+            Ok(summary) => {
+                if summary.max_combo > 0 && max_combo > summary.max_combo as i64 + 5 {
+                    warn!(
+                        username = %user.username,
+                        max_combo,
+                        beatmap_max_combo = summary.max_combo,
+                        "rejected score exceeding .osu max combo"
+                    );
+                    return (StatusCode::BAD_REQUEST, "error: no").into_response();
+                }
+                if passed && mode == 0 && summary.hit_object_count > 0 {
+                    let submitted_objects = count_300 + count_100 + count_50 + count_miss;
+                    if submitted_objects != summary.hit_object_count as i64 {
+                        warn!(
+                            username = %user.username,
+                            submitted_objects,
+                            expected_objects = summary.hit_object_count,
+                            "rejected osu!std score with mismatched hit object count"
+                        );
+                        return (StatusCode::BAD_REQUEST, "error: no").into_response();
+                    }
+                }
+                if passed && awards_pp {
+                    summary.pp
+                } else {
+                    0.0
+                }
+            }
+            Err(e) => {
+                warn!(username = %user.username, "rosu-pp calculation failed: {e}");
+                0.0
+            }
         }
     } else {
         0.0
@@ -383,7 +459,7 @@ pub async fn submit_score(
     };
 
     if passed {
-        if let Some(bytes) = replay_bytes.filter(|b| !b.is_empty() && b.len() <= 10 * 1024 * 1024) {
+        if let Some(bytes) = verified_replay_bytes {
             let replay_path = PathBuf::from(&state.config.data_dir)
                 .join("replays")
                 .join(format!("{}.osr", outcome.score_id));

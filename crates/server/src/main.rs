@@ -5,6 +5,8 @@ mod beatmap_cache;
 mod state;
 mod web_osu;
 
+use std::net::SocketAddr;
+
 use axum::{
     extract::State,
     http::{header, HeaderMap, HeaderValue, Method, Uri},
@@ -63,9 +65,12 @@ async fn main() -> anyhow::Result<()> {
     info!("{server_name} all-in-one server listening on http://{bind_addr}");
     info!("osu!stable client launch flag: -devserver {bind_addr}");
 
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await?;
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown_signal())
+    .await?;
 
     Ok(())
 }
@@ -83,33 +88,47 @@ async fn promote_owner_user(db: &Database, username: &str) -> anyhow::Result<()>
     Ok(())
 }
 
-fn build_cors_layer(domain: &str) -> CorsLayer {
-    let domain = domain.to_ascii_lowercase();
+fn default_allowed_origins(config: &ServerConfig) -> Vec<String> {
+    if !config.allowed_origins.is_empty() {
+        return config
+            .allowed_origins
+            .iter()
+            .map(|o| o.trim().trim_end_matches('/').to_ascii_lowercase())
+            .collect();
+    }
+
+    let domain = config.domain.trim().to_ascii_lowercase();
+    if domain == "localhost" || domain == "127.0.0.1" {
+        vec![
+            format!("http://localhost:{}", config.port),
+            format!("http://127.0.0.1:{}", config.port),
+            "http://localhost:5173".to_string(),
+        ]
+    } else {
+        vec![format!("https://{domain}"), format!("https://osu.{domain}")]
+    }
+}
+
+fn is_origin_allowed(origin: &str, allowed: &[String]) -> bool {
+    let normalized = origin.trim().trim_end_matches('/').to_ascii_lowercase();
+    allowed.iter().any(|entry| entry == &normalized)
+}
+
+fn build_cors_layer(config: &ServerConfig) -> CorsLayer {
+    let allowed = default_allowed_origins(config);
     CorsLayer::new()
         .allow_origin(AllowOrigin::predicate(move |origin: &HeaderValue, _| {
-            let Ok(origin_str) = origin.to_str() else {
-                return false;
-            };
-            let host = origin_str
-                .strip_prefix("https://")
-                .or_else(|| origin_str.strip_prefix("http://"))
-                .unwrap_or("")
-                .split(':')
-                .next()
-                .unwrap_or("")
-                .to_ascii_lowercase();
-
-            host == "localhost"
-                || host == "127.0.0.1"
-                || host == domain
-                || host.ends_with(&format!(".{domain}"))
+            origin
+                .to_str()
+                .map(|o| is_origin_allowed(o, &allowed))
+                .unwrap_or(false)
         }))
         .allow_methods([Method::GET, Method::POST, Method::PATCH, Method::OPTIONS])
         .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE])
 }
 
 fn build_router(state: AppState) -> Router {
-    let cors = build_cors_layer(&state.config.domain);
+    let cors = build_cors_layer(&state.config);
 
     let api_routes = Router::new()
         .route("/health", get(api::health))
@@ -180,4 +199,24 @@ async fn root_get(State(state): State<AppState>, headers: HeaderMap, uri: Uri) -
 async fn shutdown_signal() {
     let _ = tokio::signal::ctrl_c().await;
     info!("Shutdown signal received, stopping server...");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn production_cors_allows_exact_origins_and_rejects_wildcards() {
+        let cfg = ServerConfig {
+            domain: "example.com".to_string(),
+            ..Default::default()
+        };
+        let allowed = default_allowed_origins(&cfg);
+        assert!(is_origin_allowed("https://example.com", &allowed));
+        assert!(is_origin_allowed("https://osu.example.com", &allowed));
+        assert!(!is_origin_allowed("https://evil.example.com", &allowed));
+        assert!(!is_origin_allowed("http://example.com", &allowed));
+        assert!(!is_origin_allowed("http://localhost:8080", &allowed));
+        assert!(!is_origin_allowed("https://attacker.tld", &allowed));
+    }
 }
