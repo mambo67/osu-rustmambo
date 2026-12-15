@@ -1,0 +1,10 @@
+/target
+/data
+/config.toml
+*.db
+*.db-wal
+*.db-shm
+.env
+*.token
+/frontend/node_modules
+.DS_Store

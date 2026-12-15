@@ -1,0 +1,16 @@
+# osu!RustMambo Server Configuration
+server_name = "osu!RustMambo"
+host = "0.0.0.0"
+port = 8080
+domain = "localhost"
+
+# Embedded SQLite database path (automatically created on startup)
+database_url = "sqlite://data/osu_aio.db"
+data_dir = "data"
+
+# Allow users to register from the embedded Web UI
+registration_enabled = true
+
+# Built-in BanchoBot identity
+bot_id = 1
+bot_name = "BanchoBot"
