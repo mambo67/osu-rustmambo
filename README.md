@@ -17,10 +17,10 @@ osu!RustMambo/
 ├── start.sh                 # Helper script to run osu-aio-server + cloudflared
 ├── crates/
 │   ├── bancho-protocol/     # Binary packet reader/writer & Bancho packet codec
-│   ├── core/                # Config, Auth, Rijndael-256, SQLite (sqlx + migrations), rosu-pp
-│   └── server/              # Axum entrypoint, Bancho, /web/*, beatmap cache, /api/*, rust-embed
+│   ├── core/                # Config, Auth, Rijndael-256, SQLite (sqlx + migrations), rosu-pp, replay simulator
+│   └── server/              # Axum entrypoint, Bancho, /web/*, beatmap cache, /api/*, E2E/stress tests, rust-embed
 ├── deploy/                  # systemd unit templates for server and cloudflared
-├── scripts/                 # Online SQLite WAL backup and healthcheck scripts
+├── scripts/                 # Online SQLite WAL backup, integrity-checked restore, and healthcheck scripts
 └── frontend/                # React + TypeScript + Vite SPA (built into frontend/dist/)
 ```
 
@@ -71,11 +71,22 @@ Open the Web UI (Leaderboards, Profiles, Registration/Login, Owner Panel) at `ht
    *(Or `-devserver osu.example.com` when routed through Cloudflare Tunnel.)*
 3. Log in with your registered username and password.
 
-## Security, Backup & Monitoring
+## Security, Anti-Cheat, Ranking Policy & Backup
 
-- **Security & Anti-Cheat:** Public user endpoints strip private emails, auth endpoints (`/api/auth/login`, `/api/auth/register`) only trust `CF-Connecting-IP` / `X-Forwarded-For` from configured `trusted_proxies` (loopback `cloudflared` by default; `config.example.toml` binds `127.0.0.1` by default behind Cloudflare Tunnel), Web bearer sessions expire after 24h, CORS strictly checks exact `allowed_origins` (no wildcard subdomains), Owners use atomic `BEGIN IMMEDIATE` transactions preventing concurrent self/last-Owner demotion, and score submission decompresses and validates `.osr` / LZMA replay frame streams (`lzma-rs`), checks beatmap MD5 (`bmk`) and `.osu` object count / max combo invariants (`rosu-pp`), simulates osu!standard circles, slider heads/ticks/repeats/tails (`rosu-map`), spinners, OD hit windows, combo, and ScoreV1 bounds against `.osu` (recording `simulated_verified`, `cursor_simulated`, `structural_only`, or `unverified` explicitly), filters prohibited/unranked mods (`Autoplay`, `Cinema`, `Relax`, `Autopilot`, `ScoreV2`), and rejects duplicate plays.
-- **SQLite WAL Backup & Restore:** Run `./scripts/backup.sh` to create a `chmod 700/600` consistent SQLite WAL snapshot + `.osr` replay archive (14-day retention), and `./scripts/restore.sh <backup_dir>` to restore and run `PRAGMA integrity_check;`.
-- **Healthcheck, Build Tracking & systemd:** Use `./scripts/healthcheck.sh` for uptime checks (`/api/health` and `--version` include the embedded Git commit SHA), `cargo test` for E2E & concurrent stress verification, and `deploy/*.service` as templates for running under `systemd`.
+- **Network, Auth & Role Safety:**
+  - `config.example.toml` and `ServerConfig::default()` bind to `127.0.0.1:8080` by default when running behind a local Cloudflare Tunnel / reverse proxy.
+  - Public user endpoints strip private emails; `/api/auth/login` and `/api/auth/register` only honor `CF-Connecting-IP` / `X-Forwarded-For` when the TCP peer matches `trusted_proxies` (loopback by default).
+  - Web bearer sessions expire after 24h, CORS enforces exact `allowed_origins` (no wildcard subdomains), and role edits use `BEGIN IMMEDIATE` atomic transactions (`update_user_role_atomic`) preventing concurrent self-demotion or removing the last Owner.
+- **Replay Verification & Ranking Eligibility Policy:**
+  - Every submitted replay (`.osr` header or raw osu!stable LZMA stream) is decompressed safely via `lzma-rs` (16 MiB cap), validated against `bmk` beatmap MD5, and simulated against the `.osu` file (`rosu-pp` / `rosu-map`) covering **Hit Circles, Slider Heads/Ticks/Repeats/LastTick, Spinners, OD hit windows, achievable combo, and ScoreV1 bounds**.
+  - Scores record explicit verification tiers (`simulated_verified`, `cursor_simulated`, `structural_only`, `unverified`) and follow a strict ranking eligibility rule (`is_score_ranking_eligible`):
+    - **Competitive PP, `ranked_score`, `top_scores`, `/api/leaderboard`, `global_rank`, and Bancho beatmap leaderboards** include *only* personal-best ranked plays (`status = 2`) with no unranked mods (`Relax`, `Autoplay`, `Autopilot`, `Cinema`, `Target`, `ScoreV2`) and `verification_status = 'simulated_verified'` for `osu!standard` (`mode = 0`), or `'simulated_verified' | 'structural_only'` for non-standard modes (`Taiko`/`Catch`/`Mania`).
+    - Legacy `'unverified'` plays and Relax `'cursor_simulated'` plays remain preserved in `recent_scores`, `total_score`, and `playcount` with `ranking_eligible: false` — never deleted, never reclassified, and never allowed to inflate Standard ranked stats.
+  - *Known replay limitations:* beatmap stack offsets (`+8.0px` tolerance), ScoreV1 notelock overlaps, and sub-frame spinner bonus spin precision use conservative tolerances; `Relax` only checks cursor/slider reachability; `Taiko`/`Catch`/`Mania`/`Autopilot` are not frame-simulated; and behavioral heuristics (aim-assist/timewarp/replay-stealing) are not yet implemented.
+- **SQLite WAL Concurrency, Backup & Restore:**
+  - Score persistence (`save_score_and_update_stats`) and startup stat recalculation (`recalculate_all_ranking_stats`) use `BEGIN IMMEDIATE` transactions with a 5-second `busy_timeout` to avoid SQLite WAL read-to-write upgrade deadlocks under concurrent load.
+  - Run `./scripts/backup.sh` to capture a `chmod 700/600` online SQLite WAL snapshot + `.osr` archive (14-day retention) and `./scripts/restore.sh <backup_dir>` to restore with stale WAL/SHM cleanup and `PRAGMA integrity_check;`.
+- **Healthcheck, Build Tracking & Testing:** Use `./scripts/healthcheck.sh`, `--version`, or `GET /api/health` to verify the embedded Git commit SHA (`OSU_GIT_COMMIT`), run `cargo test` for the full E2E (`Login → Play → Submit → Replay Validation → PP → Leaderboard → Replay Download`) and concurrent stress suite, and see `deploy/*.service` for `systemd` unit templates.
 
 ## In-Game Commands
 
@@ -148,6 +159,7 @@ This project is built with the following open-source libraries, tools, and proto
 - **[mambo67](https://github.com/mambo67)** — Project owner & maintainer
 - **[Claude](https://github.com/claude)** — AI co-author & code review
 - **[Gemini](https://github.com/gemini-code-assist)** — AI co-author & architecture/implementation
+- **[ChatGPT](https://chatgpt.com)** — AI co-author & QA/security review
 
 ## License
 
