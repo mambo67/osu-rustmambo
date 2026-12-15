@@ -4,7 +4,9 @@ use std::str::FromStr;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
 use sqlx::SqlitePool;
 
-use crate::auth::{hash_plaintext_password, to_safe_name, verify_osu_md5, verify_plaintext_password};
+use crate::auth::{
+    hash_plaintext_password, to_safe_name, verify_osu_md5, verify_plaintext_password,
+};
 use crate::models::{
     is_score_ranking_eligible, BeatmapRecord, BeatmapScoreEntry, ChannelRecord, LeaderboardEntry,
     NewScoreInput, RecentScoreActivity, ReplayScoreMetadata, ScoreSubmissionOutcome,
@@ -869,11 +871,10 @@ impl Database {
 
     /// Counts how many active non-bot accounts currently hold Owner privileges.
     pub async fn count_owners(&self) -> Result<i64, CoreError> {
-        let (count,): (i64,) = sqlx::query_as(
-            "SELECT COUNT(*) FROM users WHERE id != 1 AND (privileges & 64) != 0",
-        )
-        .fetch_one(&self.pool)
-        .await?;
+        let (count,): (i64,) =
+            sqlx::query_as("SELECT COUNT(*) FROM users WHERE id != 1 AND (privileges & 64) != 0")
+                .fetch_one(&self.pool)
+                .await?;
         Ok(count)
     }
 
@@ -988,12 +989,11 @@ impl Database {
 
     /// Lists cached beatmaps ordered by most recently added/updated.
     pub async fn list_beatmaps(&self, limit: i64) -> Result<Vec<BeatmapRecord>, CoreError> {
-        let rows = sqlx::query_as::<_, BeatmapRecord>(
-            "SELECT * FROM beatmaps ORDER BY id DESC LIMIT ?1",
-        )
-        .bind(limit.clamp(1, 500))
-        .fetch_all(&self.pool)
-        .await?;
+        let rows =
+            sqlx::query_as::<_, BeatmapRecord>("SELECT * FROM beatmaps ORDER BY id DESC LIMIT ?1")
+                .bind(limit.clamp(1, 500))
+                .fetch_all(&self.pool)
+                .await?;
         Ok(rows)
     }
 
@@ -1066,9 +1066,16 @@ mod tests {
             db.update_user_role_atomic(owner_b.id, owner_a.id, PRIV_PLAYER),
         );
 
-        let ok_count = [res_a.is_ok(), res_b.is_ok()].into_iter().filter(|&x| x).count();
+        let ok_count = [res_a.is_ok(), res_b.is_ok()]
+            .into_iter()
+            .filter(|&x| x)
+            .count();
         assert_eq!(ok_count, 1, "exactly one demotion should succeed");
-        assert_eq!(db.count_owners().await.unwrap(), 1, "last owner must remain");
+        assert_eq!(
+            db.count_owners().await.unwrap(),
+            1,
+            "last owner must remain"
+        );
 
         let a_after = db.get_user_by_id(owner_a.id).await.unwrap().unwrap();
         let b_after = db.get_user_by_id(owner_b.id).await.unwrap().unwrap();
@@ -1203,7 +1210,11 @@ mod tests {
 
         db.recalculate_all_ranking_stats().await.unwrap();
 
-        let v_stats = db.get_user_stats(verified_user.id, 0).await.unwrap().unwrap();
+        let v_stats = db
+            .get_user_stats(verified_user.id, 0)
+            .await
+            .unwrap()
+            .unwrap();
         assert!((v_stats.pp - 42.5).abs() < 1e-6, "got pp={}", v_stats.pp);
         assert_eq!(v_stats.ranked_score, 80_000);
         assert!((v_stats.accuracy - 98.5).abs() < 1e-6);
@@ -1220,17 +1231,26 @@ mod tests {
         assert_eq!(lb[0].ranked_score, 80_000);
 
         // top_scores must exclude unverified, structural_only (std), and cursor_simulated scores
-        let top = db.get_user_top_scores(verified_user.id, 0, 20).await.unwrap();
+        let top = db
+            .get_user_top_scores(verified_user.id, 0, 20)
+            .await
+            .unwrap();
         assert_eq!(top.len(), 1);
         assert_eq!(top[0].verification_status, "simulated_verified");
         assert!(top[0].ranking_eligible);
 
         // recent_scores MUST preserve all 4 historical scores without deleting/reclassifying
-        let recent = db.get_user_recent_scores(verified_user.id, 0, 20).await.unwrap();
+        let recent = db
+            .get_user_recent_scores(verified_user.id, 0, 20)
+            .await
+            .unwrap();
         assert_eq!(recent.len(), 4);
         assert_eq!(recent.iter().filter(|s| s.ranking_eligible).count(), 1);
         assert_eq!(
-            recent.iter().filter(|s| s.verification_status == "unverified").count(),
+            recent
+                .iter()
+                .filter(|s| s.verification_status == "unverified")
+                .count(),
             1
         );
 

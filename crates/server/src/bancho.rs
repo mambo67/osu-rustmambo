@@ -71,12 +71,7 @@ async fn handle_login(state: AppState, headers: &HeaderMap, body: &[u8]) -> Resp
     };
 
     let user_id = user.id as i32;
-    let stats = state
-        .db
-        .get_user_stats(user.id, 0)
-        .await
-        .ok()
-        .flatten();
+    let stats = state.db.get_user_stats(user.id, 0).await.ok().flatten();
     let global_rank = state.db.get_global_rank(user.id, 0).await.unwrap_or(0);
 
     // Replace any stale session for this user.
@@ -194,7 +189,10 @@ async fn handle_packets(state: AppState, token: &str, body: &[u8]) -> Response {
     else {
         // Ask the client to reconnect cleanly if session expired or server restarted.
         let mut writer = PacketWriter::new();
-        writer.write_packet(bancho_protocol::ServerPacketId::Restart, &0_i32.to_le_bytes());
+        writer.write_packet(
+            bancho_protocol::ServerPacketId::Restart,
+            &0_i32.to_le_bytes(),
+        );
         return bancho_ok_response("no", writer.finish());
     };
 
@@ -297,7 +295,12 @@ async fn handle_packets(state: AppState, token: &str, body: &[u8]) -> Response {
                 }
             }
             ClientPacket::Unknown { id, len } => {
-                debug!(user_id, packet_id = id, len, "ignored unimplemented client packet");
+                debug!(
+                    user_id,
+                    packet_id = id,
+                    len,
+                    "ignored unimplemented client packet"
+                );
             }
         }
     }
@@ -464,13 +467,7 @@ async fn handle_chat_command(
     }
 }
 
-async fn handle_bot_pm(
-    state: &AppState,
-    token: &str,
-    user_id: i32,
-    username: &str,
-    content: &str,
-) {
+async fn handle_bot_pm(state: &AppState, token: &str, user_id: i32, username: &str, content: &str) {
     let trimmed = content.trim();
     let reply = if let Some((beatmap_id, mods_from_msg)) = parse_np_message(trimmed) {
         build_np_reply(state, token, Some(beatmap_id), mods_from_msg).await
@@ -498,7 +495,12 @@ async fn handle_bot_pm(
     };
 
     let mut w = PacketWriter::new();
-    w.write_send_message(&state.config.bot_name, &reply, username, state.config.bot_id);
+    w.write_send_message(
+        &state.config.bot_name,
+        &reply,
+        username,
+        state.config.bot_id,
+    );
     state.enqueue_for_user(user_id, &w.finish());
 }
 
@@ -511,7 +513,13 @@ async fn build_np_reply(
     let (session_md5, session_id, session_mods) = state
         .sessions
         .get(token)
-        .map(|s| (s.action.beatmap_md5.clone(), s.action.beatmap_id, s.action.mods))
+        .map(|s| {
+            (
+                s.action.beatmap_md5.clone(),
+                s.action.beatmap_id,
+                s.action.mods,
+            )
+        })
         .unwrap_or_default();
 
     let mods = mods_override.unwrap_or(session_mods);
@@ -527,7 +535,8 @@ async fn build_np_reply(
     };
 
     let Some((bm, osu_path)) = resolved else {
-        return "Could not find beatmap metadata. Select a beatmap or share a /np link.".to_string();
+        return "Could not find beatmap metadata. Select a beatmap or share a /np link."
+            .to_string();
     };
 
     let Some(path) = osu_path else {
@@ -567,7 +576,14 @@ fn parse_np_message(msg: &str) -> Option<(i64, Option<u32>)> {
 }
 
 fn extract_beatmap_id_from_text(text: &str) -> Option<i64> {
-    for marker in ["/b/", "/beatmaps/", "#osu/", "#taiko/", "#fruits/", "#mania/"] {
+    for marker in [
+        "/b/",
+        "/beatmaps/",
+        "#osu/",
+        "#taiko/",
+        "#fruits/",
+        "#mania/",
+    ] {
         if let Some(pos) = text.find(marker) {
             let after = &text[pos + marker.len()..];
             let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
@@ -583,8 +599,17 @@ fn extract_beatmap_id_from_text(text: &str) -> Option<i64> {
 
 async fn handle_change_action(state: &AppState, token: &str, user_id: i32, action: UserAction) {
     let mode = action.mode as i64;
-    let db_stats = state.db.get_user_stats(user_id as i64, mode).await.ok().flatten();
-    let global_rank = state.db.get_global_rank(user_id as i64, mode).await.unwrap_or(0);
+    let db_stats = state
+        .db
+        .get_user_stats(user_id as i64, mode)
+        .await
+        .ok()
+        .flatten();
+    let global_rank = state
+        .db
+        .get_global_rank(user_id as i64, mode)
+        .await
+        .unwrap_or(0);
 
     let stats_packet = {
         let Some(mut session) = state.sessions.get_mut(token) else {

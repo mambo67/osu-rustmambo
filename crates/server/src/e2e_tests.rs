@@ -185,7 +185,9 @@ fn build_score_multipart(
         ("x", "0"),
     ] {
         body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
-        body.extend_from_slice(format!("Content-Disposition: form-data; name=\"{k}\"\r\n\r\n").as_bytes());
+        body.extend_from_slice(
+            format!("Content-Disposition: form-data; name=\"{k}\"\r\n\r\n").as_bytes(),
+        );
         body.extend_from_slice(v.as_bytes());
         body.extend_from_slice(b"\r\n");
     }
@@ -306,7 +308,9 @@ async fn e2e_osu_stable_gameplay_and_replay_verification_flow() {
     let bancho_res = client
         .post(format!("{}/", env.base_url))
         .header("user-agent", "osu!")
-        .body(format!("TestGamer\n{pass_md5}\nb20250101|420|0|deadbeef|\n"))
+        .body(format!(
+            "TestGamer\n{pass_md5}\nb20250101|420|0|deadbeef|\n"
+        ))
         .send()
         .await
         .unwrap();
@@ -366,7 +370,10 @@ async fn e2e_osu_stable_gameplay_and_replay_verification_flow() {
         Some(&osr_bytes),
     );
     let submit_res = client
-        .post(format!("{}/web/osu-submit-modular-selector.php", env.base_url))
+        .post(format!(
+            "{}/web/osu-submit-modular-selector.php",
+            env.base_url
+        ))
         .header("content-type", ct)
         .body(mp_body)
         .send()
@@ -455,7 +462,8 @@ async fn e2e_osu_stable_gameplay_and_replay_verification_flow() {
     assert_eq!(dl_bytes.as_ref(), raw_lzma.as_slice());
 
     // 8. Negative E2E: spoofed replay cursor far from hit objects must be rejected
-    let bad_lzma = compress_lzma("1000|10|10|1,50|10|10|0,450|10|10|1,50|10|10|0,450|10|10|1,-12345|0|0|1");
+    let bad_lzma =
+        compress_lzma("1000|10|10|1,50|10|10|0,450|10|10|1,50|10|10|0,450|10|10|1,-12345|0|0|1");
     let (bad_ct, bad_body) = build_score_multipart(
         &beatmap_md5,
         "TestGamer",
@@ -474,7 +482,10 @@ async fn e2e_osu_stable_gameplay_and_replay_verification_flow() {
         Some(&bad_lzma),
     );
     let spoof_res = client
-        .post(format!("{}/web/osu-submit-modular-selector.php", env.base_url))
+        .post(format!(
+            "{}/web/osu-submit-modular-selector.php",
+            env.base_url
+        ))
         .header("content-type", bad_ct)
         .body(bad_body)
         .send()
@@ -506,7 +517,10 @@ async fn e2e_osu_stable_gameplay_and_replay_verification_flow() {
         Some(&rx_lzma),
     );
     let rx_res = client
-        .post(format!("{}/web/osu-submit-modular-selector.php", env.base_url))
+        .post(format!(
+            "{}/web/osu-submit-modular-selector.php",
+            env.base_url
+        ))
         .header("content-type", rx_ct)
         .body(rx_body)
         .send()
@@ -537,7 +551,10 @@ async fn e2e_osu_stable_gameplay_and_replay_verification_flow() {
     assert_eq!(after_rx["stats"]["ranked_score"], 12_000);
     assert_eq!(after_rx["stats"]["total_score"], 15_000);
     assert_eq!(after_rx["stats"]["playcount"], 2);
-    assert!(after_rx["user"].get("email").is_none(), "public user profile must not leak email");
+    assert!(
+        after_rx["user"].get("email").is_none(),
+        "public user profile must not leak email"
+    );
     assert_eq!(after_rx["top_scores"][0]["has_replay"], true);
 
     // 11. Public `/api/scores/recent` returns only ranking-eligible plays and no private data
@@ -657,7 +674,11 @@ async fn stress_concurrent_login_score_submit_and_owner_role_updates() {
                 .unwrap();
             let status = res.status();
             let body: Value = res.json().await.unwrap();
-            (uname, status, body["token"].as_str().unwrap_or("").to_string())
+            (
+                uname,
+                status,
+                body["token"].as_str().unwrap_or("").to_string(),
+            )
         }));
     }
 
@@ -687,7 +708,10 @@ async fn stress_concurrent_login_score_submit_and_owner_role_updates() {
             break;
         }
     }
-    assert!(saw_429, "repeated failed logins from single CF IP must hit 429");
+    assert!(
+        saw_429,
+        "repeated failed logins from single CF IP must hit 429"
+    );
 
     let clean_ip_res = client
         .post(format!("{}/api/auth/login", env.base_url))
@@ -729,13 +753,23 @@ async fn stress_concurrent_login_score_submit_and_owner_role_updates() {
                 0,
                 Some(&lzma),
             );
-            let res = c.post(url).header("content-type", ct).body(body).send().await.unwrap();
+            let res = c
+                .post(url)
+                .header("content-type", ct)
+                .body(body)
+                .send()
+                .await
+                .unwrap();
             (res.status(), res.text().await.unwrap())
         }));
     }
     for t in submit_tasks {
         let (status, body) = t.await.unwrap();
-        assert_eq!(status, reqwest::StatusCode::OK, "concurrent score submit failed: {body}");
+        assert_eq!(
+            status,
+            reqwest::StatusCode::OK,
+            "concurrent score submit failed: {body}"
+        );
         assert!(body.contains("onlineScoreId:"));
     }
 
@@ -783,7 +817,9 @@ async fn stress_concurrent_login_score_submit_and_owner_role_updates() {
         );
         if status == reqwest::StatusCode::OK {
             ok_calls += 1;
-        } else if status == reqwest::StatusCode::FORBIDDEN || status == reqwest::StatusCode::BAD_REQUEST {
+        } else if status == reqwest::StatusCode::FORBIDDEN
+            || status == reqwest::StatusCode::BAD_REQUEST
+        {
             denied_or_blocked += 1;
         }
     }

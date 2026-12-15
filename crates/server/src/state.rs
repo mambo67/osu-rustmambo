@@ -4,12 +4,10 @@ use std::sync::Arc;
 use bancho_protocol::{PacketWriter, UserAction, UserPresenceData, UserStatsData};
 use chrono::{DateTime, Utc};
 use dashmap::DashMap;
-use tokio::sync::Mutex;
-use osu_aio_core::models::{
-    country_code_to_id, default_coords_for_country, role_from_privileges,
-};
+use osu_aio_core::models::{country_code_to_id, default_coords_for_country, role_from_privileges};
 use osu_aio_core::{Database, ServerConfig};
 use serde::Serialize;
+use tokio::sync::Mutex;
 
 /// Public summary of an online player exposed to the Web API.
 #[derive(Debug, Clone, Serialize)]
@@ -150,10 +148,7 @@ impl AppState {
     pub fn new(config: ServerConfig, db: Database) -> Self {
         let http = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(10))
-            .user_agent(format!(
-                "osu-aio-server/0.1 (https://{})",
-                config.domain
-            ))
+            .user_agent(format!("osu-aio-server/0.1 (https://{})", config.domain))
             .build()
             .unwrap_or_default();
 

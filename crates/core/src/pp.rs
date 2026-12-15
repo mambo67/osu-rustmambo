@@ -67,7 +67,10 @@ pub fn calculate_pp_breakdown(
     let diff_attrs = Difficulty::new().mods(mods).calculate(&map);
     let stars = diff_attrs.stars();
 
-    let p100 = Performance::new(diff_attrs).mods(mods).accuracy(100.0).calculate();
+    let p100 = Performance::new(diff_attrs)
+        .mods(mods)
+        .accuracy(100.0)
+        .calculate();
     let pp_100 = p100.pp();
     let p99 = p100.performance().mods(mods).accuracy(99.0).calculate();
     let pp_99 = p99.pp();
@@ -120,18 +123,32 @@ pub fn format_mods(mods: u32) -> String {
         return "NM".to_string();
     }
     let mut out = String::from("+");
-    if (mods & 1) != 0 { out.push_str("NF"); }
-    if (mods & 2) != 0 { out.push_str("EZ"); }
-    if (mods & 8) != 0 { out.push_str("HD"); }
-    if (mods & 16) != 0 { out.push_str("HR"); }
+    if (mods & 1) != 0 {
+        out.push_str("NF");
+    }
+    if (mods & 2) != 0 {
+        out.push_str("EZ");
+    }
+    if (mods & 8) != 0 {
+        out.push_str("HD");
+    }
+    if (mods & 16) != 0 {
+        out.push_str("HR");
+    }
     if (mods & 512) != 0 {
         out.push_str("NC");
     } else if (mods & 64) != 0 {
         out.push_str("DT");
     }
-    if (mods & 256) != 0 { out.push_str("HT"); }
-    if (mods & 1024) != 0 { out.push_str("FL"); }
-    if (mods & 4096) != 0 { out.push_str("SO"); }
+    if (mods & 256) != 0 {
+        out.push_str("HT");
+    }
+    if (mods & 1024) != 0 {
+        out.push_str("FL");
+    }
+    if (mods & 4096) != 0 {
+        out.push_str("SO");
+    }
     if out.len() == 1 {
         return "NM".to_string();
     }

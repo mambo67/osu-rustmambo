@@ -628,7 +628,12 @@ fn eval_slider(
             .for_each(|pt| pt.pos = Pos::new(pt.pos.x, -pt.pos.y));
     }
 
-    let curve = Curve::new(GameMode::Osu, points.as_ref(), slider.expected_dist, curve_bufs);
+    let curve = Curve::new(
+        GameMode::Osu,
+        points.as_ref(),
+        slider.expected_dist,
+        curve_bufs,
+    );
     let beat_len = find_beat_len(&map.timing_points, obj_start_time);
     let (slider_velocity, generate_ticks) =
         find_slider_difficulty(&map.difficulty_points, obj_start_time);
@@ -705,9 +710,9 @@ fn eval_slider(
         } else {
             let lo = frames.partition_point(|f| (f.time_ms as f64) < obj_start_time - w50);
             let hi = frames.partition_point(|f| (f.time_ms as f64) <= obj_start_time + w50);
-            head_hit = frames[lo..hi]
-                .iter()
-                .any(|f| (f64::from(f.x) - head_x).hypot(f64::from(f.y) - head_y) <= effective_radius);
+            head_hit = frames[lo..hi].iter().any(|f| {
+                (f64::from(f.x) - head_x).hypot(f64::from(f.y) - head_y) <= effective_radius
+            });
         }
     }
 
@@ -915,10 +920,7 @@ pub fn simulate_replay_against_beatmap(
     let mut ticks_buf = Vec::new();
 
     for obj in &map.hit_objects {
-        let obj_origin = Pos::new(
-            obj.pos.x,
-            if is_hr { 384.0 - obj.pos.y } else { obj.pos.y },
-        );
+        let obj_origin = Pos::new(obj.pos.x, if is_hr { 384.0 - obj.pos.y } else { obj.pos.y });
 
         match &obj.kind {
             HitObjectKind::Circle => {
@@ -939,7 +941,8 @@ pub fn simulate_replay_against_beatmap(
                         if c.used {
                             continue;
                         }
-                        if (f64::from(c.x) - obj_x).hypot(f64::from(c.y) - obj_y) <= effective_radius
+                        if (f64::from(c.x) - obj_x).hypot(f64::from(c.y) - obj_y)
+                            <= effective_radius
                         {
                             matched_idx = Some(idx);
                             break;
@@ -954,8 +957,10 @@ pub fn simulate_replay_against_beatmap(
                     if (f64::from(ix) - obj_x).hypot(f64::from(iy) - obj_y) <= effective_radius {
                         Some(0.0)
                     } else {
-                        let lo = frames.partition_point(|f| (f.time_ms as f64) < obj.start_time - w50);
-                        let hi = frames.partition_point(|f| (f.time_ms as f64) <= obj.start_time + w50);
+                        let lo =
+                            frames.partition_point(|f| (f.time_ms as f64) < obj.start_time - w50);
+                        let hi =
+                            frames.partition_point(|f| (f.time_ms as f64) <= obj.start_time + w50);
                         let mut best: Option<f64> = None;
                         for f in &frames[lo..hi] {
                             if (f64::from(f.x) - obj_x).hypot(f64::from(f.y) - obj_y)
@@ -981,8 +986,8 @@ pub fn simulate_replay_against_beatmap(
                         50
                     };
                     let combo_mult = cur_combo as f64;
-                    sim_score +=
-                        val + ((val as f64 * combo_mult * diff_mult * mod_mult) / 25.0).round() as i64;
+                    sim_score += val
+                        + ((val as f64 * combo_mult * diff_mult * mod_mult) / 25.0).round() as i64;
                     cur_combo += 1;
                     max_combo = max_combo.max(cur_combo);
                 } else {
@@ -1085,9 +1090,8 @@ pub fn simulate_replay_against_beatmap(
     };
 
     // Conservative ScoreV1 upper bound allowing difficulty/spinner/slider-tail slack.
-    let score_upper_bound = ((sim_score as f64) * 1.65
-        + (spinners_simulated as f64 * 250_000.0)
-        + 10_000.0) as i64;
+    let score_upper_bound =
+        ((sim_score as f64) * 1.65 + (spinners_simulated as f64 * 250_000.0) + 10_000.0) as i64;
 
     if expected.passed {
         let claimed_hits =
@@ -1182,7 +1186,7 @@ pub fn encode_osr_file(meta: &crate::models::ReplayScoreMetadata, raw_or_osr: &[
     out.push(if meta.perfect != 0 { 1 } else { 0 });
     out.extend_from_slice(&(meta.mods as u32).to_le_bytes());
     write_osu_string(&mut out, ""); // life_bar
-    // Windows FileTime epoch baseline for replay compatibility
+                                    // Windows FileTime epoch baseline for replay compatibility
     out.extend_from_slice(&638_700_000_000_000_000_i64.to_le_bytes());
     out.extend_from_slice(&(raw_or_osr.len() as i32).to_le_bytes());
     out.extend_from_slice(raw_or_osr);
@@ -1222,7 +1226,14 @@ mod tests {
         out
     }
 
-    fn build_osr(md5: &str, player: &str, mods: u32, score: i32, combo: u16, lzma: &[u8]) -> Vec<u8> {
+    fn build_osr(
+        md5: &str,
+        player: &str,
+        mods: u32,
+        score: i32,
+        combo: u16,
+        lzma: &[u8],
+    ) -> Vec<u8> {
         let mut b = Vec::new();
         b.push(0); // mode 0
         b.extend_from_slice(&20250101_i32.to_le_bytes());
@@ -1267,7 +1278,8 @@ mod tests {
 
     #[test]
     fn accepts_valid_raw_lzma_frames() {
-        let frames = "100|256|192|0,16|260|195|1,16|265|200|0,16|270|205|2,16|275|210|0,-12345|0|0|999";
+        let frames =
+            "100|256|192|0,16|260|195|1,16|265|200|0,16|270|205|2,16|275|210|0,-12345|0|0|999";
         let lzma = compress_frames(frames);
         let res = verify_replay_payload(&lzma, &sample_meta()).unwrap();
         assert!(!res.had_osr_header);
@@ -1277,22 +1289,60 @@ mod tests {
 
     #[test]
     fn accepts_and_cross_checks_full_osr() {
-        let frames = "100|256|192|0,16|260|195|1,16|265|200|0,16|270|205|2,16|275|210|0,-12345|0|0|999";
+        let frames =
+            "100|256|192|0,16|260|195|1,16|265|200|0,16|270|205|2,16|275|210|0,-12345|0|0|999";
         let lzma = compress_frames(frames);
-        let osr = build_osr("233f55099932d0696a3ef192041bc30d", "SamplePlayer", 24, 500_000, 200, &lzma);
+        let osr = build_osr(
+            "233f55099932d0696a3ef192041bc30d",
+            "SamplePlayer",
+            24,
+            500_000,
+            200,
+            &lzma,
+        );
         let res = verify_replay_payload(&osr, &sample_meta()).unwrap();
         assert!(res.had_osr_header);
         assert_eq!(res.raw_lzma_bytes, lzma);
 
         // Mismatched beatmap MD5, player, or mods must be rejected
-        let bad_md5 = build_osr("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "SamplePlayer", 24, 500_000, 200, &lzma);
-        assert!(matches!(verify_replay_payload(&bad_md5, &sample_meta()), Err(ReplayError::HeaderMismatch("beatmap_md5"))));
+        let bad_md5 = build_osr(
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "SamplePlayer",
+            24,
+            500_000,
+            200,
+            &lzma,
+        );
+        assert!(matches!(
+            verify_replay_payload(&bad_md5, &sample_meta()),
+            Err(ReplayError::HeaderMismatch("beatmap_md5"))
+        ));
 
-        let bad_player = build_osr("233f55099932d0696a3ef192041bc30d", "Impostor", 24, 500_000, 200, &lzma);
-        assert!(matches!(verify_replay_payload(&bad_player, &sample_meta()), Err(ReplayError::HeaderMismatch("player_name"))));
+        let bad_player = build_osr(
+            "233f55099932d0696a3ef192041bc30d",
+            "Impostor",
+            24,
+            500_000,
+            200,
+            &lzma,
+        );
+        assert!(matches!(
+            verify_replay_payload(&bad_player, &sample_meta()),
+            Err(ReplayError::HeaderMismatch("player_name"))
+        ));
 
-        let bad_mods = build_osr("233f55099932d0696a3ef192041bc30d", "SamplePlayer", 0, 500_000, 200, &lzma);
-        assert!(matches!(verify_replay_payload(&bad_mods, &sample_meta()), Err(ReplayError::HeaderMismatch("mods"))));
+        let bad_mods = build_osr(
+            "233f55099932d0696a3ef192041bc30d",
+            "SamplePlayer",
+            0,
+            500_000,
+            200,
+            &lzma,
+        );
+        assert!(matches!(
+            verify_replay_payload(&bad_mods, &sample_meta()),
+            Err(ReplayError::HeaderMismatch("mods"))
+        ));
     }
 
     #[test]
@@ -1373,18 +1423,24 @@ mod tests {
         assert_eq!(sim.simulated_miss, 0);
 
         // Relax mode classifies as CursorSimulated (not full SimulatedVerified).
-        let relax_frames = build_valid_10_circle_frames().replace("|1,", "|0,").replace("|2,", "|0,");
+        let relax_frames = build_valid_10_circle_frames()
+            .replace("|1,", "|0,")
+            .replace("|2,", "|0,");
         let relax_lzma = compress_frames(&relax_frames);
         let mut relax_meta = expected_fc.clone();
         relax_meta.mods = MOD_RELAX;
         relax_meta.score = 3_000;
         let v_relax = verify_replay_payload(&relax_lzma, &relax_meta).unwrap();
-        let sim_relax = simulate_replay_against_beatmap(&v_relax, &tmp_osu, &relax_meta, 10).unwrap();
+        let sim_relax =
+            simulate_replay_against_beatmap(&v_relax, &tmp_osu, &relax_meta, 10).unwrap();
         assert_eq!(sim_relax.tier, ReplayVerificationTier::CursorSimulated);
 
         // Normal play with zero click edges must be rejected!
         let err_noclick = simulate_replay_against_beatmap(&v_relax, &tmp_osu, &expected_fc, 10);
-        assert!(matches!(err_noclick, Err(ReplayError::SimulationMismatch(_))));
+        assert!(matches!(
+            err_noclick,
+            Err(ReplayError::SimulationMismatch(_))
+        ));
 
         // Replay whose cursor stays far away from circles must reject claimed FC!
         let wrong_cursor = compress_frames(
@@ -1503,7 +1559,9 @@ mod tests {
             passed: true,
         };
         let verified = verify_replay_payload(&raw_lzma, &meta_fc).unwrap();
-        let sim = simulate_replay_against_beatmap(&verified, &tmp_osu, &meta_fc, pp_check.max_combo).unwrap();
+        let sim =
+            simulate_replay_against_beatmap(&verified, &tmp_osu, &meta_fc, pp_check.max_combo)
+                .unwrap();
         assert_eq!(sim.tier, ReplayVerificationTier::SimulatedVerified);
         assert_eq!(sim.circles_simulated, 2);
         assert_eq!(sim.sliders_simulated, 2);
@@ -1521,25 +1579,37 @@ mod tests {
         // Missing slider repeat + ticks breaks combo: claiming FC combo 13 must fail!
         let dropped_lzma = compress_frames(&build_mixed_nomod_frames(true));
         let v_dropped = verify_replay_payload(&dropped_lzma, &meta_fc).unwrap();
-        let err_combo = simulate_replay_against_beatmap(&v_dropped, &tmp_osu, &meta_fc, pp_check.max_combo);
+        let err_combo =
+            simulate_replay_against_beatmap(&v_dropped, &tmp_osu, &meta_fc, pp_check.max_combo);
         assert!(matches!(
             err_combo,
-            Err(ReplayError::SimulationMismatch("claimed max_combo exceeds simulated achievable combo"))
+            Err(ReplayError::SimulationMismatch(
+                "claimed max_combo exceeds simulated achievable combo"
+            ))
         ));
 
         // Inflated ScoreV1 value must be rejected!
         let mut inflated_meta = meta_fc.clone();
         inflated_meta.score = 9_999_999;
-        let err_score = simulate_replay_against_beatmap(&verified, &tmp_osu, &inflated_meta, pp_check.max_combo);
+        let err_score = simulate_replay_against_beatmap(
+            &verified,
+            &tmp_osu,
+            &inflated_meta,
+            pp_check.max_combo,
+        );
         assert!(matches!(
             err_score,
-            Err(ReplayError::SimulationMismatch("claimed score exceeds theoretical ScoreV1 upper bound"))
+            Err(ReplayError::SimulationMismatch(
+                "claimed score exceeds theoretical ScoreV1 upper bound"
+            ))
         ));
 
         // Unsupported mode (Taiko = 1) must fall back to StructuralOnly, never SimulatedVerified
         let mut taiko_meta = meta_fc.clone();
         taiko_meta.mode = 1;
-        let sim_taiko = simulate_replay_against_beatmap(&verified, &tmp_osu, &taiko_meta, pp_check.max_combo).unwrap();
+        let sim_taiko =
+            simulate_replay_against_beatmap(&verified, &tmp_osu, &taiko_meta, pp_check.max_combo)
+                .unwrap();
         assert_eq!(sim_taiko.tier, ReplayVerificationTier::StructuralOnly);
 
         let _ = std::fs::remove_file(&tmp_osu);

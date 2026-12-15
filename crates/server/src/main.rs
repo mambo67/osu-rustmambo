@@ -26,8 +26,9 @@ use crate::state::AppState;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    let filter = EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| EnvFilter::new("osu_aio_server=info,osu_aio_core=info,tower_http=info"));
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+        EnvFilter::new("osu_aio_server=info,osu_aio_core=info,tower_http=info")
+    });
     tracing_subscriber::fmt().with_env_filter(filter).init();
 
     let config = ServerConfig::load_or_default("config.toml")?;
@@ -167,7 +168,10 @@ fn build_router(state: AppState) -> Router {
         .route("/bancho_connect.php", get(web_osu::bancho_connect))
         .route("/check-updates.php", get(web_osu::check_updates))
         .route("/osu-osz2-getscores.php", get(web_osu::get_scores))
-        .route("/osu-submit-modular-selector.php", post(web_osu::submit_score))
+        .route(
+            "/osu-submit-modular-selector.php",
+            post(web_osu::submit_score),
+        )
         .route("/osu-getreplay.php", get(web_osu::get_replay))
         .route("/osu-search.php", get(web_osu::osu_direct_search))
         .route("/osu-search-set.php", get(web_osu::osu_direct_search_set));
@@ -203,7 +207,9 @@ async fn root_get(State(state): State<AppState>, headers: HeaderMap, uri: Uri) -
         || user_agent.eq_ignore_ascii_case("osu!");
 
     if is_bancho_host {
-        bancho::handle_bancho_get(State(state)).await.into_response()
+        bancho::handle_bancho_get(State(state))
+            .await
+            .into_response()
     } else {
         assets::serve_spa(headers, uri).await
     }
