@@ -52,18 +52,28 @@ fn main() {
         .expect("replay simulation");
 
     println!(
-        "frames={} duration_ms={} had_osr_header={} stars={:.2} pp={:.2} tier={} sim_hits={}/{}/{}/{} achievable_combo_upper={} sim_acc={:.2}%",
+        "frames={} duration_ms={} had_osr_header={} stars={:.2} pp={:.2} tier={} circles={} sliders={} (ticks={}/{}, repeats={}/{}) spinners={} sim_hits={}/{}/{}/{} sim_combo={} achievable_combo_upper={} sim_acc={:.2}% sim_score={} upper={}",
         verified.frame_count,
         verified.duration_ms,
         verified.had_osr_header,
         pp_summary.stars,
         pp_summary.pp,
         sim.tier.as_str(),
+        sim.circles_simulated,
+        sim.sliders_simulated,
+        sim.slider_ticks_hit,
+        sim.slider_ticks_total,
+        sim.slider_repeats_hit,
+        sim.slider_repeats_total,
+        sim.spinners_simulated,
         sim.simulated_300,
         sim.simulated_100,
         sim.simulated_50,
         sim.simulated_miss,
+        sim.simulated_combo,
         sim.achievable_combo_upper,
         sim.simulated_accuracy,
+        sim.simulated_score,
+        sim.score_upper_bound,
     );
 }

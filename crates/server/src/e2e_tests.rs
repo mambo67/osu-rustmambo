@@ -343,7 +343,7 @@ async fn e2e_osu_stable_gameplay_and_replay_verification_flow() {
         2,
         0,
         0,
-        120_000,
+        12_000,
         10,
         0,
         &raw_lzma,
@@ -359,7 +359,7 @@ async fn e2e_osu_stable_gameplay_and_replay_verification_flow() {
         2,
         0,
         0,
-        120_000,
+        12_000,
         10,
         "X",
         0,
@@ -433,7 +433,7 @@ async fn e2e_osu_stable_gameplay_and_replay_verification_flow() {
         .await
         .unwrap();
     assert!(
-        post_lb.contains(&format!("{score_id}|TestGamer|120000|10|")),
+        post_lb.contains(&format!("{score_id}|TestGamer|12000|10|")),
         "unexpected post_lb for score_id={score_id}:\n{post_lb}"
     );
     assert!(
@@ -467,7 +467,7 @@ async fn e2e_osu_stable_gameplay_and_replay_verification_flow() {
         2,
         0,
         0,
-        125_000,
+        12_500,
         10,
         "X",
         0,
@@ -499,7 +499,7 @@ async fn e2e_osu_stable_gameplay_and_replay_verification_flow() {
         2,
         0,
         0,
-        118_000,
+        3_000,
         10,
         "X",
         128, // MOD_RELAX
@@ -665,7 +665,7 @@ async fn stress_concurrent_login_score_submit_and_owner_role_updates() {
                 2,
                 0,
                 0,
-                120_000 + idx as i64,
+                12_000 + idx as i64,
                 10,
                 "X",
                 0,

@@ -1253,6 +1253,7 @@ dependencies = [
  "lzma-rs",
  "md5",
  "rand_core 0.6.4",
+ "rosu-map",
  "rosu-pp",
  "serde",
  "sqlx",

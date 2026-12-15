@@ -1,16 +1,30 @@
 //! Verification and parsing of osu!stable replay payloads (`.osr` and raw LZMA streams).
 
+use std::borrow::Cow;
 use std::io::{Cursor, Write};
 use std::path::Path;
 
-use rosu_pp::model::hit_object::HitObjectKind;
+use rosu_map::section::hit_objects::{
+    Curve, CurveBuffers, PathControlPoint, SliderEvent, SliderEventType, SliderEventsIter,
+};
+use rosu_map::util::Pos;
+use rosu_pp::model::control_point::{DifficultyPoint, TimingPoint};
+use rosu_pp::model::hit_object::{HitObjectKind, Slider};
 use rosu_pp::model::mode::GameMode;
 use rosu_pp::Beatmap;
 use thiserror::Error;
 
 const MAX_DECOMPRESSED_REPLAY_BYTES: usize = 16 * 1024 * 1024; // 16 MiB zip-bomb cap
+const MOD_NF: u32 = 1 << 0;
+const MOD_EZ: u32 = 1 << 1;
+const MOD_HD: u32 = 1 << 3;
 const MOD_HR: u32 = 1 << 4;
+const MOD_DT: u32 = 1 << 6;
 const MOD_RELAX: u32 = 1 << 7;
+const MOD_HT: u32 = 1 << 8;
+const MOD_NC: u32 = 1 << 9;
+const MOD_FL: u32 = 1 << 10;
+const MOD_SO: u32 = 1 << 12;
 const MOD_AUTOPILOT: u32 = 1 << 13;
 const CLICK_KEY_MASK: u32 = 0x0f; // M1 (1) | M2 (2) | K1 (4) | K2 (8)
 
@@ -80,8 +94,18 @@ pub struct ReplaySimulationResult {
     pub simulated_100: usize,
     pub simulated_50: usize,
     pub simulated_miss: usize,
+    pub simulated_combo: u32,
     pub achievable_combo_upper: u32,
     pub simulated_accuracy: f64,
+    pub simulated_score: i64,
+    pub score_upper_bound: i64,
+    pub circles_simulated: usize,
+    pub sliders_simulated: usize,
+    pub slider_ticks_hit: usize,
+    pub slider_ticks_total: usize,
+    pub slider_repeats_hit: usize,
+    pub slider_repeats_total: usize,
+    pub spinners_simulated: usize,
     pub total_objects: usize,
     pub note: &'static str,
 }
@@ -409,19 +433,394 @@ fn interp_cursor(sorted_frames: &[ReplayFrame], target_ms: f64) -> (f32, f32) {
     (a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t)
 }
 
+fn is_key_held_near(sorted_frames: &[ReplayFrame], target_ms: f64, window_ms: f64) -> bool {
+    let lo = sorted_frames.partition_point(|f| (f.time_ms as f64) < target_ms - window_ms);
+    let hi = sorted_frames.partition_point(|f| (f.time_ms as f64) <= target_ms + window_ms);
+    if sorted_frames[lo..hi]
+        .iter()
+        .any(|f| (f.keys & CLICK_KEY_MASK) != 0)
+    {
+        return true;
+    }
+    if lo > 0 && (sorted_frames[lo - 1].keys & CLICK_KEY_MASK) != 0 {
+        return true;
+    }
+    false
+}
+
+fn find_beat_len(points: &[TimingPoint], time_ms: f64) -> f64 {
+    let idx = points.partition_point(|p| p.time <= time_ms);
+    if idx == 0 {
+        points
+            .first()
+            .map_or(TimingPoint::DEFAULT_BEAT_LEN, |p| p.beat_len)
+    } else {
+        points[idx - 1].beat_len
+    }
+}
+
+fn find_slider_difficulty(points: &[DifficultyPoint], time_ms: f64) -> (f64, bool) {
+    let idx = points.partition_point(|p| p.time <= time_ms);
+    if idx == 0 {
+        (
+            DifficultyPoint::DEFAULT_SLIDER_VELOCITY,
+            DifficultyPoint::DEFAULT_GENERATE_TICKS,
+        )
+    } else {
+        let p = &points[idx - 1];
+        (p.slider_velocity, p.generate_ticks)
+    }
+}
+
+fn precision_adjusted_beat_len(slider_velocity: f64, beat_len: f64) -> f64 {
+    let sv_as_beat_len = -100.0 / slider_velocity;
+    let bpm_multiplier = if sv_as_beat_len < 0.0 {
+        f64::from((-sv_as_beat_len) as f32).clamp(10.0, 10_000.0) / 100.0
+    } else {
+        1.0
+    };
+    beat_len * bpm_multiplier
+}
+
+fn mod_score_multiplier(mods: u32) -> f64 {
+    if (mods & (MOD_RELAX | MOD_AUTOPILOT)) != 0 {
+        return 0.0;
+    }
+    let mut mult = 1.0_f64;
+    if (mods & MOD_NF) != 0 {
+        mult *= 0.50;
+    }
+    if (mods & MOD_EZ) != 0 {
+        mult *= 0.50;
+    }
+    if (mods & MOD_HT) != 0 {
+        mult *= 0.30;
+    }
+    if (mods & MOD_HD) != 0 {
+        mult *= 1.06;
+    }
+    if (mods & MOD_HR) != 0 {
+        mult *= 1.06;
+    }
+    if (mods & (MOD_DT | MOD_NC)) != 0 {
+        mult *= 1.12;
+    }
+    if (mods & MOD_FL) != 0 {
+        mult *= 1.12;
+    }
+    if (mods & MOD_SO) != 0 {
+        mult *= 0.90;
+    }
+    mult
+}
+
+fn map_difficulty_multiplier(map: &Beatmap) -> f64 {
+    let drain_secs = if map.hit_objects.len() >= 2 {
+        let first = map.hit_objects.first().map_or(0.0, |h| h.start_time);
+        let last = map.hit_objects.last().map_or(0.0, |h| h.start_time);
+        ((last - first) / 1000.0).max(1.0)
+    } else {
+        1.0
+    };
+    let obj_rate = ((map.hit_objects.len() as f64 / drain_secs) * 8.0).clamp(0.0, 16.0);
+    let raw = (f64::from(map.hp) + f64::from(map.cs) + f64::from(map.od) + obj_rate) / 38.0 * 5.0;
+    raw.round().clamp(1.0, 6.0)
+}
+
+#[derive(Clone, Copy)]
+struct ClickEvent {
+    time_ms: f64,
+    x: f32,
+    y: f32,
+    used: bool,
+}
+
+fn eval_spinner(
+    sorted_frames: &[ReplayFrame],
+    start_ms: f64,
+    duration_ms: f64,
+    od: f64,
+    is_relax: bool,
+    is_spun_out: bool,
+) -> (bool, usize) {
+    if is_spun_out {
+        return (true, ((duration_ms / 1000.0) * 5.0).floor() as usize);
+    }
+    let end_ms = start_ms + duration_ms;
+    let lo = sorted_frames.partition_point(|f| (f.time_ms as f64) < start_ms);
+    let hi = sorted_frames.partition_point(|f| (f.time_ms as f64) <= end_ms);
+    let slice = &sorted_frames[lo..hi];
+    if slice.len() < 2 {
+        return (false, 0);
+    }
+
+    let mut angle_sum = 0.0_f64;
+    let mut prev_angle: Option<f64> = None;
+    for f in slice {
+        let held = is_relax || (f.keys & CLICK_KEY_MASK) != 0;
+        let dx = f64::from(f.x) - 256.0;
+        let dy = f64::from(f.y) - 192.0;
+        if !held || dx.hypot(dy) < 2.0 {
+            prev_angle = None;
+            continue;
+        }
+        let ang = dy.atan2(dx);
+        if let Some(pa) = prev_angle {
+            let mut delta = ang - pa;
+            while delta > std::f64::consts::PI {
+                delta -= 2.0 * std::f64::consts::PI;
+            }
+            while delta < -std::f64::consts::PI {
+                delta += 2.0 * std::f64::consts::PI;
+            }
+            angle_sum += delta.abs();
+        }
+        prev_angle = Some(ang);
+    }
+
+    let rotations = angle_sum / (2.0 * std::f64::consts::PI);
+    let rps_req = if od < 5.0 {
+        3.0 + 2.0 * od / 5.0
+    } else {
+        5.0 + 2.5 * (od - 5.0) / 5.0
+    };
+    let needed = (duration_ms / 1000.0) * rps_req * 0.5;
+    let cleared = duration_ms < 250.0 || rotations >= (needed * 0.6).max(0.5);
+    let bonus_spins = rotations.saturating_sub_floor(needed);
+    (cleared, bonus_spins)
+}
+
+trait SaturatingSubFloor {
+    fn saturating_sub_floor(self, other: f64) -> usize;
+}
+
+impl SaturatingSubFloor for f64 {
+    fn saturating_sub_floor(self, other: f64) -> usize {
+        if self > other {
+            (self - other).floor() as usize
+        } else {
+            0
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_slider(
+    map: &Beatmap,
+    obj_start_time: f64,
+    obj_origin: Pos,
+    slider: &Slider,
+    is_hr: bool,
+    is_relax: bool,
+    effective_radius: f64,
+    w50: f64,
+    frames: &[ReplayFrame],
+    clicks: &mut [ClickEvent],
+    search_from: &mut usize,
+    curve_bufs: &mut CurveBuffers,
+    ticks_buf: &mut Vec<SliderEvent>,
+) -> SliderSimOutcome {
+    let mut points: Cow<'_, [PathControlPoint]> = Cow::Borrowed(slider.control_points.as_ref());
+    if is_hr {
+        points
+            .to_mut()
+            .iter_mut()
+            .for_each(|pt| pt.pos = Pos::new(pt.pos.x, -pt.pos.y));
+    }
+
+    let curve = Curve::new(GameMode::Osu, points.as_ref(), slider.expected_dist, curve_bufs);
+    let beat_len = find_beat_len(&map.timing_points, obj_start_time);
+    let (slider_velocity, generate_ticks) =
+        find_slider_difficulty(&map.difficulty_points, obj_start_time);
+
+    let span_count = slider.span_count() as f64;
+    let velocity =
+        100.0 * map.slider_multiplier / precision_adjusted_beat_len(slider_velocity, beat_len);
+    let scoring_dist = velocity * beat_len;
+    let span_duration = curve.dist() / velocity.max(0.001);
+    let tick_dist_mult = if map.version < 8 {
+        slider_velocity.recip()
+    } else {
+        1.0
+    };
+    let tick_dist = if generate_ticks {
+        scoring_dist / map.slider_tick_rate.max(0.01) * tick_dist_mult
+    } else {
+        f64::INFINITY
+    };
+
+    ticks_buf.clear();
+    let events: Vec<SliderEvent> = SliderEventsIter::new(
+        obj_start_time,
+        span_duration,
+        velocity,
+        tick_dist,
+        curve.dist(),
+        slider.span_count() as i32,
+        ticks_buf,
+    )
+    .collect();
+
+    let follow_radius = (effective_radius * 2.4).max(effective_radius + 16.0);
+    let mut head_hit = false;
+    let mut ticks_total = 0usize;
+    let mut ticks_hit = 0usize;
+    let mut repeats_total = 0usize;
+    let mut repeats_hit = 0usize;
+    let mut tail_hit = false;
+    let mut parts_total = 0usize;
+    let mut parts_hit = 0usize;
+    let mut combo_breaks = 0usize;
+    let mut combo_run = 0u32;
+    let mut max_combo_inside = 0u32;
+    let mut raw_slider_pts = 0i64;
+
+    // 1. Slider Head
+    let head_x = f64::from(obj_origin.x);
+    let head_y = f64::from(obj_origin.y);
+    parts_total += 1;
+    if !is_relax {
+        let min_t = obj_start_time - w50;
+        let max_t = obj_start_time + w50;
+        while *search_from < clicks.len() && clicks[*search_from].time_ms < min_t {
+            *search_from += 1;
+        }
+        for c in clicks.iter_mut().skip(*search_from) {
+            if c.time_ms > max_t {
+                break;
+            }
+            if c.used {
+                continue;
+            }
+            if (f64::from(c.x) - head_x).hypot(f64::from(c.y) - head_y) <= effective_radius {
+                c.used = true;
+                head_hit = true;
+                break;
+            }
+        }
+    } else {
+        let (ix, iy) = interp_cursor(frames, obj_start_time);
+        if (f64::from(ix) - head_x).hypot(f64::from(iy) - head_y) <= effective_radius {
+            head_hit = true;
+        } else {
+            let lo = frames.partition_point(|f| (f.time_ms as f64) < obj_start_time - w50);
+            let hi = frames.partition_point(|f| (f.time_ms as f64) <= obj_start_time + w50);
+            head_hit = frames[lo..hi]
+                .iter()
+                .any(|f| (f64::from(f.x) - head_x).hypot(f64::from(f.y) - head_y) <= effective_radius);
+        }
+    }
+
+    if head_hit {
+        parts_hit += 1;
+        combo_run += 1;
+        max_combo_inside = max_combo_inside.max(combo_run);
+        raw_slider_pts += 30;
+    } else {
+        combo_breaks += 1;
+        combo_run = 0;
+    }
+
+    // 2. Ticks, Repeats, and LastTick (slider tail check at end_time - 36ms)
+    for ev in &events {
+        match ev.kind {
+            SliderEventType::Tick | SliderEventType::Repeat | SliderEventType::LastTick => {
+                let rel = curve.position_at(ev.path_progress);
+                let wx = f64::from(obj_origin.x + rel.x);
+                let wy = f64::from(obj_origin.y + rel.y);
+                let (cx, cy) = interp_cursor(frames, ev.time);
+                let in_follow = (f64::from(cx) - wx).hypot(f64::from(cy) - wy) <= follow_radius;
+                let key_ok = is_relax || is_key_held_near(frames, ev.time, 36.0);
+                let hit = in_follow && key_ok;
+
+                parts_total += 1;
+                match ev.kind {
+                    SliderEventType::Tick => ticks_total += 1,
+                    SliderEventType::Repeat => repeats_total += 1,
+                    SliderEventType::LastTick => {}
+                    _ => {}
+                }
+                if hit {
+                    parts_hit += 1;
+                    combo_run += 1;
+                    max_combo_inside = max_combo_inside.max(combo_run);
+                    match ev.kind {
+                        SliderEventType::Tick => {
+                            ticks_hit += 1;
+                            raw_slider_pts += 10;
+                        }
+                        SliderEventType::Repeat => {
+                            repeats_hit += 1;
+                            raw_slider_pts += 30;
+                        }
+                        SliderEventType::LastTick => {
+                            tail_hit = true;
+                            raw_slider_pts += 30;
+                        }
+                        _ => {}
+                    }
+                } else {
+                    combo_breaks += 1;
+                    combo_run = 0;
+                }
+            }
+            SliderEventType::Head | SliderEventType::Tail => {}
+        }
+    }
+
+    let judgment_value = if parts_hit == parts_total {
+        300
+    } else if parts_hit * 2 >= parts_total {
+        100
+    } else if parts_hit > 0 {
+        50
+    } else {
+        0
+    };
+
+    let _ = (span_count, tail_hit);
+    SliderSimOutcome {
+        judgment_value,
+        ticks_hit,
+        ticks_total,
+        repeats_hit,
+        repeats_total,
+        combo_added_end: combo_run,
+        combo_breaks,
+        max_combo_inside,
+        parts_total,
+        raw_slider_pts,
+    }
+}
+
+struct SliderSimOutcome {
+    judgment_value: i64,
+    ticks_hit: usize,
+    ticks_total: usize,
+    repeats_hit: usize,
+    repeats_total: usize,
+    combo_added_end: u32,
+    combo_breaks: usize,
+    max_combo_inside: u32,
+    parts_total: usize,
+    raw_slider_pts: i64,
+}
+
 /// Evaluates decoded replay frames against the original `.osu` beatmap for `osu!standard`.
 ///
 /// Limitations (explicitly tracked via [`ReplayVerificationTier`]):
-/// - Slider tick/repeat tracking and exact ScoreV1 notelock ordering are approximated by slider head hit checks.
+/// - Stack offsets (`stack_leniency`), ScoreV1 notelock overlaps, and sub-frame spinner RPM precision
+///   are approximated with conservative tolerances (`hit_slack`, `+8.0px` stack allowance).
 /// - Non-osu!standard modes (`taiko`/`catch`/`mania`) and `Autopilot` return `StructuralOnly`.
-/// - `Relax` omits player click edges (`keys == 0`), so it verifies cursor reachability only (`CursorSimulated`).
+/// - `Relax` omits player click edges (`keys == 0`), so it verifies cursor & slider-follow reachability only (`CursorSimulated`).
 pub fn simulate_replay_against_beatmap(
     verified: &VerifiedReplay,
     beatmap_path: &Path,
     expected: &ExpectedReplayMeta<'_>,
     beatmap_max_combo: u32,
 ) -> Result<ReplaySimulationResult, ReplayError> {
-    let map = Beatmap::from_path(beatmap_path).map_err(|_| ReplayError::MalformedOsr("unreadable .osu beatmap"))?;
+    let map = Beatmap::from_path(beatmap_path)
+        .map_err(|_| ReplayError::MalformedOsr("unreadable .osu beatmap"))?;
     let total_objects = map.hit_objects.len();
 
     if map.mode != GameMode::Osu
@@ -436,8 +835,18 @@ pub fn simulate_replay_against_beatmap(
             simulated_100: 0,
             simulated_50: 0,
             simulated_miss: 0,
+            simulated_combo: 0,
             achievable_combo_upper: beatmap_max_combo,
             simulated_accuracy: 0.0,
+            simulated_score: 0,
+            score_upper_bound: i64::MAX,
+            circles_simulated: 0,
+            sliders_simulated: 0,
+            slider_ticks_hit: 0,
+            slider_ticks_total: 0,
+            slider_repeats_hit: 0,
+            slider_repeats_total: 0,
+            spinners_simulated: 0,
             total_objects,
             note: "simulation skipped for non-standard mode, autopilot, or empty object list",
         });
@@ -455,28 +864,13 @@ pub fn simulate_replay_against_beatmap(
 
     let is_hr = (expected.mods & MOD_HR) != 0;
     let is_relax = (expected.mods & MOD_RELAX) != 0;
+    let is_spun_out = (expected.mods & MOD_SO) != 0;
 
     let mut frames = verified.frames.clone();
     frames.sort_by_key(|f| f.time_ms);
 
-    let mut sim_300 = 0usize;
-    let mut sim_100 = 0usize;
-    let mut sim_50 = 0usize;
-    let mut sim_slider_or_spin = 0usize;
-    let mut sim_miss = 0usize;
-    let mut cur_streak = 0usize;
-    let mut max_streak = 0usize;
-
+    let mut clicks: Vec<ClickEvent> = Vec::new();
     if !is_relax {
-        #[derive(Clone, Copy)]
-        struct ClickEvent {
-            time_ms: f64,
-            x: f32,
-            y: f32,
-            used: bool,
-        }
-
-        let mut clicks: Vec<ClickEvent> = Vec::new();
         let mut prev_mask = 0u32;
         for f in &frames {
             let cur_mask = f.keys & CLICK_KEY_MASK;
@@ -490,155 +884,189 @@ pub fn simulate_replay_against_beatmap(
             }
             prev_mask = cur_mask;
         }
-
         if expected.passed && total_objects >= 10 && clicks.is_empty() {
             return Err(ReplayError::SimulationMismatch(
                 "no key press edges recorded in non-relax replay",
             ));
         }
+    }
 
-        let mut search_from = 0usize;
-        let last_frame_ms = frames[frames.len() - 1].time_ms as f64;
+    let diff_mult = map_difficulty_multiplier(&map);
+    let mod_mult = mod_score_multiplier(expected.mods);
 
-        for obj in &map.hit_objects {
-            let obj_x = f64::from(obj.pos.x);
-            let obj_y = if is_hr {
-                384.0 - f64::from(obj.pos.y)
-            } else {
-                f64::from(obj.pos.y)
-            };
+    let mut sim_300 = 0usize;
+    let mut sim_100 = 0usize;
+    let mut sim_50 = 0usize;
+    let mut sim_miss = 0usize;
+    let mut cur_combo = 0u32;
+    let mut max_combo = 0u32;
+    let mut sim_score: i64 = 0;
 
-            if let HitObjectKind::Spinner(sp) = obj.kind {
-                if last_frame_ms >= obj.start_time + (sp.duration * 0.5) {
-                    sim_slider_or_spin += 1;
-                    cur_streak += 1;
-                    max_streak = max_streak.max(cur_streak);
-                } else {
-                    sim_miss += 1;
-                    cur_streak = 0;
-                }
-                continue;
-            }
+    let mut circles_simulated = 0usize;
+    let mut sliders_simulated = 0usize;
+    let mut slider_ticks_hit = 0usize;
+    let mut slider_ticks_total = 0usize;
+    let mut slider_repeats_hit = 0usize;
+    let mut slider_repeats_total = 0usize;
+    let mut spinners_simulated = 0usize;
 
-            let min_t = obj.start_time - w50;
-            let max_t = obj.start_time + w50;
-            while search_from < clicks.len() && clicks[search_from].time_ms < min_t {
-                search_from += 1;
-            }
+    let mut search_from = 0usize;
+    let mut curve_bufs = CurveBuffers::default();
+    let mut ticks_buf = Vec::new();
 
-            let mut matched_idx = None;
-            for (idx, c) in clicks.iter().enumerate().skip(search_from) {
-                if c.time_ms > max_t {
-                    break;
-                }
-                if c.used {
-                    continue;
-                }
-                let dist = (f64::from(c.x) - obj_x).hypot(f64::from(c.y) - obj_y);
-                if dist <= effective_radius {
-                    matched_idx = Some(idx);
-                    break;
-                }
-            }
+    for obj in &map.hit_objects {
+        let obj_origin = Pos::new(
+            obj.pos.x,
+            if is_hr { 384.0 - obj.pos.y } else { obj.pos.y },
+        );
 
-            if let Some(idx) = matched_idx {
-                clicks[idx].used = true;
-                let adt = (clicks[idx].time_ms - obj.start_time).abs();
-                match obj.kind {
-                    HitObjectKind::Circle => {
-                        if adt <= w300 {
-                            sim_300 += 1;
-                        } else if adt <= w100 {
-                            sim_100 += 1;
-                        } else {
-                            sim_50 += 1;
+        match &obj.kind {
+            HitObjectKind::Circle => {
+                circles_simulated += 1;
+                let obj_x = f64::from(obj_origin.x);
+                let obj_y = f64::from(obj_origin.y);
+                let hit_dt: Option<f64> = if !is_relax {
+                    let min_t = obj.start_time - w50;
+                    let max_t = obj.start_time + w50;
+                    while search_from < clicks.len() && clicks[search_from].time_ms < min_t {
+                        search_from += 1;
+                    }
+                    let mut matched_idx = None;
+                    for (idx, c) in clicks.iter().enumerate().skip(search_from) {
+                        if c.time_ms > max_t {
+                            break;
+                        }
+                        if c.used {
+                            continue;
+                        }
+                        if (f64::from(c.x) - obj_x).hypot(f64::from(c.y) - obj_y) <= effective_radius
+                        {
+                            matched_idx = Some(idx);
+                            break;
                         }
                     }
-                    _ => {
-                        sim_slider_or_spin += 1;
+                    matched_idx.map(|idx| {
+                        clicks[idx].used = true;
+                        (clicks[idx].time_ms - obj.start_time).abs()
+                    })
+                } else {
+                    let (ix, iy) = interp_cursor(&frames, obj.start_time);
+                    if (f64::from(ix) - obj_x).hypot(f64::from(iy) - obj_y) <= effective_radius {
+                        Some(0.0)
+                    } else {
+                        let lo = frames.partition_point(|f| (f.time_ms as f64) < obj.start_time - w50);
+                        let hi = frames.partition_point(|f| (f.time_ms as f64) <= obj.start_time + w50);
+                        let mut best: Option<f64> = None;
+                        for f in &frames[lo..hi] {
+                            if (f64::from(f.x) - obj_x).hypot(f64::from(f.y) - obj_y)
+                                <= effective_radius
+                            {
+                                let adt = (f.time_ms as f64 - obj.start_time).abs();
+                                best = Some(best.map_or(adt, |c| c.min(adt)));
+                            }
+                        }
+                        best
                     }
-                }
-                cur_streak += 1;
-                max_streak = max_streak.max(cur_streak);
-            } else {
-                sim_miss += 1;
-                cur_streak = 0;
-            }
-        }
-    } else {
-        // Relax mode: auto-click executes on earliest cursor overlap near object time.
-        let last_frame_ms = frames[frames.len() - 1].time_ms as f64;
-        for obj in &map.hit_objects {
-            let obj_x = f64::from(obj.pos.x);
-            let obj_y = if is_hr {
-                384.0 - f64::from(obj.pos.y)
-            } else {
-                f64::from(obj.pos.y)
-            };
+                };
 
-            if let HitObjectKind::Spinner(sp) = obj.kind {
-                if last_frame_ms >= obj.start_time + (sp.duration * 0.5) {
-                    sim_slider_or_spin += 1;
-                    cur_streak += 1;
-                    max_streak = max_streak.max(cur_streak);
+                if let Some(adt) = hit_dt {
+                    let val: i64 = if adt <= w300 {
+                        sim_300 += 1;
+                        300
+                    } else if adt <= w100 {
+                        sim_100 += 1;
+                        100
+                    } else {
+                        sim_50 += 1;
+                        50
+                    };
+                    let combo_mult = cur_combo as f64;
+                    sim_score +=
+                        val + ((val as f64 * combo_mult * diff_mult * mod_mult) / 25.0).round() as i64;
+                    cur_combo += 1;
+                    max_combo = max_combo.max(cur_combo);
                 } else {
                     sim_miss += 1;
-                    cur_streak = 0;
-                }
-                continue;
-            }
-
-            let min_t = obj.start_time - w50;
-            let max_t = obj.start_time + w50;
-            let lo = frames.partition_point(|f| (f.time_ms as f64) < min_t);
-            let hi = frames.partition_point(|f| (f.time_ms as f64) <= max_t);
-
-            let mut best_dt: Option<f64> = None;
-            let (ix, iy) = interp_cursor(&frames, obj.start_time);
-            if (f64::from(ix) - obj_x).hypot(f64::from(iy) - obj_y) <= effective_radius {
-                best_dt = Some(0.0);
-            } else {
-                for f in &frames[lo..hi] {
-                    let dist = (f64::from(f.x) - obj_x).hypot(f64::from(f.y) - obj_y);
-                    if dist <= effective_radius {
-                        let adt = (f.time_ms as f64 - obj.start_time).abs();
-                        best_dt = Some(best_dt.map_or(adt, |cur| cur.min(adt)));
-                    }
+                    cur_combo = 0;
                 }
             }
+            HitObjectKind::Slider(slider) => {
+                sliders_simulated += 1;
+                let s_out = eval_slider(
+                    &map,
+                    obj.start_time,
+                    obj_origin,
+                    slider,
+                    is_hr,
+                    is_relax,
+                    effective_radius,
+                    w50,
+                    &frames,
+                    &mut clicks,
+                    &mut search_from,
+                    &mut curve_bufs,
+                    &mut ticks_buf,
+                );
+                slider_ticks_total += s_out.ticks_total;
+                slider_ticks_hit += s_out.ticks_hit;
+                slider_repeats_total += s_out.repeats_total;
+                slider_repeats_hit += s_out.repeats_hit;
 
-            if let Some(adt) = best_dt {
-                match obj.kind {
-                    HitObjectKind::Circle => {
-                        if adt <= w300 {
-                            sim_300 += 1;
-                        } else if adt <= w100 {
-                            sim_100 += 1;
-                        } else {
-                            sim_50 += 1;
-                        }
-                    }
-                    _ => {
-                        sim_slider_or_spin += 1;
-                    }
+                sim_score += s_out.raw_slider_pts;
+                if s_out.combo_breaks == 0 {
+                    cur_combo += s_out.parts_total as u32;
+                    max_combo = max_combo.max(cur_combo);
+                } else {
+                    max_combo = max_combo.max(cur_combo.max(s_out.max_combo_inside));
+                    cur_combo = s_out.combo_added_end;
                 }
-                cur_streak += 1;
-                max_streak = max_streak.max(cur_streak);
-            } else {
-                sim_miss += 1;
-                cur_streak = 0;
+
+                match s_out.judgment_value {
+                    300 => sim_300 += 1,
+                    100 => sim_100 += 1,
+                    50 => sim_50 += 1,
+                    _ => sim_miss += 1,
+                }
+                if s_out.judgment_value > 0 {
+                    let combo_mult = cur_combo.saturating_sub(1) as f64;
+                    sim_score += s_out.judgment_value
+                        + ((s_out.judgment_value as f64 * combo_mult * diff_mult * mod_mult) / 25.0)
+                            .round() as i64;
+                }
+            }
+            HitObjectKind::Spinner(rosu_pp::model::hit_object::Spinner { duration })
+            | HitObjectKind::Hold(rosu_pp::model::hit_object::HoldNote { duration }) => {
+                spinners_simulated += 1;
+                let (cleared, bonus_spins) = eval_spinner(
+                    &frames,
+                    obj.start_time,
+                    *duration,
+                    f64::from(attrs.od()),
+                    is_relax,
+                    is_spun_out,
+                );
+                if cleared {
+                    sim_300 += 1;
+                    let combo_mult = cur_combo as f64;
+                    sim_score += 300
+                        + ((300.0 * combo_mult * diff_mult * mod_mult) / 25.0).round() as i64
+                        + (bonus_spins as i64 * 1100);
+                    cur_combo += 1;
+                    max_combo = max_combo.max(cur_combo);
+                } else {
+                    sim_miss += 1;
+                    cur_combo = 0;
+                }
             }
         }
     }
 
     let hit_slack = (total_objects / 25).max(1);
-    let slider_combo_slack = beatmap_max_combo.saturating_sub(total_objects as u32);
-    let achievable_combo_upper = (max_streak as u32)
-        .saturating_add(slider_combo_slack)
-        .saturating_add(hit_slack as u32);
+    let combo_slack = ((beatmap_max_combo as usize) / 25).max(2) as u32;
+    let achievable_combo_upper = max_combo.saturating_add(combo_slack);
 
-    let sim_hits_upper = sim_300 + sim_100 + sim_50 + sim_slider_or_spin + hit_slack;
-    let max_possible_300 = (sim_300 + sim_slider_or_spin + hit_slack).min(total_objects);
+    let sim_hits_upper = sim_300 + sim_100 + sim_50 + hit_slack;
+    let max_possible_300 = (sim_300 + hit_slack).min(total_objects);
     let upper_100 = sim_100.min(total_objects.saturating_sub(max_possible_300));
     let upper_50 = sim_50.min(total_objects.saturating_sub(max_possible_300 + upper_100));
     let simulated_accuracy = if total_objects > 0 {
@@ -648,6 +1076,18 @@ pub fn simulate_replay_against_beatmap(
     } else {
         100.0
     };
+
+    let exact_acc = if total_objects > 0 {
+        ((300 * sim_300 + 100 * sim_100 + 50 * sim_50) as f64 / (300.0 * total_objects as f64))
+            * 100.0
+    } else {
+        100.0
+    };
+
+    // Conservative ScoreV1 upper bound allowing difficulty/spinner/slider-tail slack.
+    let score_upper_bound = ((sim_score as f64) * 1.65
+        + (spinners_simulated as f64 * 250_000.0)
+        + 10_000.0) as i64;
 
     if expected.passed {
         let claimed_hits =
@@ -677,6 +1117,12 @@ pub fn simulate_replay_against_beatmap(
                 ));
             }
         }
+
+        if i64::from(expected.score) > score_upper_bound {
+            return Err(ReplayError::SimulationMismatch(
+                "claimed score exceeds theoretical ScoreV1 upper bound",
+            ));
+        }
     }
 
     let tier = if is_relax {
@@ -687,17 +1133,27 @@ pub fn simulate_replay_against_beatmap(
 
     Ok(ReplaySimulationResult {
         tier,
-        simulated_300: sim_300 + sim_slider_or_spin,
+        simulated_300: sim_300,
         simulated_100: sim_100,
         simulated_50: sim_50,
         simulated_miss: sim_miss,
+        simulated_combo: max_combo,
         achievable_combo_upper,
-        simulated_accuracy,
+        simulated_accuracy: exact_acc,
+        simulated_score: sim_score,
+        score_upper_bound,
+        circles_simulated,
+        sliders_simulated,
+        slider_ticks_hit,
+        slider_ticks_total,
+        slider_repeats_hit,
+        slider_repeats_total,
+        spinners_simulated,
         total_objects,
         note: if is_relax {
-            "relax cursor reachability verified against .osu"
+            "relax cursor reachability and slider follow verified against .osu"
         } else {
-            "cursor position, key click edges, OD hit windows, and achievable combo verified against .osu"
+            "circles, slider ticks/repeats, spinners, OD hit windows, combo, and ScoreV1 verified against .osu"
         },
     })
 }
@@ -867,7 +1323,7 @@ mod tests {
             beatmap_md5: "00112233445566778899aabbccddeeff",
             username: "SamplePlayer",
             mode: 0,
-            score: 120_000,
+            score: 12_000,
             max_combo: 10,
             count_300: 10,
             count_100: 0,
@@ -889,6 +1345,7 @@ mod tests {
         let relax_lzma = compress_frames(&relax_frames);
         let mut relax_meta = expected_fc.clone();
         relax_meta.mods = MOD_RELAX;
+        relax_meta.score = 3_000;
         let v_relax = verify_replay_payload(&relax_lzma, &relax_meta).unwrap();
         let sim_relax = simulate_replay_against_beatmap(&v_relax, &tmp_osu, &relax_meta, 10).unwrap();
         assert_eq!(sim_relax.tier, ReplayVerificationTier::CursorSimulated);
@@ -904,6 +1361,154 @@ mod tests {
         let v_wrong = verify_replay_payload(&wrong_cursor, &expected_fc).unwrap();
         let err_wrong = simulate_replay_against_beatmap(&v_wrong, &tmp_osu, &expected_fc, 10);
         assert!(matches!(err_wrong, Err(ReplayError::SimulationMismatch(_))));
+
+        let _ = std::fs::remove_file(&tmp_osu);
+    }
+
+    fn write_mixed_nomod_osu_map(path: &std::path::Path) {
+        // 2 circles + 1 linear slider with ticks + 1 repeat slider + 1 spinner.
+        // beat_len=500ms, SliderMultiplier=1.4, SliderTickRate=2 -> 140 px/500ms, ticks every 250ms.
+        let osu = "osu file format v14\n\n\
+[General]\nMode: 0\n\n\
+[Difficulty]\nHPDrainRate:5\nCircleSize:4\nOverallDifficulty:8\nApproachRate:9\nSliderMultiplier:1.4\nSliderTickRate:2\n\n\
+[TimingPoints]\n0,500,4,1,0,100,1,0\n\n\
+[HitObjects]\n\
+100,100,1000,1,0,0:0:0:0:\n\
+200,100,1500,1,0,0:0:0:0:\n\
+100,200,2000,2,0,L|380:200,1,280\n\
+100,300,3500,2,0,L|240:300,2,140\n\
+256,192,5000,8,0,6200,0:0:0:0:\n";
+        std::fs::write(path, osu).unwrap();
+    }
+
+    fn build_mixed_nomod_frames(miss_repeat_slider: bool) -> String {
+        let mut pts: Vec<(i64, f32, f32, u32)> = vec![
+            (0, 256.0, 192.0, 0),
+            (950, 100.0, 100.0, 0),
+            (1000, 100.0, 100.0, 1),
+            (1040, 100.0, 100.0, 0),
+            (1450, 200.0, 100.0, 0),
+            (1500, 200.0, 100.0, 2),
+            (1540, 200.0, 100.0, 0),
+            // Slider 1: t=2000..3000 from (100,200) -> (380,200)
+            (1960, 100.0, 200.0, 0),
+            (2000, 100.0, 200.0, 1),
+            (2250, 170.0, 200.0, 1),
+            (2500, 240.0, 200.0, 1),
+            (2750, 310.0, 200.0, 1),
+            (2964, 370.0, 200.0, 1),
+            (3010, 380.0, 200.0, 0),
+        ];
+
+        // Slider 2: t=3500..4500, (100,300) -> (240,300) -> (100,300)
+        if !miss_repeat_slider {
+            pts.extend_from_slice(&[
+                (3460, 100.0, 300.0, 0),
+                (3500, 100.0, 300.0, 1),
+                (3750, 170.0, 300.0, 1),
+                (4000, 240.0, 300.0, 1), // Repeat turnaround
+                (4250, 170.0, 300.0, 1),
+                (4464, 110.0, 300.0, 1), // LastTick
+                (4510, 100.0, 300.0, 0),
+            ]);
+        } else {
+            // Hits head only, then moves cursor far outside follow circle & drops key
+            pts.extend_from_slice(&[
+                (3460, 100.0, 300.0, 0),
+                (3500, 100.0, 300.0, 1),
+                (3600, 480.0, 50.0, 0),
+                (4464, 480.0, 50.0, 0),
+            ]);
+        }
+
+        // Spinner: t=5000..6200, 6 rotations at ~5 RPS (step 20ms)
+        let mut t = 5000;
+        let mut step = 0usize;
+        while t <= 6200 {
+            let angle = (step as f64) * 0.6;
+            let sx = 256.0 + 60.0 * angle.cos() as f32;
+            let sy = 192.0 + 60.0 * angle.sin() as f32;
+            pts.push((t, sx, sy, 1));
+            t += 20;
+            step += 1;
+        }
+        pts.push((6220, 256.0, 192.0, 0));
+
+        let mut out = String::new();
+        let mut prev_t = 0i64;
+        for (abs_t, x, y, k) in pts {
+            let dt = abs_t - prev_t;
+            prev_t = abs_t;
+            out.push_str(&format!("{dt}|{x:.2}|{y:.2}|{k},"));
+        }
+        out.push_str("-12345|0|0|555");
+        out
+    }
+
+    #[test]
+    fn simulates_nomod_circles_sliders_ticks_repeats_and_spinners() {
+        let tmp_osu = std::env::temp_dir().join("osu_sim_mixed_nomod.osu");
+        write_mixed_nomod_osu_map(&tmp_osu);
+
+        let pp_check = crate::pp::calculate_pp_from_file(&tmp_osu, 0, 13, 100.0, 0).unwrap();
+        assert_eq!(pp_check.max_combo, 13);
+
+        // First verify genuine No-Mod FC across all object types
+        let raw_lzma = compress_frames(&build_mixed_nomod_frames(false));
+        let meta_fc = ExpectedReplayMeta {
+            beatmap_md5: "11223344556677889900aabbccddeeff",
+            username: "NomodTester",
+            mode: 0,
+            score: 14_000,
+            max_combo: 13,
+            count_300: 5,
+            count_100: 0,
+            count_50: 0,
+            count_geki: 2,
+            count_katu: 0,
+            count_miss: 0,
+            mods: 0,
+            passed: true,
+        };
+        let verified = verify_replay_payload(&raw_lzma, &meta_fc).unwrap();
+        let sim = simulate_replay_against_beatmap(&verified, &tmp_osu, &meta_fc, pp_check.max_combo).unwrap();
+        assert_eq!(sim.tier, ReplayVerificationTier::SimulatedVerified);
+        assert_eq!(sim.circles_simulated, 2);
+        assert_eq!(sim.sliders_simulated, 2);
+        assert_eq!(sim.spinners_simulated, 1);
+        assert_eq!(sim.slider_ticks_total, 5);
+        assert_eq!(sim.slider_ticks_hit, 5);
+        assert_eq!(sim.slider_repeats_total, 1);
+        assert_eq!(sim.slider_repeats_hit, 1);
+        assert_eq!(sim.simulated_300, 5);
+        assert_eq!(sim.simulated_miss, 0);
+        assert_eq!(sim.simulated_combo, 13);
+        assert!((sim.simulated_accuracy - 100.0).abs() < 0.01);
+        assert!(sim.simulated_score > 0 && sim.simulated_score <= sim.score_upper_bound);
+
+        // Missing slider repeat + ticks breaks combo: claiming FC combo 13 must fail!
+        let dropped_lzma = compress_frames(&build_mixed_nomod_frames(true));
+        let v_dropped = verify_replay_payload(&dropped_lzma, &meta_fc).unwrap();
+        let err_combo = simulate_replay_against_beatmap(&v_dropped, &tmp_osu, &meta_fc, pp_check.max_combo);
+        assert!(matches!(
+            err_combo,
+            Err(ReplayError::SimulationMismatch("claimed max_combo exceeds simulated achievable combo"))
+        ));
+
+        // Inflated ScoreV1 value must be rejected!
+        let mut inflated_meta = meta_fc.clone();
+        inflated_meta.score = 9_999_999;
+        let err_score = simulate_replay_against_beatmap(&verified, &tmp_osu, &inflated_meta, pp_check.max_combo);
+        assert!(matches!(
+            err_score,
+            Err(ReplayError::SimulationMismatch("claimed score exceeds theoretical ScoreV1 upper bound"))
+        ));
+
+        // Unsupported mode (Taiko = 1) must fall back to StructuralOnly, never SimulatedVerified
+        let mut taiko_meta = meta_fc.clone();
+        taiko_meta.mode = 1;
+        let sim_taiko = simulate_replay_against_beatmap(&verified, &tmp_osu, &taiko_meta, pp_check.max_combo).unwrap();
+        assert_eq!(sim_taiko.tier, ReplayVerificationTier::StructuralOnly);
 
         let _ = std::fs::remove_file(&tmp_osu);
     }
