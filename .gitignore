@@ -1,6 +1,8 @@
 /target
 /data
 /backups
+/rollback
+/.staging-*/
 /config.toml
 *.db
 *.db-wal

@@ -126,6 +126,9 @@ jobs:
             exit 1
           }
 
+      - name: Test backup, restore and rollback in disposable directories
+        run: python3 -B scripts/test-snapshot.py
+
       - name: Setup Node.js 22
         uses: actions/setup-node@v4
         with:
@@ -248,6 +251,7 @@ jobs:
           install -m 755 target/release/osu-aio-server "$PKG_ROOT/osu-aio-server"
           install -m 644 config.example.toml README.md LICENSE "$PKG_ROOT/"
           install -D -m 755 scripts/backup.sh "$PKG_ROOT/scripts/backup.sh"
+          install -D -m 644 scripts/snapshot.py "$PKG_ROOT/scripts/snapshot.py"
           install -D -m 755 scripts/restore.sh "$PKG_ROOT/scripts/restore.sh"
           install -D -m 755 scripts/healthcheck.sh "$PKG_ROOT/scripts/healthcheck.sh"
           install -D -m 644 deploy/osu-rustmambo.service "$PKG_ROOT/deploy/osu-rustmambo.service"
@@ -363,6 +367,7 @@ jobs:
               LICENSE \
               SHA256SUMS \
               scripts/backup.sh \
+              scripts/snapshot.py \
               scripts/restore.sh \
               scripts/healthcheck.sh \
               deploy/osu-rustmambo.service \

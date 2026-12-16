@@ -124,7 +124,12 @@ Send commands in `#osu` (public channels) or via PM to **BanchoBot**:
 
 - Score persistence (`save_score_and_update_stats`) and stat recalculation (`recalculate_all_ranking_stats`) use `BEGIN IMMEDIATE` transactions with a 5-second `busy_timeout` to avoid SQLite WAL read-to-write upgrade deadlocks under concurrent load.
 - At startup, the RX server rebuilds Standard (`mode = 0`) `total_score` and `playcount` for both Vanilla and RX from all stored attempts (including unverified plays, with RX attempts counted toward RX only) without editing scores or granting eligibility to historical attempts; other modes keep their existing counters.
-- Run `./scripts/backup.sh` to capture a `chmod 700/600` online SQLite WAL snapshot + `.osr` archive (14-day retention) and `./scripts/restore.sh <backup_dir>` to restore with stale WAL/SHM cleanup and `PRAGMA integrity_check;`.
+- These Linux scripts use Python 3 and the default paths under the project root. Keep `scripts/snapshot.py` beside both shell scripts. Use the same filesystem for `data/`, staging and `rollback/`. The backup job can run online. **Stop the target server before restore or rollback** and keep it stopped until verification is complete. The script lock only coordinates these maintenance scripts.
+- `./scripts/backup.sh` uses the SQLite backup API on `data/osu_aio.db`, checks database integrity and required tables, then includes `config.toml` if present, replay and avatar archives (excluding `*.tmp`), a format marker and `SHA256SUMS`. It publishes the completed snapshot under `backups/YYYYMMDD-HHMMSS` (UTC, override with `BACKUP_DIR`). Files are private. The database and media are copied in sequence, so pause uploads if an exact cross-file cutoff is required.
+- After a successful backup, retention removes only marked snapshot directories older than 14 days. Legacy, unmarked backups require manual retention. Checkpoint directories are independent of this policy.
+- `./scripts/restore.sh <snapshot_dir> [target_root]` verifies checksums, validates a staged database and unpacks both archives before changing any target files. Each included media directory replaces its counterpart, even when empty. Legacy backups with no marker or manifest are accepted with a warning. Omitted legacy media and missing configuration are preserved. Other data such as beatmap caches is left alone.
+- On a file swap error the script reverses completed moves. On success it prints a private checkpoint under `<target_root>/rollback/` containing the previous files, including SQLite sidecars. Run `./scripts/restore.sh --rollback <checkpoint_dir>` to reverse that restore. The checkpoint is consumed and the displaced files are saved in a new checkpoint. Keep adequate disk space and remove obsolete checkpoints manually after verification. The set of renames is not atomic across a power loss or a forced process kill.
+- `python3 -B scripts/test-snapshot.py` exercises the scripts on disposable fixtures.
 
 ### RX Migration, Upgrade & Rollback
 
@@ -135,6 +140,8 @@ sandbox=$(mktemp -d)
 env -u CARGO_TARGET_DIR scripts/build-rx-fallback.sh "$sandbox/vanilla"
 python3 scripts/test-rx-rollback.py /path/to/original /path/to/rx "$sandbox/vanilla"
 ```
+
+The fallback builder gives the temporary core crate a separate Cargo feature keyed to migration 0003. Before exporting the binary it checks the version suffix and the SQLx migration checksum on an empty disposable database.
 
 The test starts the RX candidate with `--version` in an isolated empty directory (verifying it is read-only and never touches SQLite), then uses `--migrate-only` to exercise forward upgrade, fallback, re-upgrade, and restart, including a simulated play during fallback.
 
@@ -268,6 +275,7 @@ The Linux release archive contains:
 - `SHA256SUMS`
 - `scripts/backup.sh`
 - `scripts/restore.sh`
+- `scripts/snapshot.py`
 - `scripts/healthcheck.sh`
 - `deploy/osu-rustmambo.service`
 - `deploy/cloudflared-osu-rustmambo.service`

@@ -111,6 +111,10 @@ export default function App() {
   const [online, setOnline] = useState<OnlinePlayer[]>([]);
   const [recentActivity, setRecentActivity] = useState<RecentScoreActivity[]>([]);
   const [loadedTab, setLoadedTab] = useState<string | null>(null);
+  // Resolve the active route when the refresh runs, even if navigation
+  // changed while a login or admin request was in flight.
+  const [refreshRevision, setRefreshRevision] = useState(0);
+  const refreshView = () => setRefreshRevision(value => value + 1);
   const [refreshing, setRefreshing] = useState<boolean>(false);
   const [boardError, setBoardError] = useState<string | null>(null);
   const [dashboardWarnings, setDashboardWarnings] = useState<string[]>([]);
@@ -212,7 +216,7 @@ export default function App() {
   }, []);
 
   const refreshData = useCallback(
-    async (selectedMode: number, silent = false, selectedRx = false) => {
+    async (selectedMode: number, silent: boolean, selectedRx: boolean) => {
       const manualId = silent ? null : ++manualRefreshId.current;
       if (!silent) {
         setRefreshing(true);
@@ -344,15 +348,15 @@ export default function App() {
 
   useEffect(() => {
     void refreshData(mode, false, rx);
-  }, [mode, rx, refreshData]);
+  }, [mode, rx, refreshData, refreshRevision]);
 
   useEffect(() => {
     if (activeView === "profile" && selectedPlayerId !== null) {
-      void profileRequests.load(selectedPlayerId, profileMode, { rx: profileRx });
+      void profileRequests.load(selectedPlayerId, profileMode, { force: true, rx: profileRx });
     } else {
       profileRequests.reset();
     }
-  }, [activeView, selectedPlayerId, profileMode, profileRx, profileRequests]);
+  }, [activeView, selectedPlayerId, profileMode, profileRx, profileRequests, refreshRevision]);
 
   useEffect(() => {
     const id = window.setInterval(() => {
@@ -442,7 +446,7 @@ export default function App() {
       setUsername("");
       setEmail("");
       setPassword("");
-      refreshData(mode, true);
+      refreshView();
     } catch {
       setStatusMsg({ ok: false, text: "Network error while contacting authentication API" });
     } finally {
@@ -504,9 +508,9 @@ export default function App() {
         tone: "success",
         text: `Updated ${data.user.username} to ${data.user.role.toUpperCase()}`,
       });
+      refreshView();
       await Promise.all([
         loadStaffData(token),
-        refreshData(mode, true),
         loadMe(token),
       ]);
     } catch {
@@ -561,6 +565,7 @@ export default function App() {
         tone: "success",
         text: `Updated ${data.beatmap.title} status`,
       });
+      refreshView();
       await loadStaffData(token);
     } catch {
       setAdminStatus({
@@ -606,6 +611,7 @@ export default function App() {
         tone: "success",
         text: `Synced ${data.synced} beatmap(s) from Bancho`,
       });
+      refreshView();
       await loadStaffData(token);
     } catch {
       setAdminStatus({
@@ -692,7 +698,7 @@ export default function App() {
           <button
             type="button"
             className="btn"
-            onClick={() => refreshData(mode, false, rx)}
+            onClick={refreshView}
             disabled={refreshing}
           >
             {refreshing ? "Refreshing..." : "Refresh"}
@@ -751,7 +757,7 @@ export default function App() {
         {boardError && (
           <div className="msg err error-banner" role="alert">
             <span>{boardError}</span>
-            <button type="button" className="btn btn-sm" onClick={() => refreshData(mode, false, rx)}>
+            <button type="button" className="btn btn-sm" onClick={refreshView}>
               Retry
             </button>
           </div>
@@ -773,7 +779,7 @@ export default function App() {
         <main className="main-col">
           {activeView === "beatmap" && mapMd5 ? (
             <BeatmapView
-              key={[mapMd5, profileMode, profileRx].join("-")}
+              key={[mapMd5, profileMode, profileRx, refreshRevision].join("-")}
               md5={mapMd5}
               mode={profileMode}
               rx={profileRx}
