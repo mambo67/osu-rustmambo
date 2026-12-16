@@ -1,9 +1,11 @@
 # Adjust User, the token path, and ExecStart if cloudflared is installed
-# outside /usr/local/bin before enabling this unit.
+# outside /usr/local/bin before enabling this unit. Store the token in a file
+# owned by User= with mode 600 and pass it with --token-file only: never use
+# --token, because argv is visible to ps and in the journal.
 [Unit]
 Description=Cloudflare Tunnel for osu!RustMambo
 After=network-online.target osu-rustmambo.service
-Wants=network-online.target
+Wants=network-online.target osu-rustmambo.service
 
 [Service]
 Type=simple
@@ -11,6 +13,19 @@ User=YOUR_USER
 ExecStart=/usr/local/bin/cloudflared tunnel --no-autoupdate run --token-file /home/YOUR_USER/.config/cloudflared/tunnel.token
 Restart=always
 RestartSec=5
+StandardOutput=journal
+StandardError=journal
+
+# Networking only; no writes to the filesystem are required beyond reading the
+# token file. ProtectSystem=full leaves /home readable for that file.
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
 
 [Install]
 WantedBy=multi-user.target

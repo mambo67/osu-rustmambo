@@ -1,6 +1,7 @@
 # Install the release package at /opt/osu-rustmambo and replace YOUR_USER
 # before enabling this unit. The binary sits at the package root, not under
-# target/release.
+# target/release. WorkingDirectory must stay writable by User= because SQLite
+# creates osu_aio.db-wal and osu_aio.db-shm next to the database.
 [Unit]
 Description=osu!RustMambo All-in-One osu!stable Server
 After=network.target
@@ -12,7 +13,20 @@ WorkingDirectory=/opt/osu-rustmambo
 ExecStart=/opt/osu-rustmambo/osu-aio-server
 Restart=on-failure
 RestartSec=3
-Environment=RUST_LOG=osu_aio_server=info,osu_aio_core=info
+Environment=RUST_LOG=osu_aio_server=info,osu_aio_core=info,tower_http=info
+StandardOutput=journal
+StandardError=journal
+
+# Conservative hardening: ProtectSystem=full keeps /opt and /home writable so
+# SQLite WAL writes and data/ updates continue to work.
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
 
 [Install]
 WantedBy=multi-user.target
