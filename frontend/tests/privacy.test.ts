@@ -58,3 +58,18 @@ test("recursive privacy validator rejects forbidden keys across nested objects a
     );
   }
 });
+
+test("search and map standings expose only public player and score data", () => {
+  const player = { id: 2, username: "Blue", role: "player", country: "TH", pp: 10,
+    global_rank: 1, ranking_eligible: true };
+  const board = { beatmap: { title: "Sample", creator: "Mapper" }, mode: 0, rx: true,
+    scores: [{ user_id: player.id, username: player.username, rank: 1, pp: 11, has_replay: true }] };
+  assertNoForbiddenKeys([player], "/api/users/search");
+  assertNoForbiddenKeys(board, "/api/beatmaps/mock");
+  for (const key of ["email", "password_hash", "token", "secret"]) {
+    assert.throws(() => assertNoForbiddenKeys([{ ...player, [key]: null }], "/api/users/search"));
+    assert.throws(() => assertNoForbiddenKeys({
+      ...board, scores: [{ ...board.scores[0], [key]: null }],
+    }, "/api/beatmaps/mock"));
+  }
+});

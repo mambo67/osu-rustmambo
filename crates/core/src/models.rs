@@ -178,6 +178,9 @@ pub struct BeatmapRecord {
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
 pub struct BeatmapScoreEntry {
     pub map_rank: i64,
+    pub country: String,
+    pub accuracy: f64,
+    pub grade: String,
     pub id: i64,
     pub user_id: i64,
     pub username: String,

@@ -10,6 +10,7 @@ type ScoreLike = UserScoreEntry | RecentScoreActivity;
 
 interface ScoreCardProps {
   score: ScoreLike;
+  onOpenMap: (md5: string, mode: number, rx: boolean) => void;
   onOpenPlayer?: (userId: number) => void;
 }
 
@@ -17,7 +18,7 @@ function isActivity(score: ScoreLike): score is RecentScoreActivity {
   return "username" in score && "user_id" in score;
 }
 
-export function ScoreCard({ score, onOpenPlayer }: ScoreCardProps) {
+export function ScoreCard({ score, onOpenPlayer, onOpenMap }: ScoreCardProps) {
   const modsLabel = formatMods(score.mods);
 
   return (
@@ -25,10 +26,14 @@ export function ScoreCard({ score, onOpenPlayer }: ScoreCardProps) {
       <div className="score-card-left">
         <GradeBadge grade={score.grade} />
         <div className="score-card-info">
-          <div className="score-card-title">
+          <button
+            type="button"
+            className="link-btn score-card-title"
+            onClick={() => onOpenMap(score.beatmap_md5, score.mode, score.mode === 0 && (score.mods & 128) !== 0)}
+          >
             {score.beatmap_title}{" "}
             <span className="muted">[{score.beatmap_version}]</span>
-          </div>
+          </button>
           <div className="score-card-meta">
             {isActivity(score) && (
               <span className="score-player-inline">

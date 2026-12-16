@@ -13,6 +13,8 @@ import {
 import { CountryChip, RoleBadge } from "./components/Badges";
 import { CommunityPanel } from "./components/CommunityPanel";
 import { ConnectGuideCard } from "./components/ConnectGuideCard";
+import { BeatmapView } from "./components/BeatmapView";
+import { PlayerSearch } from "./components/PlayerSearch";
 import { ProfileView } from "./components/ProfileView";
 import { ScoreCard } from "./components/ScoreCard";
 import { StaffPanel } from "./components/StaffPanel";
@@ -38,10 +40,11 @@ import {
   RULESET_TABS,
 } from "./utils";
 
-type ViewTab = "overview" | "profile" | "connect";
+type ViewTab = "beatmap" | "overview" | "profile" | "connect";
 
 interface InitialRoute {
   tab: ViewTab;
+  md5?: string;
   playerId: number | null;
   mode: number;
   rx: boolean;
@@ -56,6 +59,8 @@ function readInitialRoute(): InitialRoute {
   const mode = Number.isInteger(rawMode) && rawMode >= 0 && rawMode <= 3 ? rawMode : 0;
   const rxParam = params.get("rx");
   const rx = mode === 0 && (rxParam === "1" || rxParam === "true");
+  const md5 = params.get("beatmap");
+  if (md5) return { tab: "beatmap", md5, mode, rx, playerId: null };
   const playerParam = params.get("player");
   if (playerParam) {
     const id = Number(playerParam);
@@ -85,6 +90,9 @@ function useProfileRequests() {
 export default function App() {
   const [initialRoute] = useState(readInitialRoute);
 
+  const [mapMd5, setMapMd5] = useState(initialRoute.md5);
+  const [avatarUrls, setAvatarUrls] = useState<Record<number, string>>({});
+  const avatar = (id: number) => avatarUrls[id] ?? "/a/" + id;
   const [activeView, setActiveView] = useState<ViewTab>(initialRoute.tab);
   const [selectedPlayerId, setSelectedPlayerId] = useState<number | null>(
     initialRoute.playerId,
@@ -145,15 +153,18 @@ export default function App() {
     playerId: number | null,
     targetMode?: number,
     targetRx = false,
+    md5?: string,
   ) {
     if (typeof window === "undefined") return;
     const url = new URL(window.location.href);
+    url.searchParams.delete("beatmap");
     url.searchParams.delete("player");
     url.searchParams.delete("view");
     url.searchParams.delete("mode");
     url.searchParams.delete("rx");
-    if (tab === "profile" && playerId) {
-      url.searchParams.set("player", String(playerId));
+    if (tab === "beatmap" || tab === "profile") {
+      if (md5) url.searchParams.set("beatmap", md5);
+      if (playerId) url.searchParams.set("player", String(playerId));
       if (targetMode !== undefined) {
         url.searchParams.set("mode", String(targetMode));
         if (targetMode === 0 && targetRx) {
@@ -170,7 +181,21 @@ export default function App() {
         url.searchParams.set("rx", "1");
       }
     }
-    window.history.pushState({}, "", url.toString());
+    if (tab === "beatmap" && activeView === "beatmap") {
+      window.history.replaceState(window.history.state, "", url);
+    } else {
+      window.history.pushState({ fromScore: tab === "beatmap" }, "", url);
+    }
+  }
+
+  function openMap(md5: string, nextMode: number, nextRx: boolean) {
+    setMapMd5(md5);
+    setActiveView("beatmap");
+    setSelectedPlayerId(null);
+    setProfileMode(nextMode);
+    setProfileRx(nextRx);
+    syncUrl("beatmap", null, nextMode, nextRx, md5);
+    window.scrollTo(0, 0);
   }
 
   const clearSession = useCallback((message?: string) => {
@@ -342,13 +367,13 @@ export default function App() {
     const onPopState = () => {
       const r = readInitialRoute();
       setActiveView(r.tab);
+      setMapMd5(r.md5);
       setSelectedPlayerId(r.playerId);
       setProfileMode(r.mode);
       setProfileRx(r.rx);
       if (r.tab === "overview") {
         setMode(r.mode);
         setRx(r.rx);
-        setLoadedTab(null);
       }
     };
     window.addEventListener("popstate", onPopState);
@@ -629,6 +654,7 @@ export default function App() {
           </div>
         </div>
 
+        <PlayerSearch avatar={avatar} onSelect={id => openProfile(id, 0, false)} />
         <nav className="nav-actions" aria-label="Primary navigation">
           <button
             type="button"
@@ -658,6 +684,7 @@ export default function App() {
               }`}
               onClick={() => openProfile(currentUser.id, mode, rx)}
             >
+              <img className="avatar-xs" src={avatar(currentUser.id)} alt="" />
               {currentUser.username}
               <RoleBadge role={currentUser.role} />
             </button>
@@ -744,9 +771,23 @@ export default function App() {
 
       <div className="layout">
         <main className="main-col">
-          {activeView === "profile" && selectedPlayerId ? (
+          {activeView === "beatmap" && mapMd5 ? (
+            <BeatmapView
+              key={[mapMd5, profileMode, profileRx].join("-")}
+              md5={mapMd5}
+              mode={profileMode}
+              rx={profileRx}
+              onMode={(m, relax) => openMap(mapMd5, m, relax)}
+              onPlayer={id => openProfile(id, profileMode, profileRx)}
+              onBack={() => window.history.state?.fromScore ? window.history.back() : closeProfile()}
+            />
+          ) : activeView === "profile" && selectedPlayerId ? (
             <ProfileView
               profile={profileState.profile}
+              onOpenMap={openMap}
+              avatar={avatar}
+              ownerToken={currentUser && currentUser.id === profileState.profile?.user.id ? token : ""}
+              onAvatar={(id, url) => setAvatarUrls(prev => ({ ...prev, [id]: url }))}
               loading={profileState.loading}
               error={profileState.error}
               mode={profileMode}
@@ -885,7 +926,7 @@ export default function App() {
                                   <div className="player-cell">
                                     <img
                                       className="avatar-xs"
-                                      src={`/a/${row.user_id}`}
+                                      src={avatar(row.user_id)}
                                       alt=""
                                       width={24}
                                       height={24}
@@ -964,6 +1005,7 @@ export default function App() {
                   <div className="score-list">
                     {recentActivity.map((item) => (
                       <ScoreCard
+                        onOpenMap={openMap}
                         key={item.id}
                         score={item}
                         onOpenPlayer={(uid) => openProfile(uid, item.mode, activeTab.isRelax)}
@@ -1083,7 +1125,7 @@ export default function App() {
                     <div className="player-cell">
                       <img
                         className="avatar-xs"
-                        src={`/a/${p.user_id}`}
+                        src={avatar(p.user_id)}
                         alt=""
                         width={22}
                         height={22}

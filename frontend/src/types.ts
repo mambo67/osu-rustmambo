@@ -164,3 +164,27 @@ export interface RulesetTab {
   isRelax: boolean;
   statusTag: string;
 }
+
+export interface PlayerMatch {
+  id: number;
+  username: string;
+  country: string;
+  role: RoleName;
+  pp: number;
+  global_rank: number | null;
+  ranking_eligible: boolean;
+}
+
+export interface BeatmapBoard {
+  beatmap: BeatmapRow & { creator: string; mode: number; bpm: number; max_combo: number };
+  mode: number;
+  rx: boolean;
+  scores: Array<Omit<RecentScoreActivity, "id" | "beatmap_md5" | "beatmap_title" | "beatmap_version" | "mode"> & {
+    score_id: number;
+    rank: number;
+    count_300: number;
+    count_100: number;
+    count_50: number;
+    count_miss: number;
+  }>;
+}

@@ -140,7 +140,13 @@ fn build_cors_layer(config: &ServerConfig) -> CorsLayer {
                 .map(|o| is_origin_allowed(o, &allowed))
                 .unwrap_or(false)
         }))
-        .allow_methods([Method::GET, Method::POST, Method::PATCH, Method::OPTIONS])
+        .allow_methods([
+            Method::GET,
+            Method::POST,
+            Method::PATCH,
+            Method::DELETE,
+            Method::OPTIONS,
+        ])
         .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE])
 }
 
@@ -156,6 +162,14 @@ fn build_router(state: AppState) -> Router {
         .route("/replays/{score_id}", get(api::download_replay))
         .route("/beatmaps", get(api::list_beatmaps))
         .route("/beatmaps/sync", post(api::sync_beatmaps))
+        .route("/beatmaps/{md5}", get(api::beatmap_board))
+        .route("/users/search", get(api::search_players))
+        .route(
+            "/users/me/avatar",
+            post(api::upload_avatar).delete(api::reset_avatar).layer(
+                axum::extract::DefaultBodyLimit::max(api::AVATAR_LIMIT + 65536),
+            ),
+        )
         .route("/users/{id}", get(api::get_user))
         .route("/auth/register", post(api::register))
         .route("/auth/login", post(api::login))
@@ -217,7 +231,7 @@ async fn root_get(State(state): State<AppState>, headers: HeaderMap, uri: Uri) -
             .await
             .into_response()
     } else {
-        assets::serve_spa(headers, uri).await
+        assets::serve_spa(State(state), headers, uri).await
     }
 }
 

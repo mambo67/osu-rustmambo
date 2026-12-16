@@ -28,6 +28,11 @@ if [ -d "data/replays" ]; then
   chmod 600 "$DEST/replays.tar.gz"
 fi
 
+if [ -d "data/avatars" ]; then
+  tar -czf "$DEST/avatars.tar.gz" -C data avatars
+  chmod 600 "$DEST/avatars.tar.gz"
+fi
+
 if [ -f "config.toml" ]; then
   cp config.toml "$DEST/config.toml"
   chmod 600 "$DEST/config.toml"

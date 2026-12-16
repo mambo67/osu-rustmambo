@@ -1666,3 +1666,262 @@ async fn stable_rx_switching_filters_and_off_page_personal_best() {
         reqwest::StatusCode::UNAUTHORIZED
     );
 }
+
+fn assert_public(data: &Value) {
+    match data {
+        Value::Object(fields) => {
+            for (k, v) in fields {
+                assert!(![
+                    "email",
+                    "password",
+                    "password_hash",
+                    "secret",
+                    "token",
+                    "privileges",
+                    "safe_name",
+                    "session",
+                    "database_url"
+                ]
+                .contains(&k.as_str()));
+                assert_public(v);
+            }
+        }
+        Value::Array(rows) => rows.iter().for_each(assert_public),
+        _ => (),
+    }
+}
+
+#[tokio::test]
+async fn community_search_and_map_boards() {
+    let env = spawn_test_server("community").await;
+    let md5 = seed_fixture_beatmap(&env, 910020, 910021).await;
+    let pool = sqlx::SqlitePool::connect(&format!(
+        "sqlite://{}",
+        env.base_dir.join("data/test.db").display()
+    ))
+    .await
+    .unwrap();
+    sqlx::raw_sql(r"INSERT INTO users(id,username,safe_name,email,password_hash) VALUES
+        (2,'Blue Moon','blue_moon','a@example.org','!'),
+        (3,'BlueSky','bluesky','b@example.org','!'),
+        (4,'Test%\','test%\','c@example.org','!');
+        INSERT INTO user_stats(user_id,mode,pp,ranked_score) VALUES (2,0,10,200),(3,0,50,100),(4,0,0,0);").execute(&pool).await.unwrap();
+    for (uid, mods, score, pp, tier) in [
+        (2, 0, 200, 10, "simulated_verified"),
+        (3, 0, 100, 50, "simulated_verified"),
+        (2, 128, 80, 40, "cursor_simulated"),
+        (3, 128, 50, 60, "cursor_simulated"),
+        (4, 128, 999, 999, "unverified"),
+    ] {
+        sqlx::query("INSERT INTO scores(user_id,beatmap_md5,mode,score,max_combo,count_300,count_100,count_50,count_miss,mods,grade,accuracy,pp,status,verification_status)
+        VALUES(?,?,0,?,1,1,0,0,0,?,'X',100,?,2,?)").bind(uid).bind(&md5).bind(score).bind(mods).bind(pp).bind(tier).execute(&pool).await.unwrap();
+    }
+    pool.close().await;
+    let client = reqwest::Client::new();
+    let base = format!("{}/api", env.base_url);
+    for (query, n) in [
+        ("bLuE", 2),
+        ("moon", 1),
+        ("blue&limit=1", 1),
+        ("BanchoBot", 0),
+        ("nobody", 0),
+        ("%20", 0),
+        ("", 0),
+        ("%25", 1),
+        ("_", 1),
+        ("%5C", 1),
+    ] {
+        let rows: Value = client
+            .get(format!("{base}/users/search?q={query}"))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_public(&rows);
+        assert_eq!(rows.as_array().unwrap().len(), n, "{query}");
+        if n > 0 {
+            assert_eq!(rows[0].as_object().unwrap().len(), 7);
+        }
+        if query == "_" {
+            assert_eq!(rows[0]["id"], 2);
+            assert_eq!(rows[0]["global_rank"], 2);
+            assert_eq!(rows[0]["ranking_eligible"], true);
+        }
+        if query == "%25" {
+            assert!(rows[0]["global_rank"].is_null());
+            assert_eq!(rows[0]["ranking_eligible"], false);
+        }
+    }
+    assert!(client
+        .get(format!("{base}/users/2"))
+        .send()
+        .await
+        .unwrap()
+        .status()
+        .is_success());
+    for (rx, uid) in [(0, 2), (1, 3)] {
+        let data: Value = client
+            .get(format!("{base}/beatmaps/{md5}?rx={rx}"))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_public(&data);
+        assert_eq!(data["beatmap"]["md5"], md5);
+        assert_eq!(data["scores"].as_array().unwrap().len(), 2);
+        let row = &data["scores"][0];
+        assert_eq!(row["user_id"], uid);
+        assert_eq!(row["rank"], 1);
+        assert_eq!(row["ranking_eligible"], true);
+        assert_eq!(row["has_replay"], false);
+    }
+    env.db.update_beatmap_status(&md5, 5).await.unwrap();
+    let local: Value = client
+        .get(format!("{base}/beatmaps/{md5}?rx=1&limit=1"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(local["scores"].as_array().unwrap().len(), 1);
+    assert_eq!(local["scores"][0]["ranking_eligible"], false);
+    for missing in ["bad", "00000000000000000000000000000000"] {
+        let r = client
+            .get(format!("{base}/beatmaps/{missing}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 404);
+        assert_eq!(
+            r.json::<Value>().await.unwrap()["error"],
+            "Beatmap not found"
+        );
+    }
+    assert_eq!(
+        client
+            .get(format!("{base}/beatmaps/{md5}?rx=1&mode=1"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        400
+    );
+}
+
+#[tokio::test]
+async fn community_avatar_lifecycle() {
+    use image::ImageFormat::{Jpeg, Png, WebP};
+    let env = spawn_test_server("avatars").await;
+    let client = reqwest::Client::new();
+    let base = &env.base_url;
+    let auth: Value = client
+        .post(format!("{base}/api/auth/register"))
+        .json(&serde_json::json!({
+            "username":"AvatarQA","password":"ExampleTest123","email":"avatar@example.org"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let bearer = auth["token"].as_str().unwrap();
+    let id = auth["user"]["id"].as_i64().unwrap();
+    let url = format!("{base}/api/users/me/avatar");
+    let view = format!("{base}/a/{id}");
+    assert_eq!(client.post(&url).send().await.unwrap().status(), 401);
+    assert_eq!(client.delete(&url).send().await.unwrap().status(), 401);
+    for fmt in [Png, Jpeg, WebP] {
+        let mut buf = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(2, 2)
+            .write_to(&mut buf, fmt)
+            .unwrap();
+        let bytes = buf.into_inner();
+        let post = client.post(&url).bearer_auth(bearer);
+        let post = if fmt == Jpeg {
+            let mut body=b"--qa\r\nContent-Disposition: form-data; name=\"avatar\"; filename=\"a.png\"\r\nContent-Type: image/png\r\n\r\n".to_vec();
+            body.extend(&bytes);
+            body.extend(b"\r\n--qa--\r\n");
+            post.header("content-type", "multipart/form-data; boundary=qa")
+                .body(body)
+        } else {
+            post.body(bytes.clone())
+        };
+        let response = post.send().await.unwrap();
+        assert_eq!(response.status(), 200);
+        assert!(response.json::<Value>().await.unwrap()["avatar_url"]
+            .as_str()
+            .unwrap()
+            .starts_with(&format!("/a/{id}?v=")));
+        for req in [
+            client.get(&view),
+            client
+                .get(format!("{base}/{id}"))
+                .header("host", "a.example.org"),
+        ] {
+            let res = req.send().await.unwrap();
+            assert_eq!(res.status(), 200);
+            assert_eq!(res.headers()["content-type"], fmt.to_mime_type());
+            assert_eq!(res.headers()["x-content-type-options"], "nosniff");
+            assert_eq!(
+                res.headers()["cache-control"],
+                "public, max-age=60, must-revalidate"
+            );
+            assert_eq!(res.bytes().await.unwrap(), bytes);
+        }
+    }
+    for (body, code) in [
+        (b"<svg/>".to_vec(), 400),
+        (b"\x89PNG\r\n\x1a\njunk".to_vec(), 400),
+        (vec![0u8; 2 * 1024 * 1024 + 1], 413),
+    ] {
+        let res = client
+            .post(&url)
+            .bearer_auth(bearer)
+            .header("content-type", "image/png")
+            .body(body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), code);
+        assert!(res.json::<Value>().await.unwrap()["error"].is_string());
+    }
+    for bad in ["0", "-1", "%2E%2E%2Ftest.db", "abc"] {
+        assert_eq!(
+            client
+                .get(format!("{base}/a/{bad}"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            400
+        );
+    }
+    assert_eq!(
+        client.get(&view).send().await.unwrap().headers()["content-type"],
+        "image/webp"
+    );
+    assert_eq!(
+        client
+            .delete(&url)
+            .bearer_auth(bearer)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert_eq!(
+        client.get(&view).send().await.unwrap().headers()["content-type"],
+        "image/svg+xml"
+    );
+}
