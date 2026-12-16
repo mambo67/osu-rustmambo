@@ -1,3 +1,5 @@
+# Adjust User, the token path, and ExecStart if cloudflared is installed
+# outside /usr/local/bin before enabling this unit.
 [Unit]
 Description=Cloudflare Tunnel for osu!RustMambo
 After=network-online.target osu-rustmambo.service

@@ -1,3 +1,6 @@
+# Install the release package at /opt/osu-rustmambo and replace YOUR_USER
+# before enabling this unit. The binary sits at the package root, not under
+# target/release.
 [Unit]
 Description=osu!RustMambo All-in-One osu!stable Server
 After=network.target
@@ -6,7 +9,7 @@ After=network.target
 Type=simple
 User=YOUR_USER
 WorkingDirectory=/opt/osu-rustmambo
-ExecStart=/opt/osu-rustmambo/target/release/osu-aio-server
+ExecStart=/opt/osu-rustmambo/osu-aio-server
 Restart=on-failure
 RestartSec=3
 Environment=RUST_LOG=osu_aio_server=info,osu_aio_core=info

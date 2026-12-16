@@ -147,11 +147,126 @@ For an actual release, keep a verified database backup and stage the tested comp
 - Run `npm test` and `npm run test:integration` inside `frontend/` (recursive privacy key checks, profile/RX ruleset switching, and API contract tests).
 - See `deploy/*.service` for `systemd` unit templates.
 
+## Continuous Integration
+
+The `.github/workflows/ci.yml` workflow is configured to run on pushes to `main`, pull requests targeting `main`, and manual dispatches. It uses GitHub-hosted Ubuntu runners and `contents: read` permissions only.
+
+- **Frontend job:** installs with `npm ci`, runs `npm test`, type-checks with `npx tsc --noEmit -p tsconfig.json`, builds `frontend/dist`, and uploads the result for `rust-embed`.
+- **Rust job:** downloads the frontend artifact, verifies version consistency, runs `cargo fmt --all --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo test --workspace --locked`, and `cargo build --release --locked --bin osu-aio-server`.
+- The Rust job then runs the frontend integration suite with `scripts/ci-integration.sh`, which starts a **temporary** server on loopback with a temporary database and config, and stops only the process it created.
+
+CI does not use production secrets, the production VPS, or the production database. The workflow results should be checked in the GitHub Actions run; a local pass does not by itself prove the hosted workflow passed.
+
+### Local Development Checks
+
+Run the same high-level checks locally before opening a pull request:
+
+```bash
+cargo fmt --all --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
+cargo build --release --locked --bin osu-aio-server
+
+cd frontend
+npm ci
+npm test
+npx tsc --noEmit -p tsconfig.json
+npm run build
+```
+
+Build the frontend before a Rust release build because `rust-embed` reads `frontend/dist` during compilation. If the Cargo cache contains an older server build, `cargo clean -p osu-aio-server` forces the embedded assets to be refreshed.
+
+## Integration Testing
+
+`frontend/tests/integration/api.integration.ts` covers dashboard loading, legacy HTML fallback handling, profiles in all four modes, Vanilla/RX leaderboard isolation, registration/login/logout, session errors, staff authorization, privacy keys, API 404 handling, and SPA fallback.
+
+The production endpoint is **not** used by the automated test. The compatibility test runs against an in-process legacy fixture, and the main API test runs against `SANDBOX_API_BASE`.
+
+```bash
+SERVER_BIN=target/release/osu-aio-server scripts/ci-integration.sh
+```
+
+`scripts/ci-integration.sh` creates its own temporary directory, SQLite database, and `config.toml`, waits for `/api/health` instead of sleeping, and fails if any test is skipped or fails. It can also be run manually against a sandbox server:
+
+```bash
+cd frontend
+SANDBOX_API_BASE=http://127.0.0.1:18080 npm run test:integration
+```
+
+## Release Process
+
+Release tags must use `vX.Y.Z` or a prerelease form such as `vX.Y.Z-rc.1`. Before a tag is pushed, the workspace version in `Cargo.toml`, the locked workspace versions in `Cargo.lock`, `frontend/package.json`, and `frontend/package-lock.json` must all match:
+
+```bash
+bash scripts/check-version-consistency.sh v0.1.1
+```
+
+The `.github/workflows/release.yml` workflow:
+
+1. Resolves the requested tag, validates its format, and supports both annotated and lightweight tags.
+2. Checks out the tag itself, verifies `HEAD` is the tag's commit, and checks version consistency before building.
+3. Builds on **Ubuntu 22.04** with the resolved commit SHA embedded through `OSU_GIT_COMMIT`.
+4. Verifies `--version`, the embedded commit, `file`, `readelf --version-info`, the maximum required GLIBC symbol, a temporary migration, `/api/health`, SPA assets, API 404 fallback, and SPA fallback.
+5. Verifies the packaged archive on **Ubuntu 24.04** before publishing.
+6. Rechecks that the tag still points to the verified commit, verifies checksums again, and only then publishes the GitHub Release.
+7. Refuses to overwrite an existing release unless a manual dispatch explicitly sets `overwrite=true`.
+
+### Manual Release Dispatch
+
+Use an existing tag; the workflow does not create tags. Manual dispatch requires a tag that includes the release verification scripts (`v0.1.2` onward; earlier tags `v0.1.0` and `v0.1.1` predate them):
+
+```bash
+gh workflow run release.yml -f tag=v0.1.2
+```
+
+To intentionally replace an existing release, add `-f overwrite=true`. Leave it unset for a normal release. The workflow re-checks the tag and commit immediately before publishing.
+
+## Supported Linux / GLIBC Compatibility
+
+Release binaries are built on Ubuntu 22.04 and are expected to require GLIBC 2.35 at most, which covers Ubuntu 22.04, Ubuntu 24.04 (GLIBC 2.39), and Debian 12. The release workflow fails if the maximum required `GLIBC_*` symbol exceeds 2.35 and then verifies the packaged binary again on Ubuntu 24.04.
+
+Do not switch release builds back to `ubuntu-latest` without new compatibility evidence, because older releases built there required GLIBC 2.43 and could not run on Ubuntu 24.04.
+
+## Artifact Checksum Verification
+
+Each release archive contains a `SHA256SUMS` file for its files, and the `.tar.gz` has its own outer `SHA256SUMS` in the release assets:
+
+Download both the `.tar.gz` and the release `SHA256SUMS` asset, then verify the archive before extracting it:
+
+```bash
+sha256sum -c SHA256SUMS
+tar -xzf osu-rustmambo-v0.1.1-linux-x86_64.tar.gz
+cd osu-rustmambo-v0.1.1-linux-x86_64
+sha256sum -c SHA256SUMS
+./osu-aio-server --version
+```
+
+Also compare the archive digest shown in the release notes with the downloaded file.
+
+## Release Package Contents
+
+The Linux release archive contains:
+
+- `osu-aio-server`
+- `config.example.toml`
+- `README.md`
+- `LICENSE`
+- `SHA256SUMS`
+- `scripts/backup.sh`
+- `scripts/restore.sh`
+- `scripts/healthcheck.sh`
+- `deploy/osu-rustmambo.service`
+- `deploy/cloudflared-osu-rustmambo.service`
+
+Production-only files such as `config.toml`, `.env`, tokens, databases, `data/`, `backups/`, `rollback/`, logs, `node_modules/`, and `.git/` are deliberately excluded.
+
+The bundled systemd templates assume the extracted package is installed at `/opt/osu-rustmambo` with the binary at `/opt/osu-rustmambo/osu-aio-server`. Adjust `WorkingDirectory`, `ExecStart`, and `User` if you install it elsewhere; the release package does not include a real `config.toml`.
+
 ## Next Milestones
 
 - Multiplayer lobbies (`Match` packets) and Spectator streaming
 - Discord Webhook score notifications
-- Automated CI/CD release builds and Docker packaging
+- Docker packaging and a documented container deployment path
 
 ---
 

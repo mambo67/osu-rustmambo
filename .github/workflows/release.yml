@@ -7,35 +7,124 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Tag name to build and publish"
+        description: "Existing release tag to build and publish (for example v0.1.1)"
         required: true
-        default: "v0.1.1"
+        type: string
+      overwrite:
+        description: "Overwrite an existing GitHub Release for this tag"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
 
 jobs:
-  build:
-    name: Build & Test on Ubuntu 22.04 (GLIBC 2.35)
+  prepare:
+    name: Resolve and verify release tag
     runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      tag: ${{ steps.resolve.outputs.tag }}
+      version: ${{ steps.resolve.outputs.version }}
+      sha: ${{ steps.resolve.outputs.sha }}
+      prerelease: ${{ steps.resolve.outputs.prerelease }}
+      tag_type: ${{ steps.resolve.outputs.tag_type }}
 
     steps:
-      - name: Checkout repository
+      - name: Checkout repository and tags
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
       - name: Resolve release tag
-        id: meta
+        id: resolve
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          REQUESTED_TAG: ${{ inputs.tag }}
         run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            TAG="${{ inputs.tag }}"
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            TAG="$REQUESTED_TAG"
           else
-            TAG="${GITHUB_REF_NAME}"
+            TAG="$REF_NAME"
           fi
-          PREV_TAG=$(git describe --tags --abbrev=0 "${TAG}^" 2>/dev/null || true)
-          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
-          echo "prev_tag=${PREV_TAG}" >> "$GITHUB_OUTPUT"
+          bash scripts/resolve-release-tag.sh "$TAG"
+
+      - name: Checkout resolved tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.resolve.outputs.tag }}
+          fetch-depth: 0
+
+      - name: Setup Rust for version metadata
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Verify checkout and version consistency
+        env:
+          TAG: ${{ steps.resolve.outputs.tag }}
+          EXPECTED_SHA: ${{ steps.resolve.outputs.sha }}
+          EXPECTED_VERSION: ${{ steps.resolve.outputs.version }}
+        run: |
+          set -euo pipefail
+          ACTUAL_SHA="$(git rev-parse HEAD)"
+          TAG_SHA="$(git rev-parse "refs/tags/${TAG}^{commit}")"
+          [ "$ACTUAL_SHA" = "$EXPECTED_SHA" ] || {
+            echo "::error::Checked-out HEAD $ACTUAL_SHA does not match tag $TAG ($EXPECTED_SHA)"
+            exit 1
+          }
+          [ "$TAG_SHA" = "$EXPECTED_SHA" ] || {
+            echo "::error::Tag $TAG now points to $TAG_SHA, expected $EXPECTED_SHA"
+            exit 1
+          }
+          bash scripts/check-version-consistency.sh "$TAG"
+          [ "$EXPECTED_VERSION" = "${TAG#v}" ] || {
+            echo "::error::Resolved version $EXPECTED_VERSION does not match tag $TAG"
+            exit 1
+          }
+
+  build:
+    name: Build and verify on Ubuntu 22.04 (GLIBC 2.35)
+    needs: prepare
+    runs-on: ubuntu-22.04
+    timeout-minutes: 75
+    permissions:
+      contents: read
+    outputs:
+      tar_name: ${{ steps.package.outputs.tar_name }}
+      tar_sha: ${{ steps.package.outputs.tar_sha }}
+      max_glibc: ${{ steps.glibc.outputs.max_glibc }}
+
+    steps:
+      - name: Checkout resolved tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.tag }}
+          fetch-depth: 0
+
+      - name: Verify checked-out tag is still the resolved commit
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+          EXPECTED_SHA: ${{ needs.prepare.outputs.sha }}
+        run: |
+          set -euo pipefail
+          ACTUAL_SHA="$(git rev-parse HEAD)"
+          TAG_SHA="$(git rev-parse "refs/tags/${TAG}^{commit}")"
+          [ "$ACTUAL_SHA" = "$EXPECTED_SHA" ] || {
+            echo "::error::Checked-out HEAD $ACTUAL_SHA does not match resolved tag commit $EXPECTED_SHA"
+            exit 1
+          }
+          [ "$TAG_SHA" = "$EXPECTED_SHA" ] || {
+            echo "::error::Tag $TAG moved after preparation (now $TAG_SHA)"
+            exit 1
+          }
 
       - name: Setup Node.js 22
         uses: actions/setup-node@v4
@@ -44,12 +133,12 @@ jobs:
           cache: npm
           cache-dependency-path: frontend/package-lock.json
 
-      - name: Test & build frontend
+      - name: Test and build frontend
         working-directory: frontend
         run: |
           npm ci
           npm test
-          npx tsc --noEmit
+          npx tsc --noEmit -p tsconfig.json
           npm run build
 
       - name: Setup Rust toolchain
@@ -59,66 +148,357 @@ jobs:
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target"
+          shared-key: release-rust
 
-      - name: Run Rust checks & tests
-        run: |
-          cargo fmt --check
-          cargo clippy --all-targets -- -D warnings
-          cargo test --workspace
+      # rust-embed reads frontend/dist during compilation. Force a fresh
+      # server compilation so cached artifacts cannot retain old assets.
+      - name: Invalidate cached server build artifacts
+        run: cargo clean -p osu-aio-server
 
-      - name: Build release binary & check GLIBC floor
-        id: glibc
+      - name: Verify version consistency
         env:
-          OSU_GIT_COMMIT: ${{ github.sha }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: bash scripts/check-version-consistency.sh "$TAG"
+
+      - name: Check Rust formatting
+        run: cargo fmt --all --check
+
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Run Rust tests
+        run: cargo test --workspace --locked
+
+      - name: Build release binary
+        env:
+          OSU_GIT_COMMIT: ${{ needs.prepare.outputs.sha }}
+        run: cargo build --release --locked --bin osu-aio-server
+
+      - name: Verify binary version metadata
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          SHA: ${{ needs.prepare.outputs.sha }}
         run: |
-          cargo build --release --locked --bin osu-aio-server
-          ./target/release/osu-aio-server --version
-          MAX_GLIBC=$(objdump -T target/release/osu-aio-server | grep -oE 'GLIBC_[0-9]+\.[0-9]+' | sort -Vu | tail -n 1 || echo "unknown")
-          echo "Max required GLIBC symbol: ${MAX_GLIBC}"
-          echo "max_glibc=${MAX_GLIBC}" >> "$GITHUB_OUTPUT"
+          set -euo pipefail
+          OUTPUT="$(./target/release/osu-aio-server --version)"
+          echo "$OUTPUT"
+          grep -Fq " $VERSION " <<<"$OUTPUT" || {
+            echo "::error::Binary --version does not contain version $VERSION"
+            exit 1
+          }
+          grep -Fq "($SHA)" <<<"$OUTPUT" || {
+            echo "::error::Binary --version does not contain commit $SHA"
+            exit 1
+          }
+
+      - name: Inspect binary and GLIBC requirements
+        id: glibc
+        run: |
+          set -euo pipefail
+          BIN=target/release/osu-aio-server
+          file "$BIN"
+          readelf --version-info "$BIN" > readelf-version-info.txt
+          MAX_GLIBC="$(grep -oE 'GLIBC_[0-9]+\.[0-9]+' readelf-version-info.txt | sort -Vu | tail -n1 || true)"
+          echo "Max required GLIBC symbol: ${MAX_GLIBC:-unknown}"
+          [ -n "$MAX_GLIBC" ] || {
+            echo "::error::Could not determine GLIBC requirement from readelf"
+            exit 1
+          }
+          python3 - "$MAX_GLIBC" <<'PY'
+          import re
+          import sys
+
+          match = re.fullmatch(r"GLIBC_(\d+)\.(\d+)", sys.argv[1])
+          if not match:
+              raise SystemExit(f"Unexpected GLIBC symbol: {sys.argv[1]}")
+          required = (int(match.group(1)), int(match.group(2)))
+          if required > (2, 35):
+              raise SystemExit(f"GLIBC {sys.argv[1]} exceeds the allowed 2.35 floor")
+          PY
+          echo "max_glibc=$MAX_GLIBC" >> "$GITHUB_OUTPUT"
+
+      - name: Smoke-test release binary and embedded frontend
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          SHA: ${{ needs.prepare.outputs.sha }}
+          FRONTEND_DIST: frontend/dist
+        run: bash scripts/smoke-release.sh target/release/osu-aio-server "$VERSION" "$SHA"
+
+      - name: Run integration tests against temporary release server
+        env:
+          SERVER_BIN: target/release/osu-aio-server
+        run: bash scripts/ci-integration.sh
 
       - name: Package release archive
+        id: package
         env:
-          TAG: ${{ steps.meta.outputs.tag }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          SHA: ${{ needs.prepare.outputs.sha }}
+          MAX_GLIBC: ${{ steps.glibc.outputs.max_glibc }}
         run: |
+          set -euo pipefail
           PKG_ROOT="osu-rustmambo-${TAG}-linux-x86_64"
           TAR_NAME="${PKG_ROOT}.tar.gz"
           rm -rf dist-release "$PKG_ROOT"
           mkdir -p dist-release "$PKG_ROOT"
 
           install -m 755 target/release/osu-aio-server "$PKG_ROOT/osu-aio-server"
-          install -m 644 config.example.toml "$PKG_ROOT/config.example.toml"
-          install -m 644 README.md "$PKG_ROOT/README.md"
-          install -m 644 LICENSE "$PKG_ROOT/LICENSE"
+          install -m 644 config.example.toml README.md LICENSE "$PKG_ROOT/"
+          install -D -m 755 scripts/backup.sh "$PKG_ROOT/scripts/backup.sh"
+          install -D -m 755 scripts/restore.sh "$PKG_ROOT/scripts/restore.sh"
+          install -D -m 755 scripts/healthcheck.sh "$PKG_ROOT/scripts/healthcheck.sh"
+          install -D -m 644 deploy/osu-rustmambo.service "$PKG_ROOT/deploy/osu-rustmambo.service"
+          install -D -m 644 deploy/cloudflared-osu-rustmambo.service "$PKG_ROOT/deploy/cloudflared-osu-rustmambo.service"
+
+          if find "$PKG_ROOT" \( \
+            -name 'config.toml' -o \
+            -name '.env' -o \
+            -name '*.token' -o \
+            -name '*.db' -o \
+            -name '*.db-wal' -o \
+            -name '*.db-shm' -o \
+            -name '*.log' \
+          \) -print -quit | grep -q .; then
+            echo "::error::Release package contains a forbidden private/runtime file"
+            exit 1
+          fi
+          for forbidden in data backups rollback node_modules .git; do
+            [ ! -e "$PKG_ROOT/$forbidden" ] || {
+              echo "::error::Release package contains forbidden path: $forbidden"
+              exit 1
+            }
+          done
 
           (
             cd "$PKG_ROOT"
-            sha256sum osu-aio-server config.example.toml README.md LICENSE > SHA256SUMS
-            chmod 644 SHA256SUMS
+            find . -type f ! -name SHA256SUMS -print0 \
+              | sort -z \
+              | xargs -0 sha256sum > SHA256SUMS
+            sha256sum -c SHA256SUMS
           )
 
           tar -czf "dist-release/${TAR_NAME}" "$PKG_ROOT"
           (
             cd dist-release
             sha256sum "${TAR_NAME}" > SHA256SUMS
+            sha256sum -c SHA256SUMS
           )
-          rm -rf "$PKG_ROOT"
+          TAR_SHA="$(awk '{print $1}' "dist-release/SHA256SUMS")"
 
-          TAR_SHA=$(awk '{print $1}' dist-release/SHA256SUMS)
-          echo "tar_name=${TAR_NAME}" >> "$GITHUB_ENV"
-          echo "tar_sha=${TAR_SHA}" >> "$GITHUB_ENV"
+          CHECK_DIR="$(mktemp -d)"
+          tar -xzf "dist-release/${TAR_NAME}" -C "$CHECK_DIR"
+          (
+            cd "$CHECK_DIR/$PKG_ROOT"
+            sha256sum -c SHA256SUMS
+          )
+          rm -rf "$CHECK_DIR"
+
+          jq -n \
+            --arg tag "$TAG" \
+            --arg version "$VERSION" \
+            --arg sha "$SHA" \
+            --arg glibc "$MAX_GLIBC" \
+            --arg tar_name "$TAR_NAME" \
+            --arg tar_sha "$TAR_SHA" \
+            '{tag:$tag,version:$version,commit:$sha,max_glibc:$glibc,tar_name:$tar_name,tar_sha256:$tar_sha}' \
+            > dist-release/release-metadata.json
+
+          echo "tar_name=$TAR_NAME" >> "$GITHUB_OUTPUT"
+          echo "tar_sha=$TAR_SHA" >> "$GITHUB_OUTPUT"
+          echo "Release package: $TAR_NAME ($TAR_SHA)"
+
+      - name: Upload release bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-bundle
+          path: dist-release/
+          if-no-files-found: error
+          retention-days: 7
+
+  verify-ubuntu-24-04:
+    name: Verify package on Ubuntu 24.04 (GLIBC 2.39)
+    needs: [prepare, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout resolved tag for verification scripts
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.tag }}
+          fetch-depth: 0
+
+      - name: Download release bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: release-bundle
+          path: dist-release
+
+      - name: Verify package checksums and contents
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          SHA: ${{ needs.prepare.outputs.sha }}
+        run: |
+          set -euo pipefail
+          cd dist-release
+          sha256sum -c SHA256SUMS
+          TAR_FILE="$(ls osu-rustmambo-*-linux-x86_64.tar.gz)"
+          mkdir -p extracted
+          tar -xzf "$TAR_FILE" -C extracted
+          PKG_ROOT="$(find extracted -mindepth 1 -maxdepth 1 -type d -name 'osu-rustmambo-*' -print -quit)"
+          [ -n "$PKG_ROOT" ] || { echo "::error::Extracted package root not found"; exit 1; }
+          (
+            cd "$PKG_ROOT"
+            sha256sum -c SHA256SUMS
+            for required in \
+              osu-aio-server \
+              config.example.toml \
+              README.md \
+              LICENSE \
+              SHA256SUMS \
+              scripts/backup.sh \
+              scripts/restore.sh \
+              scripts/healthcheck.sh \
+              deploy/osu-rustmambo.service \
+              deploy/cloudflared-osu-rustmambo.service; do
+              [ -f "$required" ] || { echo "::error::Missing package file: $required"; exit 1; }
+            done
+          )
+
+          BIN="$(cd "$(dirname "$PKG_ROOT/osu-aio-server")" && pwd)/osu-aio-server"
+          file "$BIN"
+          readelf --version-info "$BIN" > readelf-version-info.txt
+          MAX_GLIBC="$(grep -oE 'GLIBC_[0-9]+\.[0-9]+' readelf-version-info.txt | sort -Vu | tail -n1 || true)"
+          echo "Max required GLIBC symbol: ${MAX_GLIBC:-unknown}"
+          python3 - "$MAX_GLIBC" <<'PY'
+          import re
+          import sys
+
+          match = re.fullmatch(r"GLIBC_(\d+)\.(\d+)", sys.argv[1])
+          if not match:
+              raise SystemExit(f"Unexpected GLIBC symbol: {sys.argv[1]}")
+          required = (int(match.group(1)), int(match.group(2)))
+          if required > (2, 39):
+              raise SystemExit(f"GLIBC {sys.argv[1]} is not supported on Ubuntu 24.04")
+          PY
+
+          OUTPUT="$("$BIN" --version)"
+          echo "$OUTPUT"
+          grep -Fq " $VERSION " <<<"$OUTPUT" || { echo "::error::Version mismatch"; exit 1; }
+          grep -Fq "($SHA)" <<<"$OUTPUT" || { echo "::error::Commit mismatch"; exit 1; }
+
+          MIGRATE_DIR="$(mktemp -d)"
+          (cd "$MIGRATE_DIR" && "$BIN" --migrate-only)
+          python3 - "$MIGRATE_DIR/data/osu_aio.db" <<'PY'
+          import sqlite3
+          import sys
+
+          db = sqlite3.connect(sys.argv[1])
+          integrity = db.execute("PRAGMA integrity_check").fetchone()[0]
+          if integrity != "ok":
+              raise SystemExit(f"SQLite integrity check failed: {integrity}")
+          db.close()
+          PY
+          rm -rf "$MIGRATE_DIR"
+
+          # The verification job checks out the tag without a built frontend, so
+          # the smoke test verifies the embedded assets are served without the
+          # source/dist hash comparison that the build job already performed.
+          bash "$GITHUB_WORKSPACE/scripts/smoke-release.sh" "$BIN" "$VERSION" "$SHA"
+
+  publish:
+    name: Publish GitHub Release
+    needs: [prepare, build, verify-ubuntu-24-04]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout resolved tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.tag }}
+          fetch-depth: 0
+
+      - name: Re-verify tag has not moved
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+          EXPECTED_SHA: ${{ needs.prepare.outputs.sha }}
+        run: |
+          set -euo pipefail
+          ACTUAL_SHA="$(git rev-parse HEAD)"
+          TAG_SHA="$(git rev-parse "refs/tags/${TAG}^{commit}")"
+          [ "$ACTUAL_SHA" = "$EXPECTED_SHA" ] || {
+            echo "::error::Checked-out HEAD $ACTUAL_SHA does not match expected $EXPECTED_SHA"
+            exit 1
+          }
+          [ "$TAG_SHA" = "$EXPECTED_SHA" ] || {
+            echo "::error::Tag $TAG moved to $TAG_SHA after verification"
+            exit 1
+          }
+
+      - name: Download verified release bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: release-bundle
+          path: dist-release
+
+      - name: Verify artifact before publishing
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          SHA: ${{ needs.prepare.outputs.sha }}
+        run: |
+          set -euo pipefail
+          cd dist-release
+          sha256sum -c SHA256SUMS
+          TAR_FILE="$(ls osu-rustmambo-*-linux-x86_64.tar.gz)"
+          TAR_SHA="$(awk '{print $1}' SHA256SUMS)"
+          [ "$TAR_SHA" = "${{ needs.build.outputs.tar_sha }}" ] || {
+            echo "::error::Tar SHA256 differs from the build job output"
+            exit 1
+          }
+          jq -e --arg tag "$TAG" --arg version "$VERSION" --arg sha "$SHA" \
+            '.tag == $tag and .version == $version and .commit == $sha' \
+            release-metadata.json >/dev/null
+
+      - name: Check existing release overwrite policy
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          OVERWRITE: ${{ inputs.overwrite }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            if [ "${OVERWRITE:-false}" != "true" ]; then
+              echo "::error::Release $TAG already exists. Re-run workflow_dispatch with overwrite=true to replace it intentionally."
+              exit 1
+            fi
+            echo "Existing release $TAG will be updated because overwrite=true."
+          fi
 
       - name: Generate release notes
         env:
-          TAG: ${{ steps.meta.outputs.tag }}
-          PREV_TAG: ${{ steps.meta.outputs.prev_tag }}
-          MAX_GLIBC: ${{ steps.glibc.outputs.max_glibc }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          SHA: ${{ needs.prepare.outputs.sha }}
+          MAX_GLIBC: ${{ needs.build.outputs.max_glibc }}
+          TAR_NAME: ${{ needs.build.outputs.tar_name }}
+          TAR_SHA: ${{ needs.build.outputs.tar_sha }}
         run: |
-          TAG_NOTES=$(git tag -l --format='%(contents)' "$TAG" || true)
+          set -euo pipefail
+          TAG_NOTES="$(git tag -l --format='%(contents)' "$TAG" || true)"
+          PREV_TAG="$(git describe --tags --abbrev=0 "${TAG}^" 2>/dev/null || true)"
+          COMMITS=""
           if [ -n "$PREV_TAG" ]; then
-            COMMITS=$(git log --no-merges --pretty=format:"- %s (\`%h\`)" "${PREV_TAG}..HEAD" || true)
-          else
-            COMMITS=""
+            COMMITS="$(git log --no-merges --pretty=format:'- %s (`%h`)' "${PREV_TAG}..${TAG}" || true)"
           fi
 
           {
@@ -133,90 +513,45 @@ jobs:
               echo "$COMMITS"
               echo ""
             fi
-            echo "## Linux Compatibility & Verification"
+            echo "## Build Metadata"
+            echo "- **Version:** \`${VERSION}\`"
+            echo "- **Commit:** \`${SHA}\`"
             echo "- **Build Runner:** \`ubuntu-22.04\`"
-            echo "- **Max Required GLIBC:** \`${MAX_GLIBC}\` (compatible with Ubuntu 22.04, Ubuntu 24.04+, and Debian 12+)"
-            echo "- **Verified On:** \`ubuntu-24.04\` (\`--version\` read-only check and \`--migrate-only\` SQLite initialization)"
+            echo "- **Max Required GLIBC:** \`${MAX_GLIBC}\`"
+            echo "- **Ubuntu 24.04 Verification:** passed in the workflow before publish"
             echo ""
             echo "## Prebuilt Artifact (\`linux-x86_64\`)"
-            echo "- \`${tar_name}\` — SHA256: \`${tar_sha}\`"
+            echo "- \`${TAR_NAME}\`"
+            echo "- SHA256: \`${TAR_SHA}\`"
+            echo ""
+            echo "See the attached \`SHA256SUMS\` and the release archive for installation files."
           } > dist-release/NOTES.md
 
-      - name: Upload release bundle artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: release-bundle
-          path: dist-release/
-          retention-days: 7
-
-  verify-ubuntu-24-04:
-    name: Verify Binary on Ubuntu 24.04 (GLIBC 2.39)
-    needs: build
-    runs-on: ubuntu-24.04
-
-    steps:
-      - name: Download release bundle
-        uses: actions/download-artifact@v4
-        with:
-          name: release-bundle
-          path: dist-release
-
-      - name: Extract and test binary on Ubuntu 24.04
-        run: |
-          cd dist-release
-          sha256sum -c SHA256SUMS
-          TAR_FILE=$(ls osu-rustmambo-*-linux-x86_64.tar.gz)
-          mkdir -p extracted
-          tar -xzf "$TAR_FILE" -C extracted
-          cd extracted/osu-rustmambo-*-linux-x86_64
-          sha256sum -c SHA256SUMS
-
-          # 1. --version must work on GLIBC 2.39 and stay strictly read-only.
-          ./osu-aio-server --version
-          test ! -e data
-
-          # 2. --migrate-only must initialize SQLite and run all embedded migrations cleanly.
-          ./osu-aio-server --migrate-only
-          test -f data/osu_aio.db
-          echo "Ubuntu 24.04 compatibility verification PASSED."
-
-  publish:
-    name: Publish GitHub Release
-    needs: [build, verify-ubuntu-24-04]
-    runs-on: ubuntu-24.04
-
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Download release bundle
-        uses: actions/download-artifact@v4
-        with:
-          name: release-bundle
-          path: dist-release
-
-      - name: Create or update GitHub Release
+      - name: Publish release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
+          OVERWRITE: ${{ inputs.overwrite }}
         run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            TAG="${{ inputs.tag }}"
-          else
-            TAG="${GITHUB_REF_NAME}"
-          fi
-          TAR_FILE=$(ls dist-release/osu-rustmambo-*-linux-x86_64.tar.gz)
+          set -euo pipefail
+          cd dist-release
+          TAR_FILE="$(ls osu-rustmambo-*-linux-x86_64.tar.gz)"
 
-          FLAG="--latest"
-          if [[ "$TAG" == *-* ]]; then
-            FLAG="--prerelease"
+          FLAGS=(--title "$TAG" --notes-file NOTES.md)
+          if [ "$PRERELEASE" = "true" ]; then
+            FLAGS+=(--prerelease)
+          else
+            FLAGS+=(--latest)
           fi
 
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" "$TAR_FILE" dist-release/SHA256SUMS --clobber
-            gh release edit "$TAG" --title "$TAG" --notes-file dist-release/NOTES.md
+            [ "${OVERWRITE:-false}" = "true" ] || {
+              echo "::error::Refusing to overwrite existing release $TAG"
+              exit 1
+            }
+            gh release upload "$TAG" "$TAR_FILE" SHA256SUMS --clobber
+            gh release edit "$TAG" "${FLAGS[@]}"
           else
-            gh release create "$TAG" "$TAR_FILE" dist-release/SHA256SUMS \
-              --title "$TAG" \
-              --notes-file dist-release/NOTES.md \
-              $FLAG
+            gh release create "$TAG" "$TAR_FILE" SHA256SUMS "${FLAGS[@]}" --verify-tag
           fi
