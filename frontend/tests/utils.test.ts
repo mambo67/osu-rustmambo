@@ -109,6 +109,8 @@ test("formats osu!stable mod bitmasks and verification tiers accurately", () => 
   assert.match(getVerificationMeta("cursor_simulated").title, /RX leaderboard/);
   assert.doesNotMatch(getVerificationMeta("cursor_simulated").title, /unranked/i);
   assert.equal(getVerificationMeta("structural_only").tone, "structural");
+  assert.match(getVerificationMeta("structural_only").title, /Beta/);
+  assert.match(getVerificationMeta("structural_only").title, /simulated_verified/);
   assert.equal(getVerificationMeta("unverified").tone, "unverified");
 });
 

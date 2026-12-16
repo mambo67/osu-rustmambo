@@ -599,4 +599,73 @@ mod tests {
         assert_eq!(country_code_to_id("US"), 225);
         assert_eq!(country_code_to_id("XX"), 244);
     }
+
+    #[test]
+    fn structural_only_never_counts_for_std_or_rx_but_counts_for_clean_subsidiary_beta() {
+        // `structural_only` must never be ranking-eligible in osu!standard
+        // (mode 0) under Vanilla, nor under the RX ruleset.
+        assert!(!is_score_ranking_eligible(0, 2, 0, "structural_only"));
+        assert!(!is_score_rx_ranking_eligible(0, 2, 0, "structural_only"));
+        assert!(!is_score_rx_ranking_eligible(
+            0,
+            2,
+            MOD_RELAX,
+            "structural_only"
+        ));
+        // RX still requires its own cursor simulation with Relax enabled.
+        assert!(is_score_rx_ranking_eligible(
+            0,
+            2,
+            MOD_RELAX,
+            "cursor_simulated"
+        ));
+        assert!(!is_score_ranking_eligible(
+            0,
+            2,
+            MOD_RELAX,
+            "cursor_simulated"
+        ));
+
+        for mode in 1..=3_i64 {
+            // Current Beta policy: a clean structural_only play in a
+            // subsidiary mode (Taiko/Catch/Mania) remains eligible.
+            assert!(
+                is_score_ranking_eligible(mode, 2, 0, "structural_only"),
+                "mode={mode} clean structural_only must stay Beta-eligible"
+            );
+            // No replay at all (`unverified`) or a non-structural tier that is
+            // not a full simulation for Vanilla must never count.
+            assert!(!is_score_ranking_eligible(mode, 2, 0, "unverified"));
+            assert!(!is_score_ranking_eligible(mode, 2, 0, "cursor_simulated"));
+            // Relax and every other unranked mod disqualify subsidiary modes.
+            assert!(!is_score_ranking_eligible(
+                mode,
+                2,
+                MOD_RELAX,
+                "structural_only"
+            ));
+            for bit in [1_i64 << 11, 1 << 13, 1 << 22, 1 << 23, 1 << 29] {
+                assert_ne!(UNRANKED_MODS_MASK & bit, 0, "bit {bit} must be unranked");
+                assert!(
+                    !is_score_ranking_eligible(mode, 2, bit, "structural_only"),
+                    "mode={mode} mods={bit} structural_only must be ineligible"
+                );
+            }
+            // Non-ranked map status never counts, regardless of tier.
+            assert!(!is_score_ranking_eligible(mode, 1, 0, "structural_only"));
+            // RX is osu!standard-only; subsidiary scores can never enter it.
+            assert!(!is_score_rx_ranking_eligible(
+                mode,
+                2,
+                MOD_RELAX,
+                "cursor_simulated"
+            ));
+            assert!(!is_score_rx_ranking_eligible(
+                mode,
+                2,
+                MOD_RELAX,
+                "structural_only"
+            ));
+        }
+    }
 }

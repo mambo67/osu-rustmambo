@@ -817,6 +817,8 @@ struct SliderSimOutcome {
 /// - Stack offsets (`stack_leniency`), ScoreV1 notelock overlaps, and sub-frame spinner RPM precision
 ///   are approximated with conservative tolerances (`hit_slack`, `+8.0px` stack allowance).
 /// - Non-osu!standard modes (`taiko`/`catch`/`mania`) and `Autopilot` return `StructuralOnly`.
+///   A non-standard beatmap diff submitted under a different mode is rejected here
+///   (raw LZMA frames carry no mode byte); osu!standard diffs may convert to any mode.
 /// - `Relax` omits player click edges (`keys == 0`), so it verifies cursor & slider-follow reachability only (`CursorSimulated`).
 pub fn simulate_replay_against_beatmap(
     verified: &VerifiedReplay,
@@ -834,6 +836,22 @@ pub fn simulate_replay_against_beatmap(
         || total_objects == 0
         || verified.frames.is_empty()
     {
+        // A non-standard-mode beatmap diff can only legitimately be played in
+        // its own mode. osu!standard diffs are the exception: they convert to
+        // every other mode. Anything else is a cross-mode submission (raw
+        // LZMA frames carry no mode byte to cross-check) and must not be
+        // accepted even as structural_only history.
+        let map_mode: u8 = match map.mode {
+            GameMode::Osu => 0,
+            GameMode::Taiko => 1,
+            GameMode::Catch => 2,
+            GameMode::Mania => 3,
+        };
+        if map_mode != 0 && map_mode != expected.mode {
+            return Err(ReplayError::SimulationMismatch(
+                "submitted mode does not match beatmap mode",
+            ));
+        }
         return Ok(ReplaySimulationResult {
             tier: ReplayVerificationTier::StructuralOnly,
             simulated_300: 0,
@@ -1679,5 +1697,124 @@ mod tests {
         ));
 
         let _ = std::fs::remove_file(&tmp_osu);
+    }
+
+    #[test]
+    fn osr_header_mode_byte_is_checked_for_subsidiary_modes() {
+        let frames =
+            "100|256|192|0,16|260|195|1,16|265|200|0,16|270|205|2,16|275|210|0,-12345|0|0|999";
+        let lzma = compress_frames(frames);
+        let osr_std_byte = build_osr(
+            "233f55099932d0696a3ef192041bc30d",
+            "SamplePlayer",
+            24,
+            500_000,
+            200,
+            &lzma,
+        );
+
+        // A Taiko (mode 1) submission carrying a standard-mode (0) `.osr`
+        // header must be rejected on the mode byte alone.
+        let mut taiko_meta = sample_meta();
+        taiko_meta.mode = 1;
+        assert!(matches!(
+            verify_replay_payload(&osr_std_byte, &taiko_meta),
+            Err(ReplayError::HeaderMismatch("mode"))
+        ));
+
+        // The same payload with the mode byte corrected to Taiko verifies.
+        let mut taiko_osr = osr_std_byte.clone();
+        taiko_osr[0] = 1;
+        let verified = verify_replay_payload(&taiko_osr, &taiko_meta).unwrap();
+        assert!(verified.had_osr_header);
+
+        // ...but a Catch (mode 2) header submitted as Taiko must not pass,
+        // and neither must a Mania (3) header submitted as standard (0).
+        let mut catch_osr = osr_std_byte.clone();
+        catch_osr[0] = 2;
+        assert!(matches!(
+            verify_replay_payload(&catch_osr, &taiko_meta),
+            Err(ReplayError::HeaderMismatch("mode"))
+        ));
+        let mut mania_osr = osr_std_byte;
+        mania_osr[0] = 3;
+        assert!(matches!(
+            verify_replay_payload(&mania_osr, &sample_meta()),
+            Err(ReplayError::HeaderMismatch("mode"))
+        ));
+    }
+
+    #[test]
+    fn simulate_rejects_nonstandard_map_submitted_under_wrong_mode() {
+        // Raw LZMA frames carry no mode byte, so the `.osu` difficulty mode is
+        // the remaining binding: a Taiko diff submitted as Catch/standard
+        // must be rejected instead of passing as structural_only.
+        let taiko_osu_path = std::env::temp_dir().join("osu_sim_taiko_crossmode.osu");
+        std::fs::write(
+            &taiko_osu_path,
+            "osu file format v14\n\n\
+             [General]\nMode: 1\n\n\
+             [Difficulty]\nHPDrainRate:5\nCircleSize:4\nOverallDifficulty:8\nApproachRate:9\nSliderMultiplier:1.4\nSliderTickRate:1\n\n\
+             [TimingPoints]\n0,500,4,1,0,100,1,0\n\n\
+             [HitObjects]\n\
+             256,192,1000,1,0,0:0:0:0:\n\
+             256,192,1500,1,0,0:0:0:0:\n\
+             256,192,2000,1,0,0:0:0:0:\n",
+        )
+        .unwrap();
+
+        let frames =
+            "100|256|192|0,16|260|195|5,16|265|200|0,16|270|205|0,16|275|210|0,-12345|0|0|999";
+        let raw_lzma = compress_frames(frames);
+        let base_meta = ExpectedReplayMeta {
+            beatmap_md5: "00112233445566778899aabbccddeeff",
+            username: "SamplePlayer",
+            mode: 1,
+            score: 30_000,
+            max_combo: 3,
+            count_300: 3,
+            count_100: 0,
+            count_50: 0,
+            count_geki: 0,
+            count_katu: 0,
+            count_miss: 0,
+            mods: 0,
+            passed: true,
+        };
+        let verified = verify_replay_payload(&raw_lzma, &base_meta).unwrap();
+
+        // Correct mode: Taiko diff as Taiko stays structural_only (Beta).
+        let sim =
+            simulate_replay_against_beatmap(&verified, &taiko_osu_path, &base_meta, 3).unwrap();
+        assert_eq!(sim.tier, ReplayVerificationTier::StructuralOnly);
+
+        // Wrong modes (Catch, then standard) are rejected outright.
+        for wrong_mode in [2_u8, 0_u8] {
+            let mut wrong_meta = base_meta.clone();
+            wrong_meta.mode = wrong_mode;
+            let v_wrong = verify_replay_payload(&raw_lzma, &wrong_meta).unwrap();
+            assert!(
+                matches!(
+                    simulate_replay_against_beatmap(&v_wrong, &taiko_osu_path, &wrong_meta, 3),
+                    Err(ReplayError::SimulationMismatch(
+                        "submitted mode does not match beatmap mode"
+                    ))
+                ),
+                "mode={wrong_mode} on a Taiko diff must be rejected"
+            );
+        }
+
+        // osu!standard diffs convert to subsidiary modes and stay structural.
+        let std_osu_path = std::env::temp_dir().join("osu_sim_std_convert.osu");
+        write_sample_osu_map(&std_osu_path);
+        let mut mania_meta = base_meta.clone();
+        mania_meta.mode = 3;
+        let v_convert = verify_replay_payload(&raw_lzma, &mania_meta).unwrap();
+        let sim_convert =
+            simulate_replay_against_beatmap(&v_convert, &std_osu_path, &mania_meta, 10).unwrap();
+        assert_eq!(sim_convert.tier, ReplayVerificationTier::StructuralOnly);
+
+        let _ = std::fs::remove_file(&taiko_osu_path);
+        let _ = std::fs::remove_file(&std_osu_path);
     }
 }
