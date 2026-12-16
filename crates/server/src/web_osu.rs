@@ -329,18 +329,38 @@ pub async fn submit_score(
     );
 
     let cached_map = beatmap_cache::ensure_beatmap(&state, &beatmap_md5).await;
-    let (beatmap_id, set_id, map_max_combo, mut leaderboard_ranked, mut awards_pp, osu_path) =
-        match cached_map {
-            Some((b, path)) => (
-                b.id,
-                b.set_id,
-                b.max_combo,
-                matches!(b.status, 2..=5),
-                matches!(b.status, 2 | 3),
-                path,
-            ),
-            None => (0, 0, 0, false, false, None),
-        };
+    let (
+        beatmap_id,
+        set_id,
+        map_max_combo,
+        beatmap_mode,
+        mut leaderboard_ranked,
+        mut awards_pp,
+        osu_path,
+    ) = match cached_map {
+        Some((b, path)) => (
+            b.id,
+            b.set_id,
+            b.max_combo,
+            b.mode,
+            matches!(b.status, 2..=5),
+            matches!(b.status, 2 | 3),
+            path,
+        ),
+        // Unknown beatmap (mode 0 = "unknown/convertible" here): the score is
+        // already ineligible because `leaderboard_ranked` stays false.
+        None => (0, 0, 0, 0, false, false, None),
+    };
+
+    if !beatmap_mode_permits_submission(beatmap_mode, mode) {
+        warn!(
+            username = %user.username,
+            beatmap_mode,
+            submitted_mode = mode,
+            "rejected score whose mode does not match the beatmap difficulty mode"
+        );
+        return (StatusCode::BAD_REQUEST, "error: no").into_response();
+    }
 
     if map_max_combo > 0 && max_combo > map_max_combo + 5 {
         warn!(
@@ -882,6 +902,18 @@ fn has_unranked_mods(mods: u32) -> bool {
     (mods & (MOD_RELAX | MOD_AUTOPILOT | MOD_TARGET | MOD_SCOREV2)) != 0
 }
 
+/// Whether a score submitted under `submitted_mode` may belong to a beatmap
+/// difficulty whose recorded (mirror) mode is `beatmap_mode`.
+///
+/// A Taiko/Catch/Mania difficulty can only be played in its own mode, while
+/// an osu!standard difficulty (`beatmap_mode == 0`, also the fallback when a
+/// mirror omits `mode_int`) converts to every mode. Raw LZMA replay frames
+/// carry no mode byte, so this check is what stops a subsidiary-mode score
+/// from being ranked on another mode's difficulty under `structural_only`.
+fn beatmap_mode_permits_submission(beatmap_mode: i64, submitted_mode: i64) -> bool {
+    beatmap_mode == 0 || beatmap_mode == submitted_mode
+}
+
 #[allow(clippy::too_many_arguments)]
 fn validate_score_sanity(
     beatmap_md5: &str,
@@ -985,5 +1017,23 @@ mod tests {
         assert!(has_unranked_mods(MOD_RELAX));
         assert!(has_unranked_mods(MOD_SCOREV2));
         assert!(!has_unranked_mods(8 | 16));
+    }
+
+    #[test]
+    fn submitted_mode_must_match_beatmap_difficulty_mode_except_std_converts() {
+        // osu!standard difficulties (mode 0) convert to every mode.
+        for submitted in 0..=3 {
+            assert!(beatmap_mode_permits_submission(0, submitted));
+        }
+        // Subsidiary difficulties only permit their own mode.
+        for beatmap_mode in 1..=3_i64 {
+            for submitted in 0..=3_i64 {
+                assert_eq!(
+                    beatmap_mode_permits_submission(beatmap_mode, submitted),
+                    beatmap_mode == submitted,
+                    "beatmap_mode={beatmap_mode} submitted={submitted}"
+                );
+            }
+        }
     }
 }

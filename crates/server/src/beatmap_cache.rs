@@ -4,7 +4,7 @@ use osu_aio_core::BeatmapRecord;
 use serde::Deserialize;
 use tracing::{debug, info, warn};
 
-use crate::state::AppState;
+use crate::state::{AppState, NegativeCacheKind};
 
 #[derive(Debug, Deserialize)]
 struct MirrorBeatmapSet {
@@ -55,6 +55,90 @@ struct MirrorBeatmapResponse {
 
 const MAX_MIRROR_JSON_BYTES: usize = 2 * 1024 * 1024; // 2 MiB
 const MAX_OSU_FILE_BYTES: usize = 5 * 1024 * 1024; // 5 MiB
+
+/// Outcome of querying every configured mirror for one resource.
+///
+/// The distinction matters for negative caching: `NotFound` means every
+/// mirror explicitly answered 404/410 (safe to cache for minutes), while
+/// `TransientError` covers network/timeout failures, 429, 5xx, and parse
+/// failures (cache only briefly, if at all).
+#[derive(Debug)]
+enum MirrorOutcome<T> {
+    Found(T),
+    NotFound,
+    TransientError,
+}
+
+/// Per-mirror vote tally used to aggregate a [`MirrorOutcome`].
+#[derive(Debug, Default)]
+struct OutcomeVotes {
+    attempts: usize,
+    not_found: usize,
+    transient: bool,
+}
+
+impl OutcomeVotes {
+    fn note_not_found(&mut self) {
+        self.attempts += 1;
+        self.not_found += 1;
+    }
+
+    fn note_transient(&mut self) {
+        self.attempts += 1;
+        self.transient = true;
+    }
+
+    fn note_status(&mut self, status: reqwest::StatusCode) {
+        // Only an explicit 404/410 is a definitive "does not exist" vote;
+        // 429/5xx/other statuses are treated as transient failures.
+        if matches!(status.as_u16(), 404 | 410) {
+            self.note_not_found();
+        } else {
+            self.note_transient();
+        }
+    }
+
+    fn finish<T>(self) -> MirrorOutcome<T> {
+        if self.attempts > 0 && !self.transient && self.not_found == self.attempts {
+            MirrorOutcome::NotFound
+        } else {
+            MirrorOutcome::TransientError
+        }
+    }
+}
+
+fn negative_kind(outcome: &MirrorOutcome<impl Sized>) -> NegativeCacheKind {
+    match outcome {
+        MirrorOutcome::NotFound => NegativeCacheKind::NotFound,
+        // Callers only invoke this for non-`Found` outcomes.
+        MirrorOutcome::Found(_) | MirrorOutcome::TransientError => {
+            NegativeCacheKind::TransientError
+        }
+    }
+}
+
+fn md5_negative_key(md5: &str) -> String {
+    format!("md5:{}", md5.trim().to_ascii_lowercase())
+}
+
+fn id_negative_key(beatmap_id: i64) -> String {
+    format!("id:{beatmap_id}")
+}
+
+fn osu_negative_key(beatmap_id: i64) -> String {
+    format!("osu:{beatmap_id}")
+}
+
+fn set_negative_key(set_id: i64) -> String {
+    format!("set:{set_id}")
+}
+
+fn osu_file_urls(beatmap_id: i64) -> [String; 2] {
+    [
+        format!("https://catboy.best/osu/{beatmap_id}"),
+        format!("https://osu.ppy.sh/osu/{beatmap_id}"),
+    ]
+}
 
 async fn read_bounded_bytes(mut resp: reqwest::Response, max_bytes: usize) -> Option<Vec<u8>> {
     if let Some(len) = resp.content_length() {
@@ -162,15 +246,19 @@ pub fn cached_osu_path(data_dir: &str, beatmap_id: i64) -> PathBuf {
 }
 
 /// Ensures beatmap metadata (in SQLite) and `.osu` file (on disk) are cached locally by MD5.
+///
+/// The MD5 is normalized to lowercase trim form, and a hit in the negative
+/// cache (`md5:<md5>`) short-circuits the upstream mirror queries.
 pub async fn ensure_beatmap(
     state: &AppState,
     md5: &str,
 ) -> Option<(BeatmapRecord, Option<PathBuf>)> {
+    let md5 = md5.trim().to_ascii_lowercase();
     if md5.is_empty() {
         return None;
     }
 
-    let existing = state.db.get_beatmap_by_md5(md5).await.ok().flatten();
+    let existing = state.db.get_beatmap_by_md5(&md5).await.ok().flatten();
     if let Some(bm) = existing {
         if bm.id > 0 && bm.title != "Unknown Title" {
             let path = cached_osu_path(&state.config.data_dir, bm.id);
@@ -182,13 +270,32 @@ pub async fn ensure_beatmap(
         }
     }
 
-    fetch_and_store_beatmap_by_md5(state, md5).await
+    let urls = [
+        format!("https://catboy.best/api/v2/md5/{md5}"),
+        format!("https://osu.direct/api/v2/md5/{md5}"),
+    ];
+    fetch_and_store_beatmap_by_md5_inner(state, &md5, &urls, false).await
 }
 
 /// Ensures beatmap metadata and `.osu` file are cached locally by numeric beatmap ID.
+///
+/// A hit in the negative cache (`id:<beatmap_id>`) short-circuits the
+/// upstream mirror queries.
 pub async fn ensure_beatmap_by_id(
     state: &AppState,
     beatmap_id: i64,
+) -> Option<(BeatmapRecord, Option<PathBuf>)> {
+    let urls = [
+        format!("https://catboy.best/api/v2/b/{beatmap_id}"),
+        format!("https://osu.direct/api/v2/b/{beatmap_id}"),
+    ];
+    ensure_beatmap_by_id_inner(state, beatmap_id, &urls).await
+}
+
+async fn ensure_beatmap_by_id_inner(
+    state: &AppState,
+    beatmap_id: i64,
+    urls: &[String],
 ) -> Option<(BeatmapRecord, Option<PathBuf>)> {
     if beatmap_id <= 0 {
         return None;
@@ -205,48 +312,110 @@ pub async fn ensure_beatmap_by_id(
         }
     }
 
-    let urls = [
-        format!("https://catboy.best/api/v2/b/{beatmap_id}"),
-        format!("https://osu.direct/api/v2/b/{beatmap_id}"),
-    ];
-    let meta = fetch_mirror_metadata_from_urls(state, &urls).await?;
-    let md5 = if meta.checksum.is_empty() {
+    let id_key = id_negative_key(beatmap_id);
+    if state.negative_cache_get(&id_key).is_some() {
+        return None;
+    }
+
+    let meta = match fetch_mirror_metadata_from_urls(state, urls).await {
+        MirrorOutcome::Found(meta) => meta,
+        outcome @ (MirrorOutcome::NotFound | MirrorOutcome::TransientError) => {
+            state.negative_cache_put(id_key, negative_kind(&outcome));
+            return None;
+        }
+    };
+    let checksum = meta.checksum.clone();
+    let md5 = if checksum.is_empty() {
         format!("id:{beatmap_id}")
     } else {
-        meta.checksum.clone()
+        checksum.clone()
     };
     let record = build_beatmap_record(&md5, meta);
-    if let Err(e) = state.db.upsert_beatmap(&record).await {
-        warn!(beatmap_id, "failed to store beatmap metadata: {e}");
+    match state.db.upsert_beatmap(&record).await {
+        Ok(()) => {
+            state.negative_cache_evict(&id_key);
+            if !checksum.is_empty() {
+                state.negative_cache_evict(&md5_negative_key(&checksum));
+            }
+        }
+        Err(e) => {
+            warn!(beatmap_id, "failed to store beatmap metadata: {e}");
+            state.negative_cache_put(id_key, NegativeCacheKind::TransientError);
+        }
     }
     let osu_path = fetch_and_cache_osu_file(state, record.id).await;
     Some((record, osu_path))
 }
 
 /// Fetches fresh beatmap metadata by MD5 from Bancho mirrors and updates SQLite.
+///
+/// This is the manual-refresh entry point (Bancho `!sync`, admin beatmap
+/// sync): it **bypasses** the negative cache so an explicit re-sync always
+/// re-queries the mirrors. A fresh failure still refreshes the negative
+/// entry afterwards, and a successful fetch stored in the DB evicts both
+/// the `md5:<md5>` and `id:<beatmap_id>` negative entries.
 pub async fn fetch_and_store_beatmap_by_md5(
     state: &AppState,
     md5: &str,
 ) -> Option<(BeatmapRecord, Option<PathBuf>)> {
+    let md5 = md5.trim().to_ascii_lowercase();
     let urls = [
         format!("https://catboy.best/api/v2/md5/{md5}"),
         format!("https://osu.direct/api/v2/md5/{md5}"),
     ];
-    let meta = fetch_mirror_metadata_from_urls(state, &urls).await?;
-    let record = build_beatmap_record(md5, meta);
+    fetch_and_store_beatmap_by_md5_inner(state, &md5, &urls, true).await
+}
 
-    if let Err(e) = state.db.upsert_beatmap(&record).await {
-        warn!(md5, "failed to store beatmap metadata: {e}");
-    } else {
-        info!(
-            beatmap_id = record.id,
-            status = record.status,
-            title = %format!("{} - {} [{}]", record.artist, record.title, record.version),
-            "Synced beatmap from Bancho mirror"
-        );
+async fn fetch_and_store_beatmap_by_md5_inner(
+    state: &AppState,
+    md5: &str,
+    urls: &[String],
+    bypass_negative_cache: bool,
+) -> Option<(BeatmapRecord, Option<PathBuf>)> {
+    let md5 = md5.trim().to_ascii_lowercase();
+    if md5.is_empty() {
+        return None;
+    }
+    let md5_key = md5_negative_key(&md5);
+    if !bypass_negative_cache && state.negative_cache_get(&md5_key).is_some() {
+        return None;
     }
 
-    let osu_path = fetch_and_cache_osu_file(state, record.id).await;
+    let meta = match fetch_mirror_metadata_from_urls(state, urls).await {
+        MirrorOutcome::Found(meta) => meta,
+        outcome @ (MirrorOutcome::NotFound | MirrorOutcome::TransientError) => {
+            state.negative_cache_put(md5_key, negative_kind(&outcome));
+            return None;
+        }
+    };
+    let record = build_beatmap_record(&md5, meta);
+
+    match state.db.upsert_beatmap(&record).await {
+        Ok(()) => {
+            info!(
+                beatmap_id = record.id,
+                status = record.status,
+                title = %format!("{} - {} [{}]", record.artist, record.title, record.version),
+                "Synced beatmap from Bancho mirror"
+            );
+            state.negative_cache_evict(&md5_key);
+            if record.id > 0 {
+                state.negative_cache_evict(&id_negative_key(record.id));
+            }
+        }
+        Err(e) => {
+            warn!(md5, "failed to store beatmap metadata: {e}");
+            state.negative_cache_put(md5_key, NegativeCacheKind::TransientError);
+        }
+    }
+
+    let osu_path = fetch_and_cache_osu_file_from_urls(
+        state,
+        record.id,
+        &osu_file_urls(record.id),
+        bypass_negative_cache,
+    )
+    .await;
     Some((record, osu_path))
 }
 
@@ -306,25 +475,39 @@ pub async fn search_beatmapsets(
 }
 
 /// Fetches a single beatmapset by `set_id`, `beatmap_id`, or `md5` for `/web/osu-search-set.php`.
+///
+/// Set lookups consult the negative cache (`set:<set_id>`) before hitting the
+/// mirrors so nonexistent sets are not re-queried on every osu!direct request.
 pub async fn fetch_beatmapset_for_direct(
     state: &AppState,
     set_id: Option<i64>,
     beatmap_id: Option<i64>,
     md5: Option<&str>,
 ) -> Option<DirectBeatmapSet> {
-    if let Some(sid) = set_id.filter(|&id| id > 0) {
-        for base in [
+    fetch_beatmapset_for_direct_from_bases(
+        state,
+        set_id,
+        beatmap_id,
+        md5,
+        &[
             "https://catboy.best/api/v2/s",
             "https://osu.direct/api/v2/s",
-        ] {
-            let url = format!("{base}/{sid}");
-            if let Ok(resp) = state.http.get(&url).send().await {
-                if resp.status().is_success() {
-                    if let Some(set) = fetch_json_bounded::<DirectBeatmapSet>(resp, &url).await {
-                        return Some(set);
-                    }
-                }
-            }
+        ],
+    )
+    .await
+}
+
+async fn fetch_beatmapset_for_direct_from_bases(
+    state: &AppState,
+    set_id: Option<i64>,
+    beatmap_id: Option<i64>,
+    md5: Option<&str>,
+    set_bases: &[&str],
+) -> Option<DirectBeatmapSet> {
+    if let Some(sid) = set_id.filter(|&id| id > 0) {
+        if let MirrorOutcome::Found(set) = fetch_direct_set_from_bases(state, sid, set_bases).await
+        {
+            return Some(set);
         }
     }
 
@@ -339,47 +522,78 @@ pub async fn fetch_beatmapset_for_direct(
     };
 
     if let Some(sid) = resolved_set_id.filter(|&id| id > 0) {
-        for base in [
-            "https://catboy.best/api/v2/s",
-            "https://osu.direct/api/v2/s",
-        ] {
-            let url = format!("{base}/{sid}");
-            if let Ok(resp) = state.http.get(&url).send().await {
-                if resp.status().is_success() {
-                    if let Some(set) = fetch_json_bounded::<DirectBeatmapSet>(resp, &url).await {
-                        return Some(set);
-                    }
-                }
-            }
+        if let MirrorOutcome::Found(set) = fetch_direct_set_from_bases(state, sid, set_bases).await
+        {
+            return Some(set);
         }
     }
 
     None
 }
 
+async fn fetch_direct_set_from_bases(
+    state: &AppState,
+    set_id: i64,
+    bases: &[&str],
+) -> MirrorOutcome<DirectBeatmapSet> {
+    let set_key = set_negative_key(set_id);
+    if state.negative_cache_get(&set_key).is_some() {
+        return MirrorOutcome::TransientError;
+    }
+
+    let mut votes = OutcomeVotes::default();
+    for base in bases {
+        let url = format!("{base}/{set_id}");
+        match state.http.get(&url).send().await {
+            Ok(resp) if resp.status().is_success() => {
+                if let Some(set) = fetch_json_bounded::<DirectBeatmapSet>(resp, &url).await {
+                    state.negative_cache_evict(&set_key);
+                    return MirrorOutcome::Found(set);
+                }
+                votes.note_transient();
+            }
+            Ok(resp) => votes.note_status(resp.status()),
+            Err(e) => {
+                warn!(%url, "beatmapset lookup failed: {e}");
+                votes.note_transient();
+            }
+        }
+    }
+
+    let outcome = votes.finish();
+    state.negative_cache_put(set_key, negative_kind(&outcome));
+    outcome
+}
+
 async fn fetch_mirror_metadata_from_urls(
     state: &AppState,
     urls: &[String],
-) -> Option<MirrorBeatmapResponse> {
+) -> MirrorOutcome<MirrorBeatmapResponse> {
+    let mut votes = OutcomeVotes::default();
     for url in urls {
         let resp = match state.http.get(url).send().await {
             Ok(r) if r.status().is_success() => r,
             Ok(r) => {
                 debug!(%url, status = %r.status(), "beatmap not found on mirror");
+                votes.note_status(r.status());
                 continue;
             }
             Err(e) => {
                 warn!(%url, "mirror lookup failed: {e}");
+                votes.note_transient();
                 continue;
             }
         };
 
-        if let Some(meta) = fetch_json_bounded::<MirrorBeatmapResponse>(resp, url).await {
-            return Some(meta);
+        match fetch_json_bounded::<MirrorBeatmapResponse>(resp, url).await {
+            Some(meta) => return MirrorOutcome::Found(meta),
+            // Parse failure / oversized body on a 2xx is a transient mirror
+            // problem, not proof that the beatmap does not exist.
+            None => votes.note_transient(),
         }
     }
 
-    None
+    votes.finish()
 }
 
 fn build_beatmap_record(md5: &str, meta: MirrorBeatmapResponse) -> BeatmapRecord {
@@ -443,39 +657,72 @@ fn pick_non_empty(primary: &str, secondary: Option<&str>, fallback: &str) -> Str
 }
 
 async fn fetch_and_cache_osu_file(state: &AppState, beatmap_id: i64) -> Option<PathBuf> {
+    fetch_and_cache_osu_file_from_urls(state, beatmap_id, &osu_file_urls(beatmap_id), false).await
+}
+
+/// Downloads a beatmap's `.osu` file from the given URLs into the local cache.
+///
+/// A negative-cache hit (`osu:<beatmap_id>`) short-circuits the download
+/// unless `bypass_negative_cache` is set (manual refresh). A successful
+/// download evicts the `osu:` entry; failures are cached as `NotFound` only
+/// when every source explicitly answered 404/410, otherwise `TransientError`.
+async fn fetch_and_cache_osu_file_from_urls(
+    state: &AppState,
+    beatmap_id: i64,
+    urls: &[String],
+    bypass_negative_cache: bool,
+) -> Option<PathBuf> {
     if beatmap_id <= 0 {
         return None;
     }
+    let osu_key = osu_negative_key(beatmap_id);
 
     let path = cached_osu_path(&state.config.data_dir, beatmap_id);
     if path.exists() {
+        state.negative_cache_evict(&osu_key);
         return Some(path);
+    }
+
+    if !bypass_negative_cache && state.negative_cache_get(&osu_key).is_some() {
+        return None;
     }
 
     if let Some(parent) = path.parent() {
         let _ = tokio::fs::create_dir_all(parent).await;
     }
 
-    let urls = [
-        format!("https://catboy.best/osu/{beatmap_id}"),
-        format!("https://osu.ppy.sh/osu/{beatmap_id}"),
-    ];
-
+    let mut votes = OutcomeVotes::default();
     for url in urls {
-        let Ok(resp) = state.http.get(&url).send().await else {
-            continue;
+        let resp = match state.http.get(url).send().await {
+            Ok(resp) => resp,
+            Err(e) => {
+                warn!(%url, "osu file download failed: {e}");
+                votes.note_transient();
+                continue;
+            }
         };
         if !resp.status().is_success() {
+            votes.note_status(resp.status());
             continue;
         }
         let Some(bytes) = read_bounded_bytes(resp, MAX_OSU_FILE_BYTES).await else {
+            votes.note_transient();
             continue;
         };
-        if tokio::fs::write(&path, &bytes).await.is_ok() {
-            return Some(path);
+        match tokio::fs::write(&path, &bytes).await {
+            Ok(()) => {
+                state.negative_cache_evict(&osu_key);
+                return Some(path);
+            }
+            Err(e) => {
+                warn!(%url, beatmap_id, "failed to write downloaded .osu file: {e}");
+                votes.note_transient();
+            }
         }
     }
 
+    let outcome: MirrorOutcome<PathBuf> = votes.finish();
+    state.negative_cache_put(osu_key, negative_kind(&outcome));
     None
 }
 
@@ -524,5 +771,476 @@ mod tests {
         assert_eq!(mirror_status_to_osu_stable(Some(0), Some("pending")), 0);
         assert_eq!(mirror_status_to_osu_stable(Some(-1), Some("wip")), 0);
         assert_eq!(mirror_status_to_osu_stable(Some(-2), Some("graveyard")), 0);
+    }
+
+    // ---- Negative-cache tests against a local mock mirror (no real network) ----
+
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    use osu_aio_core::{Database, ServerConfig};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    use crate::state::{NegativeCacheEntry, NEGATIVE_CACHE_CAPACITY};
+
+    struct MockMirror {
+        base_url: String,
+        responses: Arc<Mutex<HashMap<String, (u16, String)>>>,
+        counts: Arc<Mutex<HashMap<String, usize>>>,
+        handle: tokio::task::JoinHandle<()>,
+    }
+
+    impl Drop for MockMirror {
+        fn drop(&mut self) {
+            self.handle.abort();
+        }
+    }
+
+    async fn spawn_mock_mirror() -> MockMirror {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let responses: Arc<Mutex<HashMap<String, (u16, String)>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let counts: Arc<Mutex<HashMap<String, usize>>> = Arc::new(Mutex::new(HashMap::new()));
+        let handle = tokio::spawn({
+            let responses = Arc::clone(&responses);
+            let counts = Arc::clone(&counts);
+            async move {
+                loop {
+                    let Ok((mut sock, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let responses = Arc::clone(&responses);
+                    let counts = Arc::clone(&counts);
+                    tokio::spawn(async move {
+                        let mut buf: Vec<u8> = Vec::new();
+                        let mut chunk = [0u8; 2048];
+                        loop {
+                            match tokio::time::timeout(
+                                Duration::from_secs(2),
+                                sock.read(&mut chunk),
+                            )
+                            .await
+                            {
+                                Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
+                                Ok(Ok(n)) => {
+                                    buf.extend_from_slice(&chunk[..n]);
+                                    if String::from_utf8_lossy(&buf).contains("\r\n\r\n") {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        let request = String::from_utf8_lossy(&buf).into_owned();
+                        let path = request.split_whitespace().nth(1).unwrap_or("/").to_string();
+                        *counts.lock().unwrap().entry(path.clone()).or_default() += 1;
+                        let (status, body) = responses
+                            .lock()
+                            .unwrap()
+                            .get(&path)
+                            .cloned()
+                            .unwrap_or((404, String::new()));
+                        let reason = match status {
+                            200 => "OK",
+                            404 => "Not Found",
+                            410 => "Gone",
+                            429 => "Too Many Requests",
+                            500 => "Internal Server Error",
+                            _ => "Status",
+                        };
+                        let response = format!(
+                            "HTTP/1.1 {status} {reason}\r\ncontent-length: {}\r\ncontent-type: application/json\r\nconnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = sock.write_all(response.as_bytes()).await;
+                        let _ = sock.shutdown().await;
+                    });
+                }
+            }
+        });
+        MockMirror {
+            base_url: format!("http://{addr}"),
+            responses,
+            counts,
+            handle,
+        }
+    }
+
+    impl MockMirror {
+        fn set(&self, path: &str, status: u16, body: &str) {
+            self.responses
+                .lock()
+                .unwrap()
+                .insert(path.to_string(), (status, body.to_string()));
+        }
+
+        fn count(&self, path: &str) -> usize {
+            self.counts.lock().unwrap().get(path).copied().unwrap_or(0)
+        }
+    }
+
+    async fn negative_cache_test_state(label: &str) -> (AppState, std::path::PathBuf) {
+        let unique = format!(
+            "osu_negcache_{}_{}_{}",
+            label,
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let base_dir = std::env::temp_dir().join(unique);
+        let data_dir = base_dir.join("data");
+        std::fs::create_dir_all(data_dir.join("beatmaps")).unwrap();
+        let config = ServerConfig {
+            data_dir: data_dir.to_string_lossy().to_string(),
+            database_url: format!("sqlite://{}", data_dir.join("test.db").display()),
+            ..Default::default()
+        };
+        let db = Database::connect(&config.database_url).await.unwrap();
+        let mut state = AppState::new(config, db);
+        state.http = reqwest::Client::builder().no_proxy().build().unwrap();
+        (state, base_dir)
+    }
+
+    fn sample_mirror_body(md5: &str) -> String {
+        format!(
+            r#"{{"id":75,"beatmapset_id":1,"checksum":"{md5}","title":"DISCO PRINCE","artist":"Kenji Ninuma","version":"Normal","creator":"peppy","mode_int":0,"ranked":1,"status":"ranked","difficulty_rating":2.62,"bpm":120.0,"max_combo":314}}"#
+        )
+    }
+
+    fn precreate_osu_file(state: &AppState, beatmap_id: i64) {
+        let path = cached_osu_path(&state.config.data_dir, beatmap_id);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"osu file format v14\n").unwrap();
+    }
+
+    #[tokio::test]
+    async fn negative_cache_all_mirrors_404_second_call_skips_http() {
+        let mock = spawn_mock_mirror().await;
+        let (state, base_dir) = negative_cache_test_state("all404").await;
+        let md5 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let path1 = format!("/m1/md5/{md5}");
+        let path2 = format!("/m2/md5/{md5}");
+        mock.set(&path1, 404, "");
+        mock.set(&path2, 404, "");
+        let urls = vec![
+            format!("{}{}", mock.base_url, path1),
+            format!("{}{}", mock.base_url, path2),
+        ];
+
+        assert!(fetch_and_store_beatmap_by_md5_inner(
+            &state,
+            &md5.to_ascii_uppercase(),
+            &urls,
+            false
+        )
+        .await
+        .is_none());
+        assert_eq!(mock.count(&path1), 1);
+        assert_eq!(mock.count(&path2), 1);
+        assert_eq!(
+            state.negative_cache_get(&md5_negative_key(md5)),
+            Some(NegativeCacheKind::NotFound)
+        );
+
+        // Second lookup is served from the negative cache (uppercase queries
+        // normalize to the same key): no further HTTP requests are made.
+        assert!(
+            fetch_and_store_beatmap_by_md5_inner(&state, md5, &urls, false)
+                .await
+                .is_none()
+        );
+        assert_eq!(mock.count(&path1), 1);
+        assert_eq!(mock.count(&path2), 1);
+        let _ = std::fs::remove_dir_all(&base_dir);
+    }
+
+    #[tokio::test]
+    async fn negative_cache_transient_errors_use_short_ttl() {
+        let mock = spawn_mock_mirror().await;
+        let (state, base_dir) = negative_cache_test_state("transient").await;
+
+        for (status, label) in [(500u16, "five-hundred"), (429u16, "four-two-nine")] {
+            let md5 = format!("{:032x}", 1000 + u32::from(status));
+            let path1 = format!("/m1/md5/{md5}");
+            let path2 = format!("/m2/md5/{md5}");
+            mock.set(&path1, status, "oops");
+            mock.set(&path2, status, "oops");
+            let urls = vec![
+                format!("{}{}", mock.base_url, path1),
+                format!("{}{}", mock.base_url, path2),
+            ];
+
+            assert!(
+                matches!(
+                    fetch_mirror_metadata_from_urls(&state, &urls).await,
+                    MirrorOutcome::TransientError
+                ),
+                "{status} must classify as TransientError"
+            );
+            assert!(
+                fetch_and_store_beatmap_by_md5_inner(&state, &md5, &urls, false)
+                    .await
+                    .is_none()
+            );
+            let key = md5_negative_key(&md5);
+            assert_eq!(
+                state.negative_cache_get(&key),
+                Some(NegativeCacheKind::TransientError),
+                "status {status} ({label}) must cache as transient"
+            );
+            let entry = state.beatmap_negative_cache.get(&key).unwrap();
+            let remaining = entry.expires_at.duration_since(Instant::now());
+            assert!(
+                remaining <= Duration::from_secs(31),
+                "transient TTL must be ~30s, got {remaining:?} for status {status}"
+            );
+        }
+
+        // Contrast: a definitive all-404 result gets the medium (15m) TTL.
+        let md5 = "cccccccccccccccccccccccccccccccc";
+        let path1 = format!("/m1/md5/{md5}");
+        let path2 = format!("/m2/md5/{md5}");
+        mock.set(&path1, 410, "");
+        mock.set(&path2, 404, "");
+        let urls = vec![
+            format!("{}{}", mock.base_url, path1),
+            format!("{}{}", mock.base_url, path2),
+        ];
+        assert!(
+            fetch_and_store_beatmap_by_md5_inner(&state, md5, &urls, false)
+                .await
+                .is_none()
+        );
+        let key = md5_negative_key(md5);
+        let entry = state.beatmap_negative_cache.get(&key).unwrap();
+        let remaining = entry.expires_at.duration_since(Instant::now());
+        assert!(
+            remaining > Duration::from_secs(600),
+            "NotFound TTL must be ~900s, got {remaining:?}"
+        );
+        let _ = std::fs::remove_dir_all(&base_dir);
+    }
+
+    #[tokio::test]
+    async fn negative_cache_expiry_then_200_evicts_entries() {
+        let mock = spawn_mock_mirror().await;
+        let (state, base_dir) = negative_cache_test_state("expiry200").await;
+        let md5 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let path1 = format!("/m1/md5/{md5}");
+        let path2 = format!("/m2/md5/{md5}");
+        mock.set(&path1, 404, "");
+        mock.set(&path2, 410, "");
+        let urls = vec![
+            format!("{}{}", mock.base_url, path1),
+            format!("{}{}", mock.base_url, path2),
+        ];
+
+        assert!(
+            fetch_and_store_beatmap_by_md5_inner(&state, md5, &urls, false)
+                .await
+                .is_none()
+        );
+        assert_eq!(
+            state.negative_cache_get(&md5_negative_key(md5)),
+            Some(NegativeCacheKind::NotFound)
+        );
+        // Also seed an id: entry so the success path must evict both keys.
+        state.negative_cache_put(id_negative_key(75), NegativeCacheKind::NotFound);
+
+        // Force TTL expiry, then have the first mirror recover with a 200.
+        {
+            let mut entry = state
+                .beatmap_negative_cache
+                .get_mut(&md5_negative_key(md5))
+                .unwrap();
+            entry.expires_at = Instant::now() - Duration::from_secs(1);
+        }
+        precreate_osu_file(&state, 75);
+        mock.set(&path1, 200, &sample_mirror_body(md5));
+
+        let got = fetch_and_store_beatmap_by_md5_inner(&state, md5, &urls, false)
+            .await
+            .expect("expired negative entry must allow a fresh fetch");
+        assert_eq!(got.0.id, 75);
+        assert!(got.1.is_some(), "precreated .osu file must be reused");
+        assert_eq!(mock.count(&path1), 2);
+        assert_eq!(mock.count(&path2), 1);
+        assert_eq!(state.negative_cache_get(&md5_negative_key(md5)), None);
+        assert_eq!(state.negative_cache_get(&id_negative_key(75)), None);
+        assert!(state.db.get_beatmap_by_md5(md5).await.unwrap().is_some());
+        let _ = std::fs::remove_dir_all(&base_dir);
+    }
+
+    #[tokio::test]
+    async fn negative_cache_bypass_forces_refetch_and_evicts() {
+        let mock = spawn_mock_mirror().await;
+        let (state, base_dir) = negative_cache_test_state("bypass").await;
+        let md5 = "dddddddddddddddddddddddddddddddd";
+        let path1 = format!("/m1/md5/{md5}");
+        let path2 = format!("/m2/md5/{md5}");
+        mock.set(&path1, 404, "");
+        mock.set(&path2, 404, "");
+        let urls = vec![
+            format!("{}{}", mock.base_url, path1),
+            format!("{}{}", mock.base_url, path2),
+        ];
+
+        assert!(
+            fetch_and_store_beatmap_by_md5_inner(&state, md5, &urls, false)
+                .await
+                .is_none()
+        );
+        precreate_osu_file(&state, 75);
+        mock.set(&path1, 200, &sample_mirror_body(md5));
+
+        // Without bypass the cached NotFound still applies.
+        assert!(
+            fetch_and_store_beatmap_by_md5_inner(&state, md5, &urls, false)
+                .await
+                .is_none()
+        );
+        assert_eq!(mock.count(&path1), 1);
+        assert_eq!(mock.count(&path2), 1);
+
+        // Manual refresh (bypass) re-queries, succeeds, and evicts.
+        let got = fetch_and_store_beatmap_by_md5_inner(&state, md5, &urls, true)
+            .await
+            .expect("bypass must force a fresh mirror fetch");
+        assert_eq!(got.0.id, 75);
+        assert_eq!(mock.count(&path1), 2);
+        assert_eq!(mock.count(&path2), 1);
+        assert_eq!(state.negative_cache_get(&md5_negative_key(md5)), None);
+        let _ = std::fs::remove_dir_all(&base_dir);
+    }
+
+    #[tokio::test]
+    async fn negative_cache_capacity_bound_and_expiry_prune() {
+        let (state, base_dir) = negative_cache_test_state("capacity").await;
+        let expired_at = Instant::now() - Duration::from_secs(1);
+        for i in 0..10 {
+            state.beatmap_negative_cache.insert(
+                format!("md5:expired-{i}"),
+                NegativeCacheEntry {
+                    kind: NegativeCacheKind::NotFound,
+                    expires_at: expired_at,
+                },
+            );
+        }
+        state.negative_cache_put("md5:fresh".to_string(), NegativeCacheKind::NotFound);
+        assert_eq!(
+            state.beatmap_negative_cache.len(),
+            1,
+            "inserting must prune expired entries"
+        );
+
+        for i in 0..(NEGATIVE_CACHE_CAPACITY + 32) {
+            state.negative_cache_put(format!("md5:key-{i}"), NegativeCacheKind::NotFound);
+        }
+        assert!(
+            state.beatmap_negative_cache.len() <= NEGATIVE_CACHE_CAPACITY,
+            "cache must never exceed capacity, len={}",
+            state.beatmap_negative_cache.len()
+        );
+        let _ = std::fs::remove_dir_all(&base_dir);
+    }
+
+    #[tokio::test]
+    async fn osu_file_negative_cache_blocks_repeat_and_bypass_evicts() {
+        let mock = spawn_mock_mirror().await;
+        let (state, base_dir) = negative_cache_test_state("osufile").await;
+        let path1 = "/m1/osu/999";
+        let path2 = "/m2/osu/999";
+        mock.set(path1, 404, "");
+        mock.set(path2, 410, "");
+        let urls = vec![
+            format!("{}{}", mock.base_url, path1),
+            format!("{}{}", mock.base_url, path2),
+        ];
+
+        assert!(
+            fetch_and_cache_osu_file_from_urls(&state, 999, &urls, false)
+                .await
+                .is_none()
+        );
+        assert_eq!(mock.count(path1), 1);
+        assert_eq!(
+            state.negative_cache_get(&osu_negative_key(999)),
+            Some(NegativeCacheKind::NotFound)
+        );
+        assert!(
+            fetch_and_cache_osu_file_from_urls(&state, 999, &urls, false)
+                .await
+                .is_none()
+        );
+        assert_eq!(mock.count(path1), 1);
+        assert_eq!(mock.count(path2), 1);
+
+        mock.set(path1, 200, "osu file format v14\n");
+        let got = fetch_and_cache_osu_file_from_urls(&state, 999, &urls, true)
+            .await
+            .expect("bypass must retry the .osu download");
+        assert!(got.exists());
+        assert_eq!(
+            std::fs::read_to_string(&got).unwrap(),
+            "osu file format v14\n"
+        );
+        assert_eq!(state.negative_cache_get(&osu_negative_key(999)), None);
+        let _ = std::fs::remove_dir_all(&base_dir);
+    }
+
+    #[tokio::test]
+    async fn beatmapset_negative_cache_blocks_repeat_and_evicts_on_200() {
+        let mock = spawn_mock_mirror().await;
+        let (state, base_dir) = negative_cache_test_state("beatmapset").await;
+        let path1 = "/m1/s/555";
+        let path2 = "/m2/s/555";
+        mock.set(path1, 404, "");
+        mock.set(path2, 404, "");
+        let bases = [
+            format!("{}/m1/s", mock.base_url),
+            format!("{}/m2/s", mock.base_url),
+        ];
+        let base_refs: Vec<&str> = bases.iter().map(String::as_str).collect();
+
+        assert!(
+            fetch_beatmapset_for_direct_from_bases(&state, Some(555), None, None, &base_refs)
+                .await
+                .is_none()
+        );
+        assert_eq!(mock.count(path1), 1);
+        assert_eq!(
+            state.negative_cache_get(&set_negative_key(555)),
+            Some(NegativeCacheKind::NotFound)
+        );
+        assert!(
+            fetch_beatmapset_for_direct_from_bases(&state, Some(555), None, None, &base_refs)
+                .await
+                .is_none()
+        );
+        assert_eq!(mock.count(path1), 1);
+        assert_eq!(mock.count(path2), 1);
+
+        {
+            let mut entry = state
+                .beatmap_negative_cache
+                .get_mut(&set_negative_key(555))
+                .unwrap();
+            entry.expires_at = Instant::now() - Duration::from_secs(1);
+        }
+        mock.set(
+            path1,
+            200,
+            r#"{"id":555,"title":"Some Set","artist":"Some Artist","creator":"Mapper","ranked":1,"status":"ranked","beatmaps":[]}"#,
+        );
+        let set = fetch_beatmapset_for_direct_from_bases(&state, Some(555), None, None, &base_refs)
+            .await
+            .expect("expired set entry must allow a fresh fetch");
+        assert_eq!(set.id, 555);
+        assert_eq!(state.negative_cache_get(&set_negative_key(555)), None);
+        let _ = std::fs::remove_dir_all(&base_dir);
     }
 }

@@ -823,9 +823,12 @@ export default function App() {
                     <strong>
                       {activeTab.label} ({activeTab.statusTag}):
                     </strong>{" "}
-                    Full replay simulation applies to <code>osu!standard</code> only. Verification in
-                    this mode currently checks LZMA/.osr structure (<code>structural_only</code>)
-                    and should not be treated as fully anti-cheat verified.
+                    Full replay simulation applies to <code>osu!standard</code> only (
+                    <code>simulated_verified</code>), while Relax uses <code>cursor_simulated</code>{" "}
+                    on the RX board. Verification in this mode currently checks LZMA/.osr structure
+                    (<code>structural_only</code>): clean plays on Ranked/Approved maps may count
+                    toward this Beta leaderboard, but they should not be treated as fully
+                    anti-cheat verified.
                   </div>
                 )}
 

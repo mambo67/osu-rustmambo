@@ -2091,4 +2091,179 @@ mod tests {
         let _ = std::fs::remove_file(format!("{}-wal", tmp_db.display()));
         let _ = std::fs::remove_file(format!("{}-shm", tmp_db.display()));
     }
+
+    #[tokio::test]
+    async fn structural_only_subsidiary_beta_matrix_in_db() {
+        // Beta policy regression matrix at the persistence layer:
+        // - clean Taiko `structural_only` counts (recent/top/standings/stats/rank)
+        // - Taiko `structural_only` + Relax never counts
+        // - Catch `unverified` (no replay) never counts
+        // - osu!standard `structural_only` never counts under Vanilla or RX
+        let tmp_db = std::env::temp_dir().join(format!(
+            "osu_rustmambo_structbeta_{}.db",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let url = format!("sqlite://{}", tmp_db.display());
+        let db = Database::connect(&url).await.unwrap();
+        let user = db
+            .create_user("BetaModes", "beta@example.com", "password123", "TH", false)
+            .await
+            .unwrap();
+
+        let clean_md5 = "11111111111111111111111111111111";
+        let relax_md5 = "22222222222222222222222222222222";
+        let unverified_md5 = "33333333333333333333333333333333";
+        let std_struct_md5 = "44444444444444444444444444444444";
+        let rx_struct_md5 = "55555555555555555555555555555555";
+        for (id, md5, mode) in [
+            (910_001_i64, clean_md5, 1_i64),
+            (910_002, relax_md5, 1),
+            (910_003, unverified_md5, 2),
+            (910_004, std_struct_md5, 0),
+            (910_005, rx_struct_md5, 0),
+        ] {
+            db.upsert_beatmap(&BeatmapRecord {
+                id,
+                set_id: 910_000,
+                md5: md5.to_string(),
+                title: "Beta Matrix".to_string(),
+                artist: "QA".to_string(),
+                version: "Insane".to_string(),
+                creator: "Tester".to_string(),
+                mode,
+                status: 2,
+                stars: 4.0,
+                bpm: 180.0,
+                max_combo: 100,
+            })
+            .await
+            .unwrap();
+        }
+
+        let make_input =
+            |md5: &str, mode: i64, mods: i64, verification: &str, pp: f64| NewScoreInput {
+                user_id: user.id,
+                beatmap_md5: md5.to_string(),
+                mode,
+                score: 100_000,
+                max_combo: 100,
+                count_300: 90,
+                count_100: 5,
+                count_50: 0,
+                count_miss: 0,
+                count_katu: 0,
+                count_geki: 5,
+                perfect: false,
+                mods,
+                grade: "S".to_string(),
+                accuracy: 97.0,
+                pp,
+                passed: true,
+                beatmap_ranked: true,
+                verification_status: verification.to_string(),
+            };
+
+        db.save_score_and_update_stats(&make_input(clean_md5, 1, 0, "structural_only", 12.0))
+            .await
+            .unwrap();
+        db.save_score_and_update_stats(&make_input(relax_md5, 1, 128, "structural_only", 12.0))
+            .await
+            .unwrap();
+        db.save_score_and_update_stats(&make_input(unverified_md5, 2, 0, "unverified", 12.0))
+            .await
+            .unwrap();
+        db.save_score_and_update_stats(&make_input(std_struct_md5, 0, 0, "structural_only", 12.0))
+            .await
+            .unwrap();
+        db.save_score_and_update_stats(&make_input(rx_struct_md5, 0, 128, "structural_only", 12.0))
+            .await
+            .unwrap();
+        db.recalculate_all_ranking_stats().await.unwrap();
+
+        let eligible = |rows: &[UserScoreEntry], md5: &str| {
+            rows.iter()
+                .find(|s| s.beatmap_md5 == md5)
+                .unwrap_or_else(|| panic!("recent history must retain {md5}"))
+                .ranking_eligible
+        };
+
+        // Taiko (mode 1): clean structural_only is Beta-eligible everywhere.
+        let taiko_recent = db
+            .get_user_recent_scores_for_ruleset(user.id, 1, false, 20)
+            .await
+            .unwrap();
+        assert!(eligible(&taiko_recent, clean_md5));
+        assert!(!eligible(&taiko_recent, relax_md5));
+        let taiko_top = db.get_user_top_scores(user.id, 1, 20).await.unwrap();
+        assert!(taiko_top.iter().any(|s| s.beatmap_md5 == clean_md5));
+        assert!(!taiko_top.iter().any(|s| s.beatmap_md5 == relax_md5));
+        assert_eq!(
+            db.get_beatmap_scores(clean_md5, 1, 10).await.unwrap().len(),
+            1
+        );
+        assert!(db
+            .get_beatmap_scores(relax_md5, 1, 10)
+            .await
+            .unwrap()
+            .is_empty());
+        let taiko_stats = db.get_user_stats(user.id, 1).await.unwrap().unwrap();
+        assert_eq!(taiko_stats.ranked_score, 100_000);
+        assert_eq!(db.get_global_rank(user.id, 1).await.unwrap(), Some(1));
+
+        // Catch (mode 2): unverified (no replay) never counts.
+        let catch_recent = db
+            .get_user_recent_scores_for_ruleset(user.id, 2, false, 20)
+            .await
+            .unwrap();
+        assert!(!eligible(&catch_recent, unverified_md5));
+        assert!(db
+            .get_user_top_scores(user.id, 2, 20)
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(db
+            .get_beatmap_scores(unverified_md5, 2, 10)
+            .await
+            .unwrap()
+            .is_empty());
+        assert_eq!(db.get_global_rank(user.id, 2).await.unwrap(), None);
+
+        // osu!standard (mode 0): structural_only never counts, Vanilla or RX.
+        let std_recent = db
+            .get_user_recent_scores_for_ruleset(user.id, 0, false, 20)
+            .await
+            .unwrap();
+        assert!(!eligible(&std_recent, std_struct_md5));
+        assert!(!eligible(&std_recent, rx_struct_md5));
+        let rx_recent = db
+            .get_user_recent_scores_for_ruleset(user.id, 0, true, 20)
+            .await
+            .unwrap();
+        assert!(!eligible(&rx_recent, rx_struct_md5));
+        assert!(db
+            .get_user_top_scores(user.id, 0, 20)
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(db
+            .get_user_top_scores_for_ruleset(user.id, 0, true, 20)
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(db
+            .get_beatmap_scores(std_struct_md5, 0, 10)
+            .await
+            .unwrap()
+            .is_empty());
+        assert_eq!(db.get_global_rank(user.id, 0).await.unwrap(), None);
+        assert_eq!(db.get_global_rank_rx(user.id).await.unwrap(), None);
+
+        db.pool.close().await;
+        let _ = std::fs::remove_file(&tmp_db);
+        let _ = std::fs::remove_file(format!("{}-wal", tmp_db.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", tmp_db.display()));
+    }
 }

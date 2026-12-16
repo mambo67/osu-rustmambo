@@ -1,5 +1,6 @@
 use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use bancho_protocol::{PacketWriter, UserAction, UserPresenceData, UserStatsData};
 use chrono::{DateTime, Utc};
@@ -101,6 +102,38 @@ pub struct WebSession {
     pub expires_at: std::time::Instant,
 }
 
+/// Classification of a failed upstream mirror lookup stored in the negative cache.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NegativeCacheKind {
+    /// Every mirror definitively answered 404/410; safe to cache for a while.
+    NotFound,
+    /// Network/timeout, 429, 5xx, or unparsable mirror response; cache only briefly.
+    TransientError,
+}
+
+impl NegativeCacheKind {
+    /// TTL for this failure kind: medium for definitive `NotFound` (15m) and
+    /// very short for `TransientError` (30s) so a briefly broken mirror does
+    /// not lock out a valid beatmap for long.
+    pub fn ttl(self) -> Duration {
+        match self {
+            Self::NotFound => Duration::from_secs(900),
+            Self::TransientError => Duration::from_secs(30),
+        }
+    }
+}
+
+/// One negative-cache entry recording a failed mirror lookup and its expiry.
+#[derive(Debug, Clone, Copy)]
+pub struct NegativeCacheEntry {
+    pub kind: NegativeCacheKind,
+    pub expires_at: Instant,
+}
+
+/// Hard upper bound for the beatmap negative cache so randomly sprayed MD5s /
+/// IDs cannot grow in-memory state without limit.
+pub const NEGATIVE_CACHE_CAPACITY: usize = 4096;
+
 fn check_sliding_window(
     deque: &mut VecDeque<std::time::Instant>,
     max_calls: usize,
@@ -142,6 +175,11 @@ pub struct AppState {
     pub score_rate_limits: Arc<DashMap<i64, VecDeque<std::time::Instant>>>,
     /// Short-lived cache for osu!direct search results.
     pub direct_search_cache: Arc<DashMap<String, CachedDirectSearch>>,
+    /// Negative results from beatmap mirrors, keyed by namespaced keys such as
+    /// `md5:<lowercase_md5>`, `id:<beatmap_id>`, `osu:<beatmap_id>`, and
+    /// `set:<set_id>`. Prevents repeated upstream calls for maps/files that
+    /// mirrors do not have (or recently failed to serve).
+    pub beatmap_negative_cache: Arc<DashMap<String, NegativeCacheEntry>>,
 }
 
 impl AppState {
@@ -164,7 +202,54 @@ impl AppState {
             auth_rate_limits: Arc::new(DashMap::new()),
             score_rate_limits: Arc::new(DashMap::new()),
             direct_search_cache: Arc::new(DashMap::new()),
+            beatmap_negative_cache: Arc::new(DashMap::new()),
         }
+    }
+
+    /// Returns the cached failure kind for `key` if present and unexpired.
+    /// Expired entries are removed lazily.
+    pub fn negative_cache_get(&self, key: &str) -> Option<NegativeCacheKind> {
+        let now = Instant::now();
+        let expired = match self.beatmap_negative_cache.get(key) {
+            Some(entry) if entry.expires_at > now => return Some(entry.kind),
+            Some(_) => true,
+            None => false,
+        };
+        if expired {
+            self.beatmap_negative_cache
+                .remove_if(key, |_, entry| entry.expires_at <= now);
+        }
+        None
+    }
+
+    /// Stores a negative result for `key` with the TTL implied by `kind`.
+    /// Expired entries are pruned on every insert, and the cache never grows
+    /// past [`NEGATIVE_CACHE_CAPACITY`]: when full (after pruning) the entry
+    /// expiring soonest is evicted to make room.
+    pub fn negative_cache_put(&self, key: String, kind: NegativeCacheKind) {
+        let now = Instant::now();
+        let expires_at = now + kind.ttl();
+        self.beatmap_negative_cache
+            .retain(|_, entry| entry.expires_at > now);
+        if !self.beatmap_negative_cache.contains_key(&key)
+            && self.beatmap_negative_cache.len() >= NEGATIVE_CACHE_CAPACITY
+        {
+            let oldest_key = self
+                .beatmap_negative_cache
+                .iter()
+                .min_by_key(|entry| entry.expires_at)
+                .map(|entry| entry.key().clone());
+            if let Some(oldest_key) = oldest_key {
+                self.beatmap_negative_cache.remove(&oldest_key);
+            }
+        }
+        self.beatmap_negative_cache
+            .insert(key, NegativeCacheEntry { kind, expires_at });
+    }
+
+    /// Removes any negative-cache entry for `key` (e.g. after a successful fetch).
+    pub fn negative_cache_evict(&self, key: &str) {
+        self.beatmap_negative_cache.remove(key);
     }
 
     /// Creates a new 24-hour web session token for `user_id`.
