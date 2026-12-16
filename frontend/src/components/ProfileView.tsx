@@ -4,7 +4,8 @@ import {
   formatLeaderboardRank,
   formatScoreNumber,
   formatUtcTimestamp,
-  MODES,
+  resolveRulesetTab,
+  RULESET_TABS,
 } from "../utils";
 import { CountryChip, RoleBadge } from "./Badges";
 import { ScoreCard } from "./ScoreCard";
@@ -14,7 +15,8 @@ interface ProfileViewProps {
   loading: boolean;
   error: string | null;
   mode: number;
-  onModeChange: (mode: number) => void;
+  rx?: boolean;
+  onModeChange: (mode: number, rx?: boolean) => void;
   onClose: () => void;
   onRetry: () => void;
 }
@@ -24,11 +26,12 @@ export function ProfileView({
   loading,
   error,
   mode,
+  rx = false,
   onModeChange,
   onClose,
   onRetry,
 }: ProfileViewProps) {
-  const activeMode = MODES.find((m) => m.id === mode) ?? MODES[0];
+  const activeTab = resolveRulesetTab(mode, rx);
 
   if (!error && (loading || !profile)) {
     return (
@@ -120,26 +123,40 @@ export function ProfileView({
         role="tablist"
         aria-label="Profile game mode selector"
       >
-        {MODES.map((m) => (
-          <button
-            type="button"
-            role="tab"
-            aria-selected={mode === m.id}
-            key={m.id}
-            className={`btn ${mode === m.id ? "active" : ""}`}
-            onClick={() => onModeChange(m.id)}
-          >
-            {m.label}
-            {m.experimental && <span className="mode-beta-pill">{m.statusTag}</span>}
-          </button>
-        ))}
+        {RULESET_TABS.map((t) => {
+          const isSelected = mode === t.mode && rx === t.rx;
+          return (
+            <button
+              type="button"
+              role="tab"
+              aria-selected={isSelected}
+              key={t.key}
+              className={`btn ${isSelected ? "active" : ""}`}
+              onClick={() => onModeChange(t.mode, t.rx)}
+            >
+              {t.label}
+              {t.isRelax && <span className="mode-relax-pill">{t.statusTag}</span>}
+              {t.experimental && <span className="mode-beta-pill">{t.statusTag}</span>}
+            </button>
+          );
+        })}
       </div>
 
-      {activeMode.experimental && (
+      {activeTab.isRelax && (
         <div className="notice-banner" style={{ marginBottom: 14 }}>
-          <strong>{activeMode.label} ({activeMode.statusTag}):</strong> Full frame-by-frame
-          replay simulation is active for <code>osu!standard</code> only; replays in this mode
-          use structural LZMA verification (<code>structural_only</code>).
+          <strong>{activeTab.label}:</strong> Separate Relax leaderboard, stats, and PP ranking.
+          Plays require <code>osu!standard + RX</code> with valid cursor reachability simulation (
+          <code>cursor_simulated</code>) on a Ranked or Approved beatmap.
+        </div>
+      )}
+
+      {activeTab.experimental && (
+        <div className="notice-banner" style={{ marginBottom: 14 }}>
+          <strong>
+            {activeTab.label} ({activeTab.statusTag}):
+          </strong>{" "}
+          Full frame-by-frame replay simulation is active for <code>osu!standard</code> only; replays
+          in this mode use structural LZMA verification (<code>structural_only</code>).
         </div>
       )}
 
@@ -177,8 +194,18 @@ export function ProfileView({
         </div>
         {profile.top_scores.length === 0 ? (
           <div className="empty-state">
-            No ranking-eligible scores in {activeMode.label} yet. Legacy <code>unverified</code>{" "}
-            and Relax <code>cursor_simulated</code> plays appear in Recent History below.
+            {activeTab.isRelax ? (
+              <>
+                No ranking-eligible Relax scores yet. Plays must use <code>osu!standard + RX</code>{" "}
+                and pass cursor simulation (<code>cursor_simulated</code>) on a Ranked or Approved beatmap.
+              </>
+            ) : (
+              <>
+                No ranking-eligible scores in {activeTab.label} yet. Legacy <code>unverified</code>{" "}
+                and Relax <code>cursor_simulated</code> plays appear in Recent History or the{" "}
+                <code>osu!standard (RX)</code> tab.
+              </>
+            )}
           </div>
         ) : (
           <div className="score-list">
@@ -195,7 +222,7 @@ export function ProfileView({
           <span className="muted">{profile.recent_scores.length} recent play(s)</span>
         </div>
         {profile.recent_scores.length === 0 ? (
-          <div className="empty-state">No recent plays recorded in {activeMode.label}.</div>
+          <div className="empty-state">No recent plays recorded in {activeTab.label}.</div>
         ) : (
           <div className="score-list">
             {profile.recent_scores.map((s) => (

@@ -1,4 +1,4 @@
-import type { ModeMeta, VerificationStatus } from "./types";
+import type { ModeMeta, RulesetTab, VerificationStatus } from "./types";
 
 export const MODES: ModeMeta[] = [
   {
@@ -30,6 +30,66 @@ export const MODES: ModeMeta[] = [
     statusTag: "Experimental",
   },
 ];
+
+export const RULESET_TABS: RulesetTab[] = [
+  {
+    key: "std",
+    mode: 0,
+    rx: false,
+    label: "osu!standard",
+    shortLabel: "osu!",
+    experimental: false,
+    isRelax: false,
+    statusTag: "Verified",
+  },
+  {
+    key: "std-rx",
+    mode: 0,
+    rx: true,
+    label: "osu!standard (RX)",
+    shortLabel: "osu!RX",
+    experimental: false,
+    isRelax: true,
+    statusTag: "Relax",
+  },
+  {
+    key: "taiko",
+    mode: 1,
+    rx: false,
+    label: "osu!taiko",
+    shortLabel: "Taiko",
+    experimental: true,
+    isRelax: false,
+    statusTag: "Beta",
+  },
+  {
+    key: "catch",
+    mode: 2,
+    rx: false,
+    label: "osu!catch",
+    shortLabel: "Catch",
+    experimental: true,
+    isRelax: false,
+    statusTag: "Beta",
+  },
+  {
+    key: "mania",
+    mode: 3,
+    rx: false,
+    label: "osu!mania",
+    shortLabel: "Mania",
+    experimental: true,
+    isRelax: false,
+    statusTag: "Experimental",
+  },
+];
+
+export function resolveRulesetTab(mode: number, rx = false): RulesetTab {
+  if (mode === 0 && rx) {
+    return RULESET_TABS.find((t) => t.mode === 0 && t.rx) ?? RULESET_TABS[0];
+  }
+  return RULESET_TABS.find((t) => t.mode === mode && !t.rx) ?? RULESET_TABS[0];
+}
 
 export function hasRankedActivity(
   rankedScore: number | null | undefined,
@@ -172,7 +232,7 @@ export function getVerificationMeta(status: VerificationStatus): VerificationMet
       return {
         label: "cursor_simulated",
         tone: "cursor",
-        title: "Relax mode: cursor & slider follow verified against .osu (unranked)",
+        title: "Relax cursor simulation verified. Eligible plays count only toward the RX leaderboard.",
       };
     case "structural_only":
       return {

@@ -8,19 +8,44 @@ use crate::auth::{
     hash_plaintext_password, to_safe_name, verify_osu_md5, verify_plaintext_password,
 };
 use crate::models::{
-    is_score_ranking_eligible, BeatmapRecord, BeatmapScoreEntry, ChannelRecord, LeaderboardEntry,
-    NewScoreInput, RecentScoreActivity, ReplayScoreMetadata, ScoreSubmissionOutcome,
-    ServerOverviewStats, UserRecord, UserScoreEntry, UserStatsRecord, PRIV_FULL_OWNER, PRIV_PLAYER,
+    is_relax_mod, is_score_ranking_eligible, is_score_rx_ranking_eligible, BeatmapRecord,
+    BeatmapScoreEntry, ChannelRecord, LeaderboardEntry, NewScoreInput, RecentScoreActivity,
+    ReplayScoreMetadata, ScoreSubmissionOutcome, ServerOverviewStats, UserRecord, UserScoreEntry,
+    UserStatsRecord, PRIV_FULL_OWNER, PRIV_PLAYER,
 };
 use crate::CoreError;
 
-/// SQL predicate matching `models::is_score_ranking_eligible` (`UNRANKED_MODS_MASK = 549464192`).
-const RANKING_ELIGIBLE_PREDICATE: &str = "(s.status = 2 AND (s.mods & 549464192) = 0 AND (s.verification_status = 'simulated_verified' OR (s.mode != 0 AND s.verification_status = 'structural_only')))";
+// Preserve legacy PBs without cached metadata. Known maps require Ranked or Approved
+// for competitive results. Map-local PBs on Qualified/Loved remain visible.
+const LOCAL_PB: &str = "(s.status = 2 AND (s.mods & 549464192) = 0 AND (s.verification_status = 'simulated_verified' OR (s.mode != 0 AND s.verification_status = 'structural_only')))";
+const LOCAL_RX_PB: &str = "(s.mode = 0 AND s.status = 2 AND (s.mods & 128) != 0 AND (s.mods & 549464064) = 0 AND s.verification_status = 'cursor_simulated')";
 
-fn ranking_eligible_predicate(alias: &str) -> String {
-    format!(
-        "({alias}.status = 2 AND ({alias}.mods & 549464192) = 0 AND ({alias}.verification_status = 'simulated_verified' OR ({alias}.mode != 0 AND {alias}.verification_status = 'structural_only')))"
-    )
+fn competitive_predicate(local: &str, alias: &str) -> String {
+    let pb = local.replace("s.", &format!("{alias}."));
+    format!("({pb} AND NOT EXISTS (SELECT 1 FROM beatmaps bm WHERE bm.md5 = {alias}.beatmap_md5 AND bm.status NOT IN (2,3)))")
+}
+
+static VANILLA_SQL: std::sync::LazyLock<String> =
+    std::sync::LazyLock::new(|| competitive_predicate(LOCAL_PB, "s"));
+static RELAX_SQL: std::sync::LazyLock<String> =
+    std::sync::LazyLock::new(|| competitive_predicate(LOCAL_RX_PB, "s"));
+
+fn compute_weighted_pp_and_acc(top_scores: &[(f64, f64)]) -> (f64, f64) {
+    let mut weighted_pp = 0.0_f64;
+    let mut weighted_acc_num = 0.0_f64;
+    let mut weighted_acc_den = 0.0_f64;
+    for (idx, (pp, acc)) in top_scores.iter().enumerate() {
+        let weight = 0.95_f64.powi(idx as i32);
+        weighted_pp += pp * weight;
+        weighted_acc_num += acc * weight;
+        weighted_acc_den += weight;
+    }
+    let accuracy = if weighted_acc_den > 0.0 {
+        weighted_acc_num / weighted_acc_den
+    } else {
+        100.0
+    };
+    (weighted_pp, accuracy)
 }
 
 /// Async SQLite database wrapper with embedded migrations.
@@ -53,7 +78,7 @@ impl Database {
 
         sqlx::migrate!("./migrations").run(&pool).await?;
         let db = Self { pool };
-        db.recalculate_all_ranking_stats().await?;
+        db.rebuild_stats(true).await?;
         Ok(db)
     }
 
@@ -64,9 +89,10 @@ impl Database {
     ) -> Result<(f64, i64, f64), CoreError> {
         let top_sql = format!(
             "SELECT s.pp, s.accuracy FROM scores s
-             WHERE s.user_id = ?1 AND s.mode = ?2 AND {RANKING_ELIGIBLE_PREDICATE}
+             WHERE s.user_id = ?1 AND s.mode = ?2 AND {vanilla}
              ORDER BY s.pp DESC, s.score DESC
-             LIMIT 100"
+             LIMIT 100",
+            vanilla = VANILLA_SQL.as_str()
         );
         let top_scores: Vec<(f64, f64)> = sqlx::query_as(&top_sql)
             .bind(user_id)
@@ -76,7 +102,8 @@ impl Database {
 
         let ranked_sql = format!(
             "SELECT COALESCE(SUM(s.score), 0) FROM scores s
-             WHERE s.user_id = ?1 AND s.mode = ?2 AND {RANKING_ELIGIBLE_PREDICATE}"
+             WHERE s.user_id = ?1 AND s.mode = ?2 AND {vanilla}",
+            vanilla = VANILLA_SQL.as_str()
         );
         let (ranked_score_sum,): (i64,) = sqlx::query_as(&ranked_sql)
             .bind(user_id)
@@ -84,20 +111,7 @@ impl Database {
             .fetch_one(&mut *conn)
             .await?;
 
-        let mut weighted_pp = 0.0_f64;
-        let mut weighted_acc_num = 0.0_f64;
-        let mut weighted_acc_den = 0.0_f64;
-        for (idx, (pp, acc)) in top_scores.iter().enumerate() {
-            let weight = 0.95_f64.powi(idx as i32);
-            weighted_pp += pp * weight;
-            weighted_acc_num += acc * weight;
-            weighted_acc_den += weight;
-        }
-        let new_accuracy = if weighted_acc_den > 0.0 {
-            weighted_acc_num / weighted_acc_den
-        } else {
-            100.0
-        };
+        let (weighted_pp, new_accuracy) = compute_weighted_pp_and_acc(&top_scores);
 
         sqlx::query(
             "UPDATE user_stats
@@ -117,19 +131,81 @@ impl Database {
         Ok((weighted_pp, ranked_score_sum, new_accuracy))
     }
 
+    async fn recompute_user_rx_stats_on_conn(
+        conn: &mut sqlx::SqliteConnection,
+        user_id: i64,
+    ) -> Result<(f64, i64, f64), CoreError> {
+        let top_sql = format!(
+            "SELECT s.pp, s.accuracy FROM scores s
+             WHERE s.user_id = ?1 AND {relax}
+             ORDER BY s.pp DESC, s.score DESC
+             LIMIT 100",
+            relax = RELAX_SQL.as_str()
+        );
+        let top_scores: Vec<(f64, f64)> = sqlx::query_as(&top_sql)
+            .bind(user_id)
+            .fetch_all(&mut *conn)
+            .await?;
+
+        let ranked_sql = format!(
+            "SELECT COALESCE(SUM(s.score), 0) FROM scores s
+             WHERE s.user_id = ?1 AND {relax}",
+            relax = RELAX_SQL.as_str()
+        );
+        let (ranked_score_sum,): (i64,) = sqlx::query_as(&ranked_sql)
+            .bind(user_id)
+            .fetch_one(&mut *conn)
+            .await?;
+
+        let (weighted_pp, new_accuracy) = compute_weighted_pp_and_acc(&top_scores);
+
+        sqlx::query(
+            "INSERT INTO user_stats_rx (user_id, ranked_score, accuracy, pp)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(user_id) DO UPDATE SET
+               ranked_score = excluded.ranked_score,
+               accuracy = excluded.accuracy,
+               pp = excluded.pp",
+        )
+        .bind(user_id)
+        .bind(ranked_score_sum)
+        .bind(new_accuracy)
+        .bind(weighted_pp)
+        .execute(&mut *conn)
+        .await?;
+
+        Ok((weighted_pp, ranked_score_sum, new_accuracy))
+    }
+
     /// Recalculates `pp`, `ranked_score`, and `accuracy` for all players strictly from ranking-eligible scores.
     /// Does not delete or modify historical `scores`, `total_score`, or `playcount`.
     pub async fn recalculate_all_ranking_stats(&self) -> Result<(), CoreError> {
+        self.rebuild_stats(false).await
+    }
+
+    async fn rebuild_stats(&self, rebuild_totals: bool) -> Result<(), CoreError> {
         let mut conn = self.pool.acquire().await?;
         sqlx::query("BEGIN IMMEDIATE").execute(&mut *conn).await?;
 
         let res: Result<(), CoreError> = async {
+            if rebuild_totals {
+                sqlx::raw_sql(include_str!("rebuild_standard_totals.sql"))
+                    .execute(&mut *conn)
+                    .await?;
+            }
             let rows: Vec<(i64, i64)> =
                 sqlx::query_as("SELECT user_id, mode FROM user_stats WHERE user_id != 1")
                     .fetch_all(&mut *conn)
                     .await?;
             for (user_id, mode) in rows {
                 Self::recompute_user_mode_stats_on_conn(&mut conn, user_id, mode).await?;
+            }
+            let rx_users: Vec<(i64,)> =
+                sqlx::query_as("SELECT user_id FROM user_stats_rx WHERE user_id != 1")
+                    .fetch_all(&mut *conn)
+                    .await?;
+            for (user_id,) in rx_users {
+                Self::recompute_user_rx_stats_on_conn(&mut conn, user_id).await?;
             }
             Ok(())
         }
@@ -231,6 +307,10 @@ impl Database {
                 .execute(&mut *tx)
                 .await?;
         }
+        sqlx::query("INSERT INTO user_stats_rx (user_id) VALUES (?1)")
+            .bind(user_id)
+            .execute(&mut *tx)
+            .await?;
 
         let user = sqlx::query_as::<_, UserRecord>("SELECT * FROM users WHERE id = ?1")
             .bind(user_id)
@@ -315,19 +395,46 @@ impl Database {
         Ok(stats)
     }
 
-    async fn compute_global_rank_on_conn(
+    /// Fetches Standard Relax (RX) stats for a user (`mode` is normalized to `0`).
+    pub async fn get_user_stats_rx(
+        &self,
+        user_id: i64,
+    ) -> Result<Option<UserStatsRecord>, CoreError> {
+        let stats = sqlx::query_as::<_, UserStatsRecord>(
+            "SELECT user_id, 0 AS mode, total_score, ranked_score, playcount, accuracy, pp
+             FROM user_stats_rx WHERE user_id = ?1",
+        )
+        .bind(user_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(stats)
+    }
+
+    async fn compute_global_rank_for_ruleset_on_conn(
         conn: &mut sqlx::SqliteConnection,
         user_id: i64,
         mode: i64,
+        rx: bool,
     ) -> Result<Option<i32>, CoreError> {
-        if user_id == 1 {
+        if user_id == 1 || (rx && mode != 0) {
             return Ok(None);
         }
+
+        let pred_s = if rx {
+            RELAX_SQL.as_str()
+        } else {
+            VANILLA_SQL.as_str()
+        };
+        let pred_es = if rx {
+            competitive_predicate(LOCAL_RX_PB, "es")
+        } else {
+            competitive_predicate(LOCAL_PB, "es")
+        };
 
         let user_eligible_sql = format!(
             "SELECT EXISTS(
                 SELECT 1 FROM scores s
-                WHERE s.user_id = ?1 AND s.mode = ?2 AND {RANKING_ELIGIBLE_PREDICATE}
+                WHERE s.user_id = ?1 AND s.mode = ?2 AND {pred_s}
             )"
         );
         let (has_eligible,): (i64,) = sqlx::query_as(&user_eligible_sql)
@@ -339,26 +446,31 @@ impl Database {
             return Ok(None);
         }
 
-        let es_predicate = ranking_eligible_predicate("es");
+        let (stats_table, mode_filter, self_mode_filter) = if rx {
+            ("user_stats_rx", "1 = 1", "1 = 1")
+        } else {
+            ("user_stats", "s.mode = ?1", "mode = ?1")
+        };
+
         let rank_sql = format!(
             "SELECT COUNT(*) + 1
-             FROM user_stats s
+             FROM {stats_table} s
              JOIN users u ON u.id = s.user_id
-             WHERE s.mode = ?1
+             WHERE {mode_filter}
                AND u.id != 1
                AND EXISTS (
                  SELECT 1 FROM scores es
-                 WHERE es.user_id = u.id AND es.mode = ?1 AND {es_predicate}
+                 WHERE es.user_id = u.id AND es.mode = ?1 AND {pred_es}
                )
                AND (
-                 s.pp > COALESCE((SELECT pp FROM user_stats WHERE user_id = ?2 AND mode = ?1), 0.0)
+                 s.pp > COALESCE((SELECT pp FROM {stats_table} WHERE user_id = ?2 AND {self_mode_filter}), 0.0)
                  OR (
-                   s.pp = COALESCE((SELECT pp FROM user_stats WHERE user_id = ?2 AND mode = ?1), 0.0)
-                   AND s.ranked_score > COALESCE((SELECT ranked_score FROM user_stats WHERE user_id = ?2 AND mode = ?1), 0)
+                   s.pp = COALESCE((SELECT pp FROM {stats_table} WHERE user_id = ?2 AND {self_mode_filter}), 0.0)
+                   AND s.ranked_score > COALESCE((SELECT ranked_score FROM {stats_table} WHERE user_id = ?2 AND {self_mode_filter}), 0)
                  )
                  OR (
-                   s.pp = COALESCE((SELECT pp FROM user_stats WHERE user_id = ?2 AND mode = ?1), 0.0)
-                   AND s.ranked_score = COALESCE((SELECT ranked_score FROM user_stats WHERE user_id = ?2 AND mode = ?1), 0)
+                   s.pp = COALESCE((SELECT pp FROM {stats_table} WHERE user_id = ?2 AND {self_mode_filter}), 0.0)
+                   AND s.ranked_score = COALESCE((SELECT ranked_score FROM {stats_table} WHERE user_id = ?2 AND {self_mode_filter}), 0)
                    AND u.id < ?2
                  )
                )"
@@ -372,6 +484,14 @@ impl Database {
         Ok(row.map(|r| r.0 as i32))
     }
 
+    async fn compute_global_rank_on_conn(
+        conn: &mut sqlx::SqliteConnection,
+        user_id: i64,
+        mode: i64,
+    ) -> Result<Option<i32>, CoreError> {
+        Self::compute_global_rank_for_ruleset_on_conn(conn, user_id, mode, false).await
+    }
+
     /// Computes a player's 1-based global PP rank for a mode (tie-broken by eligible
     /// `ranked_score`, then `user_id`), returning `None` when the user has zero
     /// ranking-eligible scores in that mode.
@@ -380,15 +500,38 @@ impl Database {
         Self::compute_global_rank_on_conn(&mut conn, user_id, mode).await
     }
 
-    /// Returns only ranking-eligible players ordered competitively by PP, eligible
-    /// `ranked_score`, and `user_id`.
-    pub async fn get_leaderboard(
+    /// Computes a player's 1-based global Standard Relax (RX) rank, returning `None`
+    /// when the user has zero ranking-eligible RX scores.
+    pub async fn get_global_rank_rx(&self, user_id: i64) -> Result<Option<i32>, CoreError> {
+        let mut conn = self.pool.acquire().await?;
+        Self::compute_global_rank_for_ruleset_on_conn(&mut conn, user_id, 0, true).await
+    }
+
+    async fn get_leaderboard_for_ruleset(
         &self,
         mode: i64,
+        rx: bool,
         limit: i64,
     ) -> Result<Vec<LeaderboardEntry>, CoreError> {
+        if rx && mode != 0 {
+            return Ok(Vec::new());
+        }
         let limit = limit.clamp(1, 100);
-        let es_predicate = ranking_eligible_predicate("es");
+        let (stats_table, mode_expr, mode_filter, es_predicate) = if rx {
+            (
+                "user_stats_rx",
+                "0 AS mode",
+                "1 = 1",
+                competitive_predicate(LOCAL_RX_PB, "es"),
+            )
+        } else {
+            (
+                "user_stats",
+                "s.mode",
+                "s.mode = ?1",
+                competitive_predicate(LOCAL_PB, "es"),
+            )
+        };
         let sql = format!(
             "WITH ranked_candidates AS (
                 SELECT
@@ -396,7 +539,7 @@ impl Database {
                     u.username,
                     u.country,
                     u.privileges,
-                    s.mode,
+                    {mode_expr},
                     s.pp,
                     s.accuracy,
                     s.playcount,
@@ -406,9 +549,9 @@ impl Database {
                         SELECT 1 FROM scores es
                         WHERE es.user_id = u.id AND es.mode = ?1 AND {es_predicate}
                     ) AS ranking_eligible
-                FROM user_stats s
+                FROM {stats_table} s
                 JOIN users u ON u.id = s.user_id
-                WHERE s.mode = ?1 AND u.id != 1
+                WHERE {mode_filter} AND u.id != 1
             )
             SELECT
                 ROW_NUMBER() OVER (ORDER BY pp DESC, ranked_score DESC, user_id ASC) AS rank,
@@ -429,12 +572,28 @@ impl Database {
              LIMIT ?2"
         );
         let rows = sqlx::query_as::<_, LeaderboardEntry>(&sql)
-            .bind(mode)
+            .bind(if rx { 0 } else { mode })
             .bind(limit)
             .fetch_all(&self.pool)
             .await?;
 
         Ok(rows)
+    }
+
+    /// Returns only ranking-eligible players ordered competitively by PP, eligible
+    /// `ranked_score`, and `user_id`.
+    pub async fn get_leaderboard(
+        &self,
+        mode: i64,
+        limit: i64,
+    ) -> Result<Vec<LeaderboardEntry>, CoreError> {
+        self.get_leaderboard_for_ruleset(mode, false, limit).await
+    }
+
+    /// Returns only Standard Relax (RX) ranking-eligible players ordered by RX PP,
+    /// eligible RX `ranked_score`, and `user_id`.
+    pub async fn get_leaderboard_rx(&self, limit: i64) -> Result<Vec<LeaderboardEntry>, CoreError> {
+        self.get_leaderboard_for_ruleset(0, true, limit).await
     }
 
     /// Looks up cached beatmap metadata by MD5 hash.
@@ -458,8 +617,32 @@ impl Database {
         Ok(row)
     }
 
+    async fn refresh_map_players(
+        conn: &mut sqlx::SqliteConnection,
+        md5: &str,
+    ) -> Result<(), CoreError> {
+        let players: Vec<(i64, i64)> = sqlx::query_as(
+            "SELECT DISTINCT user_id, mode FROM scores WHERE beatmap_md5 = ? AND status = 2",
+        )
+        .bind(md5)
+        .fetch_all(&mut *conn)
+        .await?;
+        for (id, mode) in players {
+            Self::recompute_user_mode_stats_on_conn(conn, id, mode).await?;
+            if mode == 0 {
+                Self::recompute_user_rx_stats_on_conn(conn, id).await?;
+            }
+        }
+        Ok(())
+    }
+
     /// Inserts or updates cached beatmap metadata.
     pub async fn upsert_beatmap(&self, b: &BeatmapRecord) -> Result<(), CoreError> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let previous: Option<i64> = sqlx::query_scalar("SELECT status FROM beatmaps WHERE md5 = ?")
+            .bind(&b.md5)
+            .fetch_optional(&mut *tx)
+            .await?;
         sqlx::query(
             "INSERT INTO beatmaps (id, set_id, md5, title, artist, version, creator, mode, status, stars, bpm, max_combo)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
@@ -488,88 +671,80 @@ impl Database {
         .bind(b.stars)
         .bind(b.bpm)
         .bind(b.max_combo)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
+        if previous != Some(b.status) {
+            Self::refresh_map_players(&mut tx, &b.md5).await?;
+        }
+        tx.commit().await?;
         Ok(())
     }
 
-    /// Fetches the top ranking-eligible scores on a beatmap (one personal best per player).
+    /// Rank the whole map before cutting the page, so the requester keeps their
+    /// true position even outside the top 50. Both results use one SQLite snapshot.
+    pub async fn get_beatmap_standings(
+        &self,
+        beatmap_md5: &str,
+        mode: i64,
+        rx: bool,
+        exact_mods: Option<i64>,
+        requester: Option<i64>,
+        limit: i64,
+    ) -> Result<Vec<BeatmapScoreEntry>, CoreError> {
+        if rx && mode != 0 {
+            return Ok(Vec::new());
+        }
+        let predicate = if rx { LOCAL_RX_PB } else { LOCAL_PB };
+        let order_clause = if rx {
+            "s.pp DESC, s.score DESC, s.id ASC"
+        } else {
+            "s.score DESC, s.id ASC"
+        };
+        let sql = format!(
+            "WITH ranked AS (
+                SELECT s.id, s.user_id,
+                       ROW_NUMBER() OVER (ORDER BY {order_clause}) AS map_rank
+                FROM scores s
+                WHERE s.beatmap_md5 = ?1 AND s.mode = ?2 AND s.user_id != 1 AND {predicate}
+                  AND (?3 IS NULL OR s.mods = ?3)
+             )
+             SELECT s.*, u.username, ranked.map_rank
+             FROM ranked JOIN scores s ON s.id = ranked.id
+             JOIN users u ON u.id = ranked.user_id
+             WHERE ranked.map_rank <= ?4 OR ranked.user_id = ?5
+             ORDER BY ranked.map_rank"
+        );
+        Ok(sqlx::query_as::<_, BeatmapScoreEntry>(&sql)
+            .bind(beatmap_md5)
+            .bind(mode)
+            .bind(exact_mods)
+            .bind(limit.clamp(0, 100))
+            .bind(requester)
+            .fetch_all(&self.pool)
+            .await?)
+    }
+
     pub async fn get_beatmap_scores(
         &self,
         beatmap_md5: &str,
         mode: i64,
         limit: i64,
     ) -> Result<Vec<BeatmapScoreEntry>, CoreError> {
-        let sql = format!(
-            "SELECT
-                s.id,
-                s.user_id,
-                u.username,
-                s.score,
-                s.max_combo,
-                s.count_50,
-                s.count_100,
-                s.count_300,
-                s.count_miss,
-                s.count_katu,
-                s.count_geki,
-                s.perfect,
-                s.mods,
-                s.pp,
-                s.verification_status,
-                s.created_at
-             FROM scores s
-             JOIN users u ON u.id = s.user_id
-             WHERE s.beatmap_md5 = ?1 AND s.mode = ?2 AND {RANKING_ELIGIBLE_PREDICATE}
-             ORDER BY s.score DESC, s.id ASC
-             LIMIT ?3"
-        );
-        let rows = sqlx::query_as::<_, BeatmapScoreEntry>(&sql)
-            .bind(beatmap_md5)
-            .bind(mode)
-            .bind(limit.clamp(1, 100))
-            .fetch_all(&self.pool)
-            .await?;
-        Ok(rows)
+        self.get_beatmap_standings(beatmap_md5, mode, false, None, None, limit.clamp(1, 100))
+            .await
     }
 
-    /// Fetches a specific player's ranking-eligible personal best score on a beatmap.
     pub async fn get_user_beatmap_best(
         &self,
         user_id: i64,
         beatmap_md5: &str,
         mode: i64,
     ) -> Result<Option<BeatmapScoreEntry>, CoreError> {
-        let sql = format!(
-            "SELECT
-                s.id,
-                s.user_id,
-                u.username,
-                s.score,
-                s.max_combo,
-                s.count_50,
-                s.count_100,
-                s.count_300,
-                s.count_miss,
-                s.count_katu,
-                s.count_geki,
-                s.perfect,
-                s.mods,
-                s.pp,
-                s.verification_status,
-                s.created_at
-             FROM scores s
-             JOIN users u ON u.id = s.user_id
-             WHERE s.user_id = ?1 AND s.beatmap_md5 = ?2 AND s.mode = ?3 AND {RANKING_ELIGIBLE_PREDICATE}
-             LIMIT 1"
-        );
-        let row = sqlx::query_as::<_, BeatmapScoreEntry>(&sql)
-            .bind(user_id)
-            .bind(beatmap_md5)
-            .bind(mode)
-            .fetch_optional(&self.pool)
-            .await?;
-        Ok(row)
+        Ok(self
+            .get_beatmap_standings(beatmap_md5, mode, false, None, Some(user_id), 0)
+            .await?
+            .into_iter()
+            .next())
     }
 
     /// Persists a submitted score, updates personal best status, and recalculates PP/acc/ranks.
@@ -581,19 +756,31 @@ impl Database {
         sqlx::query("BEGIN IMMEDIATE").execute(&mut *conn).await?;
 
         let result: Result<ScoreSubmissionOutcome, CoreError> = async {
+            let is_std_rx = input.mode == 0 && is_relax_mod(input.mods);
+
             let old_rank =
-                Self::compute_global_rank_on_conn(&mut conn, input.user_id, input.mode)
+                Self::compute_global_rank_for_ruleset_on_conn(&mut conn, input.user_id, input.mode, is_std_rx)
                     .await?
                     .unwrap_or(0);
 
-            let old_stats = sqlx::query_as::<_, UserStatsRecord>(
-                "SELECT user_id, mode, total_score, ranked_score, playcount, accuracy, pp
-                 FROM user_stats WHERE user_id = ?1 AND mode = ?2",
-            )
-            .bind(input.user_id)
-            .bind(input.mode)
-            .fetch_optional(&mut *conn)
-            .await?
+            let old_stats = if is_std_rx {
+                sqlx::query_as::<_, UserStatsRecord>(
+                    "SELECT user_id, 0 AS mode, total_score, ranked_score, playcount, accuracy, pp
+                     FROM user_stats_rx WHERE user_id = ?1",
+                )
+                .bind(input.user_id)
+                .fetch_optional(&mut *conn)
+                .await?
+            } else {
+                sqlx::query_as::<_, UserStatsRecord>(
+                    "SELECT user_id, mode, total_score, ranked_score, playcount, accuracy, pp
+                     FROM user_stats WHERE user_id = ?1 AND mode = ?2",
+                )
+                .bind(input.user_id)
+                .bind(input.mode)
+                .fetch_optional(&mut *conn)
+                .await?
+            }
             .unwrap_or(UserStatsRecord {
                 user_id: input.user_id,
                 mode: input.mode,
@@ -607,20 +794,36 @@ impl Database {
             let mut is_new_best = false;
             let new_eligible = input.passed
                 && input.beatmap_ranked
-                && is_score_ranking_eligible(input.mode, 2, input.mods, &input.verification_status);
+                && if is_std_rx {
+                    is_score_rx_ranking_eligible(
+                        input.mode,
+                        2,
+                        input.mods,
+                        &input.verification_status,
+                    )
+                } else {
+                    is_score_ranking_eligible(input.mode, 2, input.mods, &input.verification_status)
+                };
 
             let score_status: i64 = if !input.passed {
                 0
             } else if !new_eligible {
                 1
             } else {
+                let pb_pred = if is_std_rx { LOCAL_RX_PB } else { LOCAL_PB };
+                let pb_order = if is_std_rx {
+                    "s.pp DESC, s.score DESC, s.id ASC"
+                } else {
+                    "s.score DESC, s.id ASC"
+                };
                 let prev_sql = format!(
-                    "SELECT s.id, s.score FROM scores s
+                    "SELECT s.id, s.score, s.pp FROM scores s
                      WHERE s.user_id = ?1 AND s.beatmap_md5 = ?2 AND s.mode = ?3
-                       AND {RANKING_ELIGIBLE_PREDICATE}
+                       AND {pb_pred}
+                     ORDER BY {pb_order}
                      LIMIT 1"
                 );
-                let prev_best: Option<(i64, i64)> = sqlx::query_as(&prev_sql)
+                let prev_best: Option<(i64, i64, f64)> = sqlx::query_as(&prev_sql)
                     .bind(input.user_id)
                     .bind(&input.beatmap_md5)
                     .bind(input.mode)
@@ -628,15 +831,32 @@ impl Database {
                     .await?;
 
                 match prev_best {
-                    Some((prev_id, prev_score)) if input.score > prev_score => {
-                        sqlx::query("UPDATE scores SET status = 1 WHERE id = ?1")
-                            .bind(prev_id)
-                            .execute(&mut *conn)
-                            .await?;
-                        is_new_best = true;
-                        2
+                    Some((_, prev_score, prev_pp)) => {
+                        let beats_prev = if is_std_rx {
+                            (input.pp > prev_pp + 1e-9)
+                                || ((input.pp - prev_pp).abs() <= 1e-9 && input.score > prev_score)
+                        } else {
+                            input.score > prev_score
+                        };
+                        if beats_prev {
+                            let unaliased_pb_pred = pb_pred.replace("s.", "");
+                            let demote_sql = format!(
+                                "UPDATE scores SET status = 1
+                                 WHERE user_id = ?1 AND beatmap_md5 = ?2 AND mode = ?3
+                                   AND {unaliased_pb_pred}"
+                            );
+                            sqlx::query(&demote_sql)
+                                .bind(input.user_id)
+                                .bind(&input.beatmap_md5)
+                                .bind(input.mode)
+                                .execute(&mut *conn)
+                                .await?;
+                            is_new_best = true;
+                            2
+                        } else {
+                            1
+                        }
                     }
-                    Some(_) => 1,
                     None => {
                         is_new_best = true;
                         2
@@ -674,27 +894,44 @@ impl Database {
 
             let score_id = insert_res.last_insert_rowid();
 
-            let (weighted_pp, ranked_score_sum, new_accuracy) =
-                Self::recompute_user_mode_stats_on_conn(&mut conn, input.user_id, input.mode).await?;
+            let (weighted_pp, ranked_score_sum, new_accuracy) = if is_std_rx {
+                Self::recompute_user_rx_stats_on_conn(&mut conn, input.user_id).await?
+            } else {
+                Self::recompute_user_mode_stats_on_conn(&mut conn, input.user_id, input.mode).await?
+            };
 
             let new_total_score = old_stats.total_score + input.score;
             let new_playcount = old_stats.playcount + 1;
 
-            sqlx::query(
-                "UPDATE user_stats
-                 SET total_score = ?3,
-                     playcount = ?4
-                 WHERE user_id = ?1 AND mode = ?2",
-            )
-            .bind(input.user_id)
-            .bind(input.mode)
-            .bind(new_total_score)
-            .bind(new_playcount)
-            .execute(&mut *conn)
-            .await?;
+            if is_std_rx {
+                sqlx::query(
+                    "UPDATE user_stats_rx
+                     SET total_score = ?2,
+                         playcount = ?3
+                     WHERE user_id = ?1",
+                )
+                .bind(input.user_id)
+                .bind(new_total_score)
+                .bind(new_playcount)
+                .execute(&mut *conn)
+                .await?;
+            } else {
+                sqlx::query(
+                    "UPDATE user_stats
+                     SET total_score = ?3,
+                         playcount = ?4
+                     WHERE user_id = ?1 AND mode = ?2",
+                )
+                .bind(input.user_id)
+                .bind(input.mode)
+                .bind(new_total_score)
+                .bind(new_playcount)
+                .execute(&mut *conn)
+                .await?;
+            }
 
             let new_rank =
-                Self::compute_global_rank_on_conn(&mut conn, input.user_id, input.mode)
+                Self::compute_global_rank_for_ruleset_on_conn(&mut conn, input.user_id, input.mode, is_std_rx)
                     .await?
                     .unwrap_or(0);
 
@@ -736,13 +973,22 @@ impl Database {
         }
     }
 
-    /// Returns a player's ranking-eligible top PP plays for their Web UI profile.
-    pub async fn get_user_top_scores(
+    /// Returns a player's ranking-eligible top PP plays for either Vanilla or Standard Relax (`rx`).
+    pub async fn get_user_top_scores_for_ruleset(
         &self,
         user_id: i64,
         mode: i64,
+        rx: bool,
         limit: i64,
     ) -> Result<Vec<UserScoreEntry>, CoreError> {
+        if rx && mode != 0 {
+            return Ok(Vec::new());
+        }
+        let pred = if rx {
+            RELAX_SQL.as_str()
+        } else {
+            VANILLA_SQL.as_str()
+        };
         let sql = format!(
             "SELECT
                 s.id,
@@ -762,27 +1008,47 @@ impl Database {
                 s.created_at
              FROM scores s
              LEFT JOIN beatmaps b ON b.md5 = s.beatmap_md5
-             WHERE s.user_id = ?1 AND s.mode = ?2 AND {RANKING_ELIGIBLE_PREDICATE}
+             WHERE s.user_id = ?1 AND s.mode = ?2 AND {pred}
              ORDER BY s.pp DESC, s.score DESC
              LIMIT ?3"
         );
         let rows = sqlx::query_as::<_, UserScoreEntry>(&sql)
             .bind(user_id)
-            .bind(mode)
+            .bind(if rx { 0 } else { mode })
             .bind(limit.clamp(1, 50))
             .fetch_all(&self.pool)
             .await?;
         Ok(rows)
     }
 
-    /// Returns a player's full recent play history (including legacy/unverified and unranked plays),
-    /// with `verification_status` and `ranking_eligible` explicitly labeled.
-    pub async fn get_user_recent_scores(
+    /// Returns a player's Vanilla ranking-eligible top PP plays for their Web UI profile.
+    pub async fn get_user_top_scores(
         &self,
         user_id: i64,
         mode: i64,
         limit: i64,
     ) -> Result<Vec<UserScoreEntry>, CoreError> {
+        self.get_user_top_scores_for_ruleset(user_id, mode, false, limit)
+            .await
+    }
+
+    /// Returns a player's recent play history for either Vanilla (`rx=false`, all scores) or
+    /// Standard Relax (`rx=true`, only `mods & 128 != 0`), with `ranking_eligible` per ruleset.
+    pub async fn get_user_recent_scores_for_ruleset(
+        &self,
+        user_id: i64,
+        mode: i64,
+        rx: bool,
+        limit: i64,
+    ) -> Result<Vec<UserScoreEntry>, CoreError> {
+        if rx && mode != 0 {
+            return Ok(Vec::new());
+        }
+        let (pred, rx_filter) = if rx {
+            (RELAX_SQL.as_str(), " AND (s.mods & 128) != 0")
+        } else {
+            (VANILLA_SQL.as_str(), "")
+        };
         let sql = format!(
             "SELECT
                 s.id,
@@ -798,28 +1064,46 @@ impl Database {
                 s.pp,
                 s.status,
                 s.verification_status,
-                ({RANKING_ELIGIBLE_PREDICATE}) AS ranking_eligible,
+                ({pred}) AS ranking_eligible,
                 s.created_at
              FROM scores s
              LEFT JOIN beatmaps b ON b.md5 = s.beatmap_md5
-             WHERE s.user_id = ?1 AND s.mode = ?2
+             WHERE s.user_id = ?1 AND s.mode = ?2{rx_filter}
              ORDER BY s.id DESC
              LIMIT ?3"
         );
         let rows = sqlx::query_as::<_, UserScoreEntry>(&sql)
             .bind(user_id)
-            .bind(mode)
+            .bind(if rx { 0 } else { mode })
             .bind(limit.clamp(1, 50))
             .fetch_all(&self.pool)
             .await?;
         Ok(rows)
     }
 
-    /// Returns the latest ranking-eligible public score activities across all players.
-    pub async fn get_recent_eligible_scores(
+    /// Returns a player's full recent play history (including legacy/unverified and unranked plays),
+    /// with `verification_status` and `ranking_eligible` explicitly labeled.
+    pub async fn get_user_recent_scores(
         &self,
+        user_id: i64,
+        mode: i64,
+        limit: i64,
+    ) -> Result<Vec<UserScoreEntry>, CoreError> {
+        self.get_user_recent_scores_for_ruleset(user_id, mode, false, limit)
+            .await
+    }
+
+    /// Returns the latest ranking-eligible public score activities for Vanilla (`rx=false`) or Standard Relax (`rx=true`).
+    pub async fn get_recent_eligible_scores_for_ruleset(
+        &self,
+        rx: bool,
         limit: i64,
     ) -> Result<Vec<RecentScoreActivity>, CoreError> {
+        let pred = if rx {
+            RELAX_SQL.as_str()
+        } else {
+            VANILLA_SQL.as_str()
+        };
         let sql = format!(
             "SELECT
                 s.id,
@@ -842,7 +1126,7 @@ impl Database {
              FROM scores s
              JOIN users u ON u.id = s.user_id
              LEFT JOIN beatmaps b ON b.md5 = s.beatmap_md5
-             WHERE u.id != 1 AND {RANKING_ELIGIBLE_PREDICATE}
+             WHERE u.id != 1 AND {pred}
              ORDER BY s.id DESC
              LIMIT ?1"
         );
@@ -851,6 +1135,15 @@ impl Database {
             .fetch_all(&self.pool)
             .await?;
         Ok(rows)
+    }
+
+    /// Returns the latest Vanilla ranking-eligible public score activities across all players.
+    pub async fn get_recent_eligible_scores(
+        &self,
+        limit: i64,
+    ) -> Result<Vec<RecentScoreActivity>, CoreError> {
+        self.get_recent_eligible_scores_for_ruleset(false, limit)
+            .await
     }
 
     /// Fetches public score metadata required to package a `.osr` download for `score_id`.
@@ -1029,11 +1322,20 @@ impl Database {
         md5: &str,
         status: i64,
     ) -> Result<Option<BeatmapRecord>, CoreError> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let previous: Option<i64> = sqlx::query_scalar("SELECT status FROM beatmaps WHERE md5 = ?")
+            .bind(md5)
+            .fetch_optional(&mut *tx)
+            .await?;
         sqlx::query("UPDATE beatmaps SET status = ?2 WHERE md5 = ?1")
             .bind(md5)
             .bind(status)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await?;
+        if previous != Some(status) {
+            Self::refresh_map_players(&mut tx, md5).await?;
+        }
+        tx.commit().await?;
         self.get_beatmap_by_md5(md5).await
     }
 
@@ -1408,6 +1710,385 @@ mod tests {
 
     #[test]
     fn ranking_eligible_predicate_matches_constant() {
-        assert_eq!(ranking_eligible_predicate("s"), RANKING_ELIGIBLE_PREDICATE);
+        assert_eq!(competitive_predicate(LOCAL_PB, "s"), VANILLA_SQL.as_str());
+        assert_eq!(competitive_predicate(LOCAL_RX_PB, "s"), RELAX_SQL.as_str());
+    }
+
+    #[tokio::test]
+    async fn relax_leaderboard_and_stats_stay_isolated_from_vanilla() {
+        use crate::models::is_score_rx_ranking_eligible;
+
+        assert!(is_score_rx_ranking_eligible(0, 2, 128, "cursor_simulated"));
+        assert!(!is_score_rx_ranking_eligible(0, 2, 128, "unverified"));
+        assert!(!is_score_rx_ranking_eligible(0, 2, 0, "simulated_verified"));
+        assert!(!is_score_rx_ranking_eligible(
+            0,
+            2,
+            128 | (1 << 29),
+            "cursor_simulated"
+        ));
+        assert!(!is_score_rx_ranking_eligible(1, 2, 128, "cursor_simulated"));
+
+        let tmp_db = std::env::temp_dir().join(format!(
+            "osu_rustmambo_rx_{}.db",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let url = format!("sqlite://{}", tmp_db.display());
+        let db = Database::connect(&url).await.unwrap();
+
+        let rx_player = db
+            .create_user("RxStar", "rx@example.com", "password123", "TH", false)
+            .await
+            .unwrap();
+        let vanilla_player = db
+            .create_user("VnStar", "vn@example.com", "password123", "TH", false)
+            .await
+            .unwrap();
+
+        // Legacy unverified RX play must stay in RX history without inflating RX PP.
+        sqlx::query(
+            "INSERT INTO scores (
+                user_id, beatmap_md5, mode, score, max_combo,
+                count_300, count_100, count_50, count_miss, count_katu, count_geki,
+                perfect, mods, grade, accuracy, pp, status, verification_status
+             ) VALUES (?1, '11111111111111111111111111111111', 0, 999999, 300, 200, 0, 0, 0, 0, 0, 1, 128, 'X', 100.0, 888.0, 2, 'unverified')",
+        )
+        .bind(rx_player.id)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+
+        // Genuine cursor_simulated RX score awards RX PP without polluting Vanilla.
+        db.save_score_and_update_stats(&NewScoreInput {
+            user_id: rx_player.id,
+            beatmap_md5: "22222222222222222222222222222222".to_string(),
+            mode: 0,
+            score: 120_000,
+            max_combo: 120,
+            count_300: 118,
+            count_100: 2,
+            count_50: 0,
+            count_miss: 0,
+            count_katu: 1,
+            count_geki: 15,
+            perfect: true,
+            mods: 128,
+            grade: "S".to_string(),
+            accuracy: 98.89,
+            pp: 64.5,
+            passed: true,
+            beatmap_ranked: true,
+            verification_status: "cursor_simulated".to_string(),
+        })
+        .await
+        .unwrap();
+
+        // Genuine Vanilla play on the same beatmap stays completely separate.
+        db.save_score_and_update_stats(&NewScoreInput {
+            user_id: vanilla_player.id,
+            beatmap_md5: "22222222222222222222222222222222".to_string(),
+            mode: 0,
+            score: 90_000,
+            max_combo: 100,
+            count_300: 95,
+            count_100: 5,
+            count_50: 0,
+            count_miss: 0,
+            count_katu: 2,
+            count_geki: 12,
+            perfect: true,
+            mods: 0,
+            grade: "S".to_string(),
+            accuracy: 96.67,
+            pp: 55.0,
+            passed: true,
+            beatmap_ranked: true,
+            verification_status: "simulated_verified".to_string(),
+        })
+        .await
+        .unwrap();
+
+        db.recalculate_all_ranking_stats().await.unwrap();
+
+        // RxStar: RX ranked #1 (64.5pp, 120k), Vanilla Unranked (None, 0pp, 0)
+        assert_eq!(db.get_global_rank_rx(rx_player.id).await.unwrap(), Some(1));
+        assert_eq!(db.get_global_rank(rx_player.id, 0).await.unwrap(), None);
+        let rx_stats = db.get_user_stats_rx(rx_player.id).await.unwrap().unwrap();
+        assert!((rx_stats.pp - 64.5).abs() < 1e-6);
+        assert_eq!(rx_stats.ranked_score, 120_000);
+        let rx_as_vanilla = db.get_user_stats(rx_player.id, 0).await.unwrap().unwrap();
+        assert!((rx_as_vanilla.pp - 0.0).abs() < 1e-6);
+        assert_eq!(rx_as_vanilla.ranked_score, 0);
+
+        // VnStar: Vanilla ranked #1 (55.0pp, 90k), RX Unranked (None, 0pp, 0)
+        assert_eq!(
+            db.get_global_rank(vanilla_player.id, 0).await.unwrap(),
+            Some(1)
+        );
+        assert_eq!(
+            db.get_global_rank_rx(vanilla_player.id).await.unwrap(),
+            None
+        );
+
+        // Separate leaderboards match respective ranks and exclude the other ruleset
+        let lb_rx = db.get_leaderboard_rx(10).await.unwrap();
+        assert_eq!(lb_rx.len(), 1);
+        assert_eq!(lb_rx[0].username, "RxStar");
+        assert_eq!(lb_rx[0].rank, Some(1));
+
+        let lb_vn = db.get_leaderboard(0, 10).await.unwrap();
+        assert_eq!(lb_vn.len(), 1);
+        assert_eq!(lb_vn[0].username, "VnStar");
+        assert_eq!(lb_vn[0].rank, Some(1));
+
+        // RxStar's RX recent history keeps both unverified legacy RX and verified RX
+        let rx_recent = db
+            .get_user_recent_scores_for_ruleset(rx_player.id, 0, true, 10)
+            .await
+            .unwrap();
+        assert_eq!(rx_recent.len(), 2);
+        assert_eq!(rx_recent.iter().filter(|s| s.ranking_eligible).count(), 1);
+
+        let md5 = "22222222222222222222222222222222";
+        sqlx::query(
+            "INSERT INTO beatmaps(id,set_id,md5,title,artist,version,creator,status)
+            VALUES (1,1,?,'T','A','V','C',2)",
+        )
+        .bind(md5)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        for status in [4, 5] {
+            db.update_beatmap_status(md5, status).await.unwrap();
+            assert_eq!(db.get_global_rank_rx(rx_player.id).await.unwrap(), None);
+            assert_eq!(
+                db.get_global_rank(vanilla_player.id, 0).await.unwrap(),
+                None
+            );
+            assert_eq!(
+                db.get_user_stats_rx(rx_player.id)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .ranked_score,
+                0
+            );
+            assert_eq!(
+                db.get_user_stats(vanilla_player.id, 0)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .ranked_score,
+                0
+            );
+            assert_eq!(db.get_beatmap_scores(md5, 0, 10).await.unwrap().len(), 1);
+            db.update_beatmap_status(md5, 3).await.unwrap();
+            assert_eq!(db.get_global_rank_rx(rx_player.id).await.unwrap(), Some(1));
+            assert_eq!(
+                db.get_global_rank(vanilla_player.id, 0).await.unwrap(),
+                Some(1)
+            );
+        }
+        db.pool.close().await;
+        for _ in 0..2 {
+            let reopened = Database::connect(&url).await.unwrap();
+            let stats = reopened
+                .get_user_stats_rx(rx_player.id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                (stats.total_score, stats.playcount, stats.ranked_score),
+                (1_119_999, 2, 120_000)
+            );
+            reopened.pool.close().await;
+        }
+
+        let _ = std::fs::remove_file(&tmp_db);
+        let _ = std::fs::remove_file(format!("{}-wal", tmp_db.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", tmp_db.display()));
+    }
+
+    #[tokio::test]
+    async fn rx_pb_and_beatmap_standings_rank_by_pp_over_score() {
+        let tmp_db = std::env::temp_dir().join(format!(
+            "osu_rustmambo_rx_pp_pb_{}.db",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let url = format!("sqlite://{}", tmp_db.display());
+        let db = Database::connect(&url).await.unwrap();
+
+        let p1 = db
+            .create_user("RxDtHero", "rxdt@example.com", "password123", "TH", false)
+            .await
+            .unwrap();
+        let p2 = db
+            .create_user("RxNmAcc", "rxnm@example.com", "password123", "TH", false)
+            .await
+            .unwrap();
+        let stale_user = db
+            .create_user("StaleZero", "stale@example.com", "password123", "TH", false)
+            .await
+            .unwrap();
+
+        let md5 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        db.upsert_beatmap(&BeatmapRecord {
+            id: 700_001,
+            set_id: 700_000,
+            md5: md5.to_string(),
+            title: "RX PP Map".to_string(),
+            artist: "Mambo".to_string(),
+            version: "Insane".to_string(),
+            creator: "Tester".to_string(),
+            mode: 0,
+            status: 2,
+            stars: 4.5,
+            bpm: 180.0,
+            max_combo: 100,
+        })
+        .await
+        .unwrap();
+
+        // 1. p1 sets NM+RX 29,800 (200pp), then HDDT+RX 29,600 (450pp): lower score but higher PP must replace PB.
+        db.save_score_and_update_stats(&NewScoreInput {
+            user_id: p1.id,
+            beatmap_md5: md5.to_string(),
+            mode: 0,
+            score: 29_800,
+            max_combo: 100,
+            count_300: 99,
+            count_100: 1,
+            count_50: 0,
+            count_miss: 0,
+            count_katu: 1,
+            count_geki: 20,
+            perfect: true,
+            mods: 128,
+            grade: "S".to_string(),
+            accuracy: 99.33,
+            pp: 200.0,
+            passed: true,
+            beatmap_ranked: true,
+            verification_status: "cursor_simulated".to_string(),
+        })
+        .await
+        .unwrap();
+
+        let dt_outcome = db
+            .save_score_and_update_stats(&NewScoreInput {
+                user_id: p1.id,
+                beatmap_md5: md5.to_string(),
+                mode: 0,
+                score: 29_600,
+                max_combo: 100,
+                count_300: 98,
+                count_100: 2,
+                count_50: 0,
+                count_miss: 0,
+                count_katu: 2,
+                count_geki: 20,
+                perfect: true,
+                mods: 128 | 64 | 8,
+                grade: "SH".to_string(),
+                accuracy: 98.67,
+                pp: 450.0,
+                passed: true,
+                beatmap_ranked: true,
+                verification_status: "cursor_simulated".to_string(),
+            })
+            .await
+            .unwrap();
+        assert!(dt_outcome.is_new_best);
+        let p1_stats = db.get_user_stats_rx(p1.id).await.unwrap().unwrap();
+        assert!((p1_stats.pp - 450.0).abs() < 1e-6);
+
+        // 2. p2 sets higher score (29,900) but lower PP (180pp): beatmap RX standings must still rank p1 #1.
+        db.save_score_and_update_stats(&NewScoreInput {
+            user_id: p2.id,
+            beatmap_md5: md5.to_string(),
+            mode: 0,
+            score: 29_900,
+            max_combo: 100,
+            count_300: 99,
+            count_100: 1,
+            count_50: 0,
+            count_miss: 0,
+            count_katu: 1,
+            count_geki: 20,
+            perfect: true,
+            mods: 128,
+            grade: "S".to_string(),
+            accuracy: 99.33,
+            pp: 180.0,
+            passed: true,
+            beatmap_ranked: true,
+            verification_status: "cursor_simulated".to_string(),
+        })
+        .await
+        .unwrap();
+
+        // 3. Even if BanchoBot (user_id=1) has a row, get_beatmap_standings must exclude it.
+        sqlx::query(
+            "INSERT INTO scores (
+                user_id, beatmap_md5, mode, score, max_combo,
+                count_300, count_100, count_50, count_miss, mods, grade, accuracy, pp, status, verification_status
+             ) VALUES (1, ?1, 0, 999999, 100, 100, 0, 0, 0, 128, 'X', 100.0, 999.0, 2, 'cursor_simulated')",
+        )
+        .bind(md5)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+
+        let standings = db
+            .get_beatmap_standings(md5, 0, true, None, Some(p2.id), 50)
+            .await
+            .unwrap();
+        assert_eq!(standings.len(), 2);
+        assert_eq!(standings[0].user_id, p1.id);
+        assert_eq!(standings[0].map_rank, 1);
+        assert_eq!(standings[1].user_id, p2.id);
+        assert_eq!(standings[1].map_rank, 2);
+
+        // 4. Reopening Database::connect resets stale mode=0 totals for users with zero mode=0 scores.
+        sqlx::query(
+            "UPDATE user_stats SET total_score = 12345, playcount = 7 WHERE user_id = ?1 AND mode = 0",
+        )
+        .bind(stale_user.id)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "UPDATE user_stats_rx SET total_score = 54321, playcount = 9 WHERE user_id = ?1",
+        )
+        .bind(stale_user.id)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+
+        db.pool.close().await;
+        let reopened = Database::connect(&url).await.unwrap();
+        let stale_vn = reopened
+            .get_user_stats(stale_user.id, 0)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!((stale_vn.total_score, stale_vn.playcount), (0, 0));
+        let stale_rx = reopened
+            .get_user_stats_rx(stale_user.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!((stale_rx.total_score, stale_rx.playcount), (0, 0));
+        reopened.pool.close().await;
+
+        let _ = std::fs::remove_file(&tmp_db);
+        let _ = std::fs::remove_file(format!("{}-wal", tmp_db.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", tmp_db.display()));
     }
 }

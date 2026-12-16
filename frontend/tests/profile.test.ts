@@ -162,3 +162,30 @@ test("reset hides the profile and prevents a late response from reappearing", as
   assert.equal(store.getState().profile, null);
   assert.equal(store.getState().userId, null);
 });
+
+test("tracks Vanilla and osu!standard (RX) profiles independently without stale cache", async () => {
+  const seenCalls: Array<{ userId: number; mode: number; rx: boolean }> = [];
+  const fetcher: ProfileFetcher = async (userId, mode, _signal, rx = false) => {
+    seenCalls.push({ userId, mode, rx });
+    return {
+      ...makeProfile(userId, mode),
+      rx,
+    };
+  };
+  const store = new ProfileRequests(fetcher);
+
+  await store.load(2, 0, { rx: false });
+  assert.equal(store.getState().rx, false);
+  assert.equal(store.getState().profile?.rx, false);
+
+  await store.load(2, 0, { rx: true });
+  assert.equal(store.getState().rx, true);
+  assert.equal(store.getState().profile?.rx, true);
+
+  await store.retry();
+  assert.deepEqual(seenCalls, [
+    { userId: 2, mode: 0, rx: false },
+    { userId: 2, mode: 0, rx: true },
+    { userId: 2, mode: 0, rx: true },
+  ]);
+});

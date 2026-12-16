@@ -34,7 +34,8 @@ import {
   formatLeaderboardRank,
   formatScoreNumber,
   hasRankedActivity,
-  MODES,
+  resolveRulesetTab,
+  RULESET_TABS,
 } from "./utils";
 
 type ViewTab = "overview" | "profile" | "connect";
@@ -43,26 +44,29 @@ interface InitialRoute {
   tab: ViewTab;
   playerId: number | null;
   mode: number;
+  rx: boolean;
 }
 
 function readInitialRoute(): InitialRoute {
   if (typeof window === "undefined") {
-    return { tab: "overview", playerId: null, mode: 0 };
+    return { tab: "overview", playerId: null, mode: 0, rx: false };
   }
   const params = new URLSearchParams(window.location.search);
   const rawMode = Number(params.get("mode") ?? "0");
   const mode = Number.isInteger(rawMode) && rawMode >= 0 && rawMode <= 3 ? rawMode : 0;
+  const rxParam = params.get("rx");
+  const rx = mode === 0 && (rxParam === "1" || rxParam === "true");
   const playerParam = params.get("player");
   if (playerParam) {
     const id = Number(playerParam);
     if (Number.isInteger(id) && id > 0) {
-      return { tab: "profile", playerId: id, mode };
+      return { tab: "profile", playerId: id, mode, rx };
     }
   }
   if (params.get("view") === "connect") {
-    return { tab: "connect", playerId: null, mode };
+    return { tab: "connect", playerId: null, mode, rx };
   }
-  return { tab: "overview", playerId: null, mode };
+  return { tab: "overview", playerId: null, mode, rx };
 }
 
 function useProfileRequests() {
@@ -86,17 +90,19 @@ export default function App() {
     initialRoute.playerId,
   );
   const [profileMode, setProfileMode] = useState(initialRoute.mode);
+  const [profileRx, setProfileRx] = useState(initialRoute.rx);
   const { store: profileRequests, state: profileState } = useProfileRequests();
 
   const [stats, setStats] = useState<ServerStats | null>(null);
   const [serverOnline, setServerOnline] = useState<boolean | null>(null);
   const [lastUpdated, setLastUpdated] = useState<string | null>(null);
-  const [mode, setMode] = useState(0);
+  const [mode, setMode] = useState(initialRoute.mode);
+  const [rx, setRx] = useState(initialRoute.rx);
 
   const [leaderboard, setLeaderboard] = useState<LeaderboardRow[]>([]);
   const [online, setOnline] = useState<OnlinePlayer[]>([]);
   const [recentActivity, setRecentActivity] = useState<RecentScoreActivity[]>([]);
-  const [loadingBoard, setLoadingBoard] = useState<boolean>(true);
+  const [loadedTab, setLoadedTab] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState<boolean>(false);
   const [boardError, setBoardError] = useState<string | null>(null);
   const [dashboardWarnings, setDashboardWarnings] = useState<string[]>([]);
@@ -126,7 +132,8 @@ export default function App() {
 
   const isStaff = currentUser?.role === "owner" || currentUser?.role === "admin";
   const isOwner = currentUser?.role === "owner";
-  const activeMode = MODES.find((m) => m.id === mode) ?? MODES[0];
+  const activeTab = resolveRulesetTab(mode, rx);
+  const loadingBoard = loadedTab !== activeTab.key;
 
   const devserverCmd = buildDevserverCommand(
     stats?.domain,
@@ -136,20 +143,32 @@ export default function App() {
   function syncUrl(
     tab: ViewTab,
     playerId: number | null,
-    modeForProfile?: number,
+    targetMode?: number,
+    targetRx = false,
   ) {
     if (typeof window === "undefined") return;
     const url = new URL(window.location.href);
     url.searchParams.delete("player");
     url.searchParams.delete("view");
     url.searchParams.delete("mode");
+    url.searchParams.delete("rx");
     if (tab === "profile" && playerId) {
       url.searchParams.set("player", String(playerId));
-      if (modeForProfile !== undefined) {
-        url.searchParams.set("mode", String(modeForProfile));
+      if (targetMode !== undefined) {
+        url.searchParams.set("mode", String(targetMode));
+        if (targetMode === 0 && targetRx) {
+          url.searchParams.set("rx", "1");
+        }
       }
     } else if (tab === "connect") {
       url.searchParams.set("view", "connect");
+    } else if (tab === "overview") {
+      const resolvedMode = targetMode ?? 0;
+      if (resolvedMode !== 0) {
+        url.searchParams.set("mode", String(resolvedMode));
+      } else if (targetRx) {
+        url.searchParams.set("rx", "1");
+      }
     }
     window.history.pushState({}, "", url.toString());
   }
@@ -167,15 +186,18 @@ export default function App() {
     }
   }, []);
 
-  const refreshData = useCallback(async (selectedMode: number, silent = false) => {
-    const manualId = silent ? null : ++manualRefreshId.current;
-    if (!silent) {
-      setRefreshing(true);
-    }
-    const requestId = ++dashboardRequestId.current;
+  const refreshData = useCallback(
+    async (selectedMode: number, silent = false, selectedRx = false) => {
+      const manualId = silent ? null : ++manualRefreshId.current;
+      if (!silent) {
+        setRefreshing(true);
+      }
+      const requestId = ++dashboardRequestId.current;
 
-    try {
-      const results = await loadDashboardResults(selectedMode);
+      try {
+        const results = await loadDashboardResults(selectedMode, {
+          rx: selectedMode === 0 && selectedRx,
+        });
       if (requestId !== dashboardRequestId.current) return;
 
       const view = dashboardViewFromResults(results);
@@ -199,12 +221,15 @@ export default function App() {
     } catch (err) {
       if (requestId !== dashboardRequestId.current) return;
       setServerOnline(false);
+      setLeaderboard([]);
+      setRecentActivity([]);
+      setRecentUnavailable(true);
       setBoardError(
         err instanceof Error ? err.message : "Unable to reach server API",
       );
     } finally {
       if (requestId === dashboardRequestId.current) {
-        setLoadingBoard(false);
+        setLoadedTab(resolveRulesetTab(selectedMode, selectedRx).key);
       }
       if (manualId !== null && manualId === manualRefreshId.current) {
         setRefreshing(false);
@@ -268,46 +293,50 @@ export default function App() {
     [clearSession],
   );
 
-  function openProfile(userId: number, selectedMode = mode) {
+  function openProfile(userId: number, selectedMode = mode, selectedRx = rx) {
+    const normalizedRx = selectedMode === 0 && selectedRx;
     setSelectedPlayerId(userId);
     setProfileMode(selectedMode);
+    setProfileRx(normalizedRx);
     setActiveView("profile");
-    syncUrl("profile", userId, selectedMode);
+    syncUrl("profile", userId, selectedMode, normalizedRx);
   }
 
-  function changeProfileMode(nextMode: number) {
+  function changeProfileMode(nextMode: number, nextRx = false) {
+    const normalizedRx = nextMode === 0 && nextRx;
     setProfileMode(nextMode);
+    setProfileRx(normalizedRx);
     if (selectedPlayerId !== null) {
-      syncUrl("profile", selectedPlayerId, nextMode);
+      syncUrl("profile", selectedPlayerId, nextMode, normalizedRx);
     }
   }
 
   function closeProfile() {
     setActiveView("overview");
     setSelectedPlayerId(null);
-    syncUrl("overview", null);
+    syncUrl("overview", null, mode, rx);
   }
 
   useEffect(() => {
-    void refreshData(mode);
-  }, [mode, refreshData]);
+    void refreshData(mode, false, rx);
+  }, [mode, rx, refreshData]);
 
   useEffect(() => {
     if (activeView === "profile" && selectedPlayerId !== null) {
-      void profileRequests.load(selectedPlayerId, profileMode);
+      void profileRequests.load(selectedPlayerId, profileMode, { rx: profileRx });
     } else {
       profileRequests.reset();
     }
-  }, [activeView, selectedPlayerId, profileMode, profileRequests]);
+  }, [activeView, selectedPlayerId, profileMode, profileRx, profileRequests]);
 
   useEffect(() => {
     const id = window.setInterval(() => {
       if (document.visibilityState === "visible") {
-        refreshData(mode, true);
+        refreshData(mode, true, rx);
       }
     }, 30_000);
     return () => window.clearInterval(id);
-  }, [mode, refreshData]);
+  }, [mode, rx, refreshData]);
 
   useEffect(() => {
     const onPopState = () => {
@@ -315,6 +344,12 @@ export default function App() {
       setActiveView(r.tab);
       setSelectedPlayerId(r.playerId);
       setProfileMode(r.mode);
+      setProfileRx(r.rx);
+      if (r.tab === "overview") {
+        setMode(r.mode);
+        setRx(r.rx);
+        setLoadedTab(null);
+      }
     };
     window.addEventListener("popstate", onPopState);
     return () => window.removeEventListener("popstate", onPopState);
@@ -621,7 +656,7 @@ export default function App() {
               className={`btn ${
                 activeView === "profile" && selectedPlayerId === currentUser.id ? "active" : ""
               }`}
-              onClick={() => openProfile(currentUser.id, mode)}
+              onClick={() => openProfile(currentUser.id, mode, rx)}
             >
               {currentUser.username}
               <RoleBadge role={currentUser.role} />
@@ -630,7 +665,7 @@ export default function App() {
           <button
             type="button"
             className="btn"
-            onClick={() => refreshData(mode)}
+            onClick={() => refreshData(mode, false, rx)}
             disabled={refreshing}
           >
             {refreshing ? "Refreshing..." : "Refresh"}
@@ -689,7 +724,7 @@ export default function App() {
         {boardError && (
           <div className="msg err error-banner" role="alert">
             <span>{boardError}</span>
-            <button type="button" className="btn btn-sm" onClick={() => refreshData(mode)}>
+            <button type="button" className="btn btn-sm" onClick={() => refreshData(mode, false, rx)}>
               Retry
             </button>
           </div>
@@ -715,6 +750,7 @@ export default function App() {
               loading={profileState.loading}
               error={profileState.error}
               mode={profileMode}
+              rx={profileRx}
               onModeChange={changeProfileMode}
               onClose={closeProfile}
               onRetry={() => void profileRequests.retry()}
@@ -734,35 +770,62 @@ export default function App() {
               <section className="card">
                 <div className="section-head" style={{ marginBottom: 12 }}>
                   <div>
-                    <h2 style={{ margin: 0, fontSize: 18 }}>Global Leaderboard</h2>
+                    <h2 style={{ margin: 0, fontSize: 18 }}>
+                      {activeTab.isRelax ? "osu!standard (RX) Leaderboard" : "Global Leaderboard"}
+                    </h2>
                     <div className="muted">
-                      Ranked strictly from verified ranking-eligible plays
+                      {activeTab.isRelax
+                        ? "Isolated Relax PP & score ranking from cursor-simulated RX plays"
+                        : "Ranked strictly from verified ranking-eligible plays"}
                     </div>
                   </div>
                 </div>
 
                 <div className="tabs" role="tablist" aria-label="Game mode selector">
-                  {MODES.map((m) => (
-                    <button
-                      type="button"
-                      role="tab"
-                      aria-selected={mode === m.id}
-                      key={m.id}
-                      className={`btn ${mode === m.id ? "active" : ""}`}
-                      onClick={() => setMode(m.id)}
-                    >
-                      {m.label}
-                      {m.experimental && <span className="mode-beta-pill">{m.statusTag}</span>}
-                    </button>
-                  ))}
+                  {RULESET_TABS.map((t) => {
+                    const isSelected = mode === t.mode && rx === t.rx;
+                    return (
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={isSelected}
+                        key={t.key}
+                        className={`btn ${isSelected ? "active" : ""}`}
+                        onClick={() => {
+                          if (isSelected) return;
+                          // Invalidate the previous request before React runs the next effect.
+                          dashboardRequestId.current++;
+                          setLoadedTab(null);
+                          setMode(t.mode);
+                          setRx(t.rx);
+                          syncUrl("overview", null, t.mode, t.rx);
+                        }}
+                      >
+                        {t.label}
+                        {t.isRelax && <span className="mode-relax-pill">{t.statusTag}</span>}
+                        {t.experimental && <span className="mode-beta-pill">{t.statusTag}</span>}
+                      </button>
+                    );
+                  })}
                 </div>
 
-                {activeMode.experimental && (
+                {activeTab.isRelax && (
                   <div className="notice-banner" style={{ marginBottom: 14 }}>
-                    <strong>{activeMode.label} ({activeMode.statusTag}):</strong> Full replay
-                    simulation applies to <code>osu!standard</code> only. Verification in this mode
-                    currently checks LZMA/.osr structure (<code>structural_only</code>) and should
-                    not be treated as fully anti-cheat verified.
+                    <strong>{activeTab.label}:</strong> Standalone Relax leaderboard separated from
+                    Vanilla stats. Scores require <code>MOD_RELAX</code> with valid cursor
+                    reachability simulation (<code>cursor_simulated</code>) and are weighted using{" "}
+                    <code>rosu-pp</code> Relax PP.
+                  </div>
+                )}
+
+                {activeTab.experimental && (
+                  <div className="notice-banner" style={{ marginBottom: 14 }}>
+                    <strong>
+                      {activeTab.label} ({activeTab.statusTag}):
+                    </strong>{" "}
+                    Full replay simulation applies to <code>osu!standard</code> only. Verification in
+                    this mode currently checks LZMA/.osr structure (<code>structural_only</code>)
+                    and should not be treated as fully anti-cheat verified.
                   </div>
                 )}
 
@@ -790,7 +853,7 @@ export default function App() {
                           <tr>
                             <td colSpan={6}>
                               <div className="empty-state">
-                                No ranked players in {activeMode.label} yet — register an account
+                                No ranked players in {activeTab.label} yet — register an account
                                 and submit a score!
                               </div>
                             </td>
@@ -828,7 +891,7 @@ export default function App() {
                                     <button
                                       type="button"
                                       className="link-btn"
-                                      onClick={() => openProfile(row.user_id, mode)}
+                                      onClick={() => openProfile(row.user_id, mode, rx)}
                                     >
                                       <strong>{row.username}</strong>
                                     </button>
@@ -866,9 +929,15 @@ export default function App() {
               <section className="card">
                 <div className="section-head" style={{ marginBottom: 12 }}>
                   <div>
-                    <h2 style={{ margin: 0, fontSize: 18 }}>Recent Eligible Scores</h2>
+                    <h2 style={{ margin: 0, fontSize: 18 }}>
+                      {activeTab.isRelax
+                        ? "Recent Eligible Relax Scores"
+                        : "Recent Eligible Scores"}
+                    </h2>
                     <div className="muted">
-                      Latest 5 verified public plays across the server
+                      {activeTab.isRelax
+                        ? "Latest 5 cursor-simulated osu!standard (RX) plays across the server"
+                        : "Latest 5 verified public plays across the server"}
                     </div>
                   </div>
                 </div>
@@ -894,7 +963,7 @@ export default function App() {
                       <ScoreCard
                         key={item.id}
                         score={item}
-                        onOpenPlayer={(uid) => openProfile(uid, item.mode)}
+                        onOpenPlayer={(uid) => openProfile(uid, item.mode, activeTab.isRelax)}
                       />
                     ))}
                   </div>

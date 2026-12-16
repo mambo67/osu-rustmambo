@@ -548,16 +548,44 @@ async fn e2e_osu_stable_gameplay_and_replay_verification_flow() {
     );
     assert_eq!(after_rx["recent_scores"][1]["ranking_eligible"], true);
 
-    // 10. Verify Relax score did NOT inflate ranked_score, PP, or top_scores (while total_score/playcount kept history)
+    // 10. Verify Relax score did NOT inflate Vanilla stats, total_score, playcount, or top_scores,
+    //     while isolated Relax stats (`?rx=1`) record the RX score independently.
     assert_eq!(after_rx["top_scores"].as_array().unwrap().len(), 1);
     assert_eq!(after_rx["stats"]["ranked_score"], 12_000);
-    assert_eq!(after_rx["stats"]["total_score"], 15_000);
-    assert_eq!(after_rx["stats"]["playcount"], 2);
+    assert_eq!(after_rx["stats"]["total_score"], 12_000);
+    assert_eq!(after_rx["stats"]["playcount"], 1);
     assert!(
         after_rx["user"].get("email").is_none(),
         "public user profile must not leak email"
     );
     assert_eq!(after_rx["top_scores"][0]["has_replay"], true);
+
+    let rx_profile: Value = client
+        .get(format!(
+            "{}/api/users/{}?mode=0&rx=1",
+            env.base_url, player_id
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(rx_profile["rx"], true);
+    assert_eq!(rx_profile["global_rank"], 1);
+    assert_eq!(rx_profile["ranking_eligible"], true);
+    assert_eq!(rx_profile["stats"]["ranked_score"], 3_000);
+    assert_eq!(rx_profile["stats"]["total_score"], 3_000);
+    assert_eq!(rx_profile["stats"]["playcount"], 1);
+    assert!(rx_profile["stats"]["pp"].as_f64().unwrap() > 0.0);
+    assert_eq!(rx_profile["top_scores"].as_array().unwrap().len(), 1);
+    assert_eq!(rx_profile["top_scores"][0]["ranking_eligible"], true);
+    assert_eq!(rx_profile["recent_scores"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        rx_profile["recent_scores"][0]["verification_status"],
+        "cursor_simulated"
+    );
+    assert_eq!(rx_profile["recent_scores"][0]["ranking_eligible"], true);
 
     // 11. Public `/api/scores/recent` returns only ranking-eligible plays and no private data
     let recent_public: Value = client
@@ -810,14 +838,33 @@ async fn e2e_profile_history_keeps_legacy_and_relax_plays_out_of_rankings() {
         (profile["stats"]["accuracy"].as_f64().unwrap() - 98.5).abs() < 1e-6,
         "accuracy must be computed strictly from eligible scores"
     );
-    assert_eq!(profile["stats"]["total_score"], 930_000);
-    assert_eq!(profile["stats"]["playcount"], 4);
+    assert_eq!(profile["stats"]["total_score"], 730_000);
+    assert_eq!(profile["stats"]["playcount"], 3);
     assert_eq!(
         profile["global_rank"], 1,
         "eligible 42.5pp player must rank #1 ahead of legacy unverified-only accounts"
     );
     assert_eq!(profile["ranking_eligible"], true);
     assert!(profile["user"].get("email").is_none());
+
+    let user_rx_profile: Value = client
+        .get(format!(
+            "{}/api/users/{}?mode=0&rx=1",
+            env.base_url, user.id
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(user_rx_profile["rx"], true);
+    assert_eq!(user_rx_profile["global_rank"], 1);
+    assert_eq!(user_rx_profile["ranking_eligible"], true);
+    assert_eq!(user_rx_profile["stats"]["total_score"], 200_000);
+    assert_eq!(user_rx_profile["stats"]["playcount"], 1);
+    assert_eq!(user_rx_profile["stats"]["ranked_score"], 200_000);
+    assert!((user_rx_profile["stats"]["pp"].as_f64().unwrap() - 250.0).abs() < 1e-6);
 
     let rival_profile: Value = client
         .get(format!("{}/api/users/{}?mode=0", env.base_url, rival.id))
@@ -1202,4 +1249,420 @@ async fn api_unknown_routes_return_json_404_without_breaking_spa_fallback() {
     );
     let body = res.text().await.unwrap();
     assert!(body.contains("/assets/"));
+}
+
+#[tokio::test]
+async fn e2e_rx_high_score_submit_and_isolated_leaderboard() {
+    check_rx_map(2).await;
+}
+
+#[tokio::test]
+async fn qualified_and_loved_do_not_award_rx_rank() {
+    for status in [4, 5] {
+        check_rx_map(status).await;
+    }
+}
+
+async fn check_rx_map(status: i64) {
+    use std::fmt::Write as _;
+
+    let env = spawn_test_server("rx_leaderboard").await;
+    let client = reqwest::Client::new();
+
+    // Seed user and compute legacy MD5 password matching osu!stable submission format.
+    let player = env
+        .db
+        .create_user("RelaxAce", "rxace@example.com", "pw123456", "TH", false)
+        .await
+        .unwrap();
+    let pass_md5 = md5_hex(b"pw123456");
+
+    // Seed a 70-circle beatmap so ScoreV1 combo scaling cleanly exceeds 100,000 score.
+    let mut osu_text = String::from(
+        "osu file format v14\n\n\
+         [General]\nMode: 0\n\n\
+         [Metadata]\nTitle:RX Marathon\nArtist:RustMambo\nCreator:Tester\nVersion:Insane\n\n\
+         [Difficulty]\nHPDrainRate:5\nCircleSize:4\nOverallDifficulty:8\nApproachRate:9\nSliderMultiplier:1.4\nSliderTickRate:1\n\n\
+         [TimingPoints]\n0,500,4,1,0,100,1,0\n\n\
+         [HitObjects]\n",
+    );
+    let mut frames = String::from("0|256|192|0,-100|256|192|0,");
+    let mut prev_t = -100i64;
+    for i in 0..70i64 {
+        let x = 100 + (i % 5) * 75;
+        let y = 100 + ((i / 5) % 4) * 65;
+        let t = 1000 + i * 250;
+        let _ = writeln!(osu_text, "{x},{y},{t},1,0,0:0:0:0:");
+        let dt = t - prev_t;
+        let _ = write!(frames, "{dt}|{x}|{y}|0,");
+        prev_t = t;
+    }
+    frames.push_str("-12345|0|0|9999");
+
+    let beatmap_md5 = md5_hex(osu_text.as_bytes());
+    let path = env.base_dir.join("data/beatmaps").join("900128.osu");
+    std::fs::write(&path, &osu_text).unwrap();
+
+    env.db
+        .upsert_beatmap(&BeatmapRecord {
+            id: 900_128,
+            set_id: 900_100,
+            md5: beatmap_md5.clone(),
+            title: "RX Marathon".to_string(),
+            artist: "RustMambo".to_string(),
+            version: "Insane".to_string(),
+            creator: "Tester".to_string(),
+            mode: 0,
+            status,
+            stars: 3.4,
+            bpm: 120.0,
+            max_combo: 70,
+        })
+        .await
+        .unwrap();
+
+    // 1. Realistic osu!standard (RX) submission (70 * 300 = 21_000, no combo multiplier) must succeed and award Relax PP.
+    let rx_lzma = compress_lzma(&frames);
+    let (rx_ct, rx_body) = build_score_multipart(
+        &beatmap_md5,
+        "RelaxAce",
+        &pass_md5,
+        "20250101",
+        70,
+        0,
+        0,
+        14,
+        0,
+        0,
+        21_000,
+        70,
+        "X",
+        128,
+        Some(&rx_lzma),
+    );
+    let rx_res = client
+        .post(format!(
+            "{}/web/osu-submit-modular-selector.php",
+            env.base_url
+        ))
+        .header("content-type", rx_ct)
+        .body(rx_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rx_res.status(), reqwest::StatusCode::OK);
+    let submit_text = rx_res.text().await.unwrap();
+
+    // Actual stable query names: h is a package checksum, ha is the player hash.
+    let stable_url = format!(
+        "{}/web/osu-osz2-getscores.php?c={beatmap_md5}&m=0&us=RelaxAce&ha={pass_md5}&h=package&v=1",
+        env.base_url
+    );
+    let board = client
+        .get(format!("{stable_url}&mods=128"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let lines: Vec<_> = board.lines().collect();
+    assert_eq!(lines.len(), 6);
+    assert_eq!(lines[0], format!("{status}|false|900128|900100|1|0|"));
+    assert_eq!(lines[4], lines[5]);
+    let fields: Vec<_> = lines[4].split('|').collect();
+    assert_eq!(fields.len(), 16);
+    assert_eq!(
+        (fields[1], fields[2], fields[11], fields[13], fields[15]),
+        ("RelaxAce", "21000", "128", "1", "1")
+    );
+
+    // 2. RX profile & RX leaderboard show RelaxAce #1 with real PP; Vanilla stays empty/unranked.
+    let rx_profile: Value = client
+        .get(format!(
+            "{}/api/users/{}?mode=0&rx=1",
+            env.base_url, player.id
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(rx_profile["rx"], true);
+    if matches!(status, 4 | 5) {
+        assert!(submit_text.contains("rankAfter:0"), "{submit_text}");
+        assert!(rx_profile["global_rank"].is_null());
+        assert_eq!(rx_profile["stats"]["ranked_score"], 0);
+        assert_eq!(rx_profile["stats"]["total_score"], 21_000);
+        assert_eq!(rx_profile["recent_scores"][0]["ranking_eligible"], false);
+        assert!(env.db.get_leaderboard_rx(10).await.unwrap().is_empty());
+        return;
+    }
+    assert!(submit_text.contains("rankAfter:1"), "{submit_text}");
+    assert_eq!(rx_profile["global_rank"], 1);
+    assert_eq!(rx_profile["ranking_eligible"], true);
+    assert_eq!(rx_profile["stats"]["ranked_score"], 21_000);
+    assert_eq!(rx_profile["stats"]["total_score"], 21_000);
+    assert_eq!(rx_profile["stats"]["playcount"], 1);
+    assert!(rx_profile["stats"]["pp"].as_f64().unwrap() > 1.0);
+    assert_eq!(rx_profile["top_scores"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        rx_profile["top_scores"][0]["verification_status"],
+        "cursor_simulated"
+    );
+
+    let vanilla_profile: Value = client
+        .get(format!("{}/api/users/{}?mode=0", env.base_url, player.id))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(vanilla_profile["rx"], false);
+    assert!(vanilla_profile["global_rank"].is_null());
+    assert_eq!(vanilla_profile["ranking_eligible"], false);
+    assert_eq!(vanilla_profile["stats"]["ranked_score"], 0);
+    assert_eq!(vanilla_profile["stats"]["total_score"], 0);
+    assert_eq!(vanilla_profile["stats"]["playcount"], 0);
+    assert!((vanilla_profile["stats"]["pp"].as_f64().unwrap() - 0.0).abs() < 1e-6);
+    assert!(vanilla_profile["top_scores"].as_array().unwrap().is_empty());
+
+    let rx_lb: Value = client
+        .get(format!(
+            "{}/api/leaderboard?mode=0&rx=1&limit=10",
+            env.base_url
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let rx_lb_rows = rx_lb.as_array().unwrap();
+    assert_eq!(rx_lb_rows.len(), 1);
+    assert_eq!(rx_lb_rows[0]["user_id"], player.id);
+    assert_eq!(rx_lb_rows[0]["rank"], 1);
+    assert_eq!(rx_lb_rows[0]["ranking_eligible"], true);
+
+    let vanilla_lb: Value = client
+        .get(format!("{}/api/leaderboard?mode=0&limit=10", env.base_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(vanilla_lb.as_array().unwrap().is_empty());
+
+    let rx_recent: Value = client
+        .get(format!("{}/api/scores/recent?limit=5&rx=1", env.base_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(rx_recent.as_array().unwrap().len(), 1);
+    assert_eq!(rx_recent[0]["score"], 21_000);
+
+    let vanilla_recent: Value = client
+        .get(format!("{}/api/scores/recent?limit=5", env.base_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(vanilla_recent.as_array().unwrap().is_empty());
+
+    // 3. Combo-inflated RX score above the real ScoreV1 Relax bound must be rejected 400.
+    let (spoof_ct, spoof_body) = build_score_multipart(
+        &beatmap_md5,
+        "RelaxAce",
+        &pass_md5,
+        "20250101",
+        70,
+        0,
+        0,
+        14,
+        0,
+        0,
+        120_000,
+        70,
+        "X",
+        128,
+        Some(&rx_lzma),
+    );
+    let spoof_res = client
+        .post(format!(
+            "{}/web/osu-submit-modular-selector.php",
+            env.base_url
+        ))
+        .header("content-type", spoof_ct)
+        .body(spoof_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(spoof_res.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    // 4. RX submission without replay bytes records unverified history without inflating RX PP/ranked_score.
+    let (noreplay_ct, noreplay_body) = build_score_multipart(
+        &beatmap_md5,
+        "RelaxAce",
+        &pass_md5,
+        "20250101",
+        70,
+        0,
+        0,
+        14,
+        0,
+        0,
+        20_000,
+        70,
+        "X",
+        128,
+        None,
+    );
+    let noreplay_res = client
+        .post(format!(
+            "{}/web/osu-submit-modular-selector.php",
+            env.base_url
+        ))
+        .header("content-type", noreplay_ct)
+        .body(noreplay_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(noreplay_res.status(), reqwest::StatusCode::OK);
+
+    let after_noreplay: Value = client
+        .get(format!(
+            "{}/api/users/{}?mode=0&rx=1",
+            env.base_url, player.id
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(after_noreplay["stats"]["ranked_score"], 21_000);
+    assert_eq!(after_noreplay["stats"]["total_score"], 41_000);
+    assert_eq!(after_noreplay["stats"]["playcount"], 2);
+    assert_eq!(
+        after_noreplay["recent_scores"][0]["verification_status"],
+        "unverified"
+    );
+    assert_eq!(
+        after_noreplay["recent_scores"][0]["ranking_eligible"],
+        false
+    );
+
+    let after = client
+        .get(format!("{stable_url}&mods=128"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert_eq!(after, board, "unverified history must not displace the PB");
+}
+
+#[tokio::test]
+async fn stable_rx_switching_filters_and_off_page_personal_best() {
+    let env = spawn_test_server("stable_rx").await;
+    let md5 = seed_fixture_beatmap(&env, 910000, 910001).await;
+    let player = env
+        .db
+        .create_user("Switcher", "switch@example.org", "testpass123", "TH", false)
+        .await
+        .unwrap();
+    let pool = sqlx::SqlitePool::connect(&format!(
+        "sqlite://{}",
+        env.base_dir.join("data/test.db").display()
+    ))
+    .await
+    .unwrap();
+    sqlx::query(
+        "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<50)
+        INSERT INTO users(username,safe_name,email,password_hash)
+        SELECT 'Rival'||i,'rival'||i,i||'@example.org','!' FROM n",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO scores(user_id,beatmap_md5,mode,score,max_combo,count_300,count_100,count_50,count_miss,mods,grade,accuracy,status,verification_status)
+        SELECT id,?,0,500,1,1,0,0,0,128,'X',100,2,'cursor_simulated' FROM users WHERE username LIKE 'Rival%' ORDER BY id")
+        .bind(&md5).execute(&pool).await.unwrap();
+    for (score, mods, tier) in [
+        (400, 136, "cursor_simulated"),
+        (100, 0, "simulated_verified"),
+        (900, 128, "unverified"),
+        (1000, 128 + 8192, "cursor_simulated"),
+    ] {
+        sqlx::query("INSERT INTO scores(user_id,beatmap_md5,mode,score,max_combo,count_300,count_100,count_50,count_miss,mods,grade,accuracy,status,verification_status)
+           VALUES(?,?,0,?,1,1,0,0,0,?,'X',100,2,?)")
+        .bind(player.id).bind(&md5).bind(score).bind(mods).bind(tier).execute(&pool).await.unwrap();
+    }
+    pool.close().await;
+    let hash = md5_hex(b"testpass123");
+    let base = format!("{}/web/osu-osz2-getscores.php?c={md5}", env.base_url);
+    let auth = format!("us=Switcher&ha={hash}&h=package");
+    let client = reqwest::Client::new();
+    let fetch = |params: &str| client.get(format!("{base}&{params}")).send();
+    for (params, expected, count, rank) in [
+        ("m=0&v=1&mods=0", 100, 1, 1),
+        ("m=0&v=1&mods=136", 400, 50, 51),
+        ("m=0&v=2&mods=136", 400, 1, 1),
+        ("m=0", 100, 1, 1),
+    ] {
+        let response = fetch(&format!("{params}&{auth}"))
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        let lines: Vec<_> = response.lines().collect();
+        assert_eq!(lines.len(), 5 + count);
+        assert_eq!(lines[0].split('|').nth(4).unwrap(), count.to_string());
+        let pb: Vec<_> = lines[4].split('|').collect();
+        assert_eq!(pb[1], "Switcher");
+        assert_eq!(pb[2], expected.to_string());
+        assert_eq!(pb[13], rank.to_string());
+        if count == 50 {
+            for (i, line) in lines[5..].iter().enumerate() {
+                let fields: Vec<_> = line.split('|').collect();
+                assert_eq!(fields[1], format!("Rival{}", i + 1));
+                assert_eq!(fields[11], "128");
+                assert_eq!(fields[13], (i + 1).to_string());
+            }
+        } else {
+            assert_eq!(lines[4], lines[5]);
+        }
+    }
+    for (params, count) in [("m=1&mods=128", 0), ("m=0&mods=128&v=2", 50)] {
+        let response = fetch(&format!("{params}&{auth}"))
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        let lines: Vec<_> = response.lines().collect();
+        assert_eq!(lines.len(), 5 + count);
+        assert!(lines[4].is_empty());
+    }
+    assert_eq!(
+        fetch("m=0&us=Switcher&ha=bad&mods=128")
+            .await
+            .unwrap()
+            .status(),
+        reqwest::StatusCode::UNAUTHORIZED
+    );
 }

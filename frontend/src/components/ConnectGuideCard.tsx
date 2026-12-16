@@ -91,8 +91,9 @@ export function ConnectGuideCard({
             bare hostname (<code>{hostOnly}</code>).
           </li>
           <li>
-            <strong>Score submitted as Unranked?</strong> Relax (<code>RX</code>), Autopilot (
-            <code>AP</code>), and ScoreV2 do not award competitive PP or ranked score.
+            <strong>Score submitted as Unranked?</strong> Check the separate RX tab for Relax plays on
+            Ranked or Approved osu!standard maps. RX requires cursor verification. Autopilot
+            and ScoreV2 do not earn competitive PP or ranked score.
           </li>
           <li>
             <strong>Invalid password in client?</strong> Make sure your password matches what you

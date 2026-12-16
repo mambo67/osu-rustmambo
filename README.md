@@ -4,8 +4,8 @@ An all-in-one **osu!stable** private server compiled into a **single binary**:
 
 - **Bancho Protocol Server** (`crates/bancho-protocol`, `crates/server`) — Supports client login, presence (with 252-country Bancho mapping and Cloudflare GeoIP headers), player stats, public/private chat, channels, in-game chat commands (`!help`, `!np`, `!roll`, `!sync`, `!rank`, `!setrole`), and `BanchoBot` `/np` Star Rating & PP breakdown (`100% / 99% / 98% / 95%`).
 - **Score Submission, Replays & osu!direct** (`crates/core`, `crates/server`) — Decrypts Rijndael-256 CBC (`osu!-scoreburgr---------`) score payloads, automatically fetches & caches beatmap metadata and `.osu` files from Bancho mirrors (`catboy.best` / `osu.direct`) with Bancho-accurate ranked statuses, computes PP via **rosu-pp**, saves & serves `.osr` replays (`/web/osu-getreplay.php`), supports in-game **osu!direct** search (`/web/osu-search.php`, `/web/osu-search-set.php`), and recalculates weighted PP and global ranks in real time.
-- **Embedded Database & Role System** (`crates/core`) — **SQLite** (`sqlx` with WAL mode and compile-time embedded migrations), Argon2id + MD5 authentication, and bitflag roles (`Owner`, `Admin`, `Mod`, `BAT`, `Supporter`, `Player`).
-- **Web Server & Embedded React SPA** (`crates/server`, `frontend/`) — **Axum** backend + **React / TypeScript / Vite** frontend bundled directly into the Rust executable via `rust-embed`, featuring leaderboards, player profiles, registration/login, and an Owner/Staff control panel.
+- **Embedded Database & Role System** (`crates/core`) — **SQLite** (`sqlx` with WAL mode and compile-time embedded migrations, including isolated `user_stats_rx` for `osu!standard (RX)`), Argon2id + MD5 authentication, and bitflag roles (`Owner`, `Admin`, `Mod`, `BAT`, `Supporter`, `Player`).
+- **Web Server & Embedded React SPA** (`crates/server`, `frontend/`) — **Axum** backend + **React / TypeScript / Vite** frontend bundled directly into the Rust executable via `rust-embed`, featuring `osu!standard` and standalone `osu!standard (RX)` leaderboards, player profiles (`Global Rank: Unranked` when no eligible scores exist), recent verified plays, connection guide, registration/login, and an Owner/Staff control panel.
 
 ## Project Structure
 
@@ -78,15 +78,16 @@ Open the Web UI (Leaderboards, Profiles, Registration/Login, Owner Panel) at `ht
   - Public user endpoints strip private emails; `/api/auth/login` and `/api/auth/register` only honor `CF-Connecting-IP` / `X-Forwarded-For` when the TCP peer matches `trusted_proxies` (loopback by default).
   - Web bearer sessions expire after 24h, CORS enforces exact `allowed_origins` (no wildcard subdomains), and role edits use `BEGIN IMMEDIATE` atomic transactions (`update_user_role_atomic`) preventing concurrent self-demotion or removing the last Owner.
 - **Replay Verification & Ranking Eligibility Policy:**
-  - Every submitted replay (`.osr` header or raw osu!stable LZMA stream) is decompressed safely via `lzma-rs` (16 MiB cap), validated against `bmk` beatmap MD5, and simulated against the `.osu` file (`rosu-pp` / `rosu-map`) covering **Hit Circles, Slider Heads/Ticks/Repeats/LastTick, Spinners, OD hit windows, achievable combo, and ScoreV1 bounds**.
-  - Scores record explicit verification tiers (`simulated_verified`, `cursor_simulated`, `structural_only`, `unverified`) and follow a strict ranking eligibility rule (`is_score_ranking_eligible`):
-    - **Competitive PP, `ranked_score`, `top_scores`, `/api/leaderboard`, `global_rank`, and Bancho beatmap leaderboards** include *only* personal-best ranked plays (`status = 2`) with no unranked mods (`Relax`, `Autoplay`, `Autopilot`, `Cinema`, `Target`, `ScoreV2`) and `verification_status = 'simulated_verified'` for `osu!standard` (`mode = 0`), or `'simulated_verified' | 'structural_only'` for non-standard modes (`Taiko`/`Catch`/`Mania`).
-    - Legacy `'unverified'` plays and Relax `'cursor_simulated'` plays remain preserved in `recent_scores`, `total_score`, and `playcount` with `ranking_eligible: false` — never deleted, never reclassified, and never allowed to inflate Standard ranked stats.
-  - *Known replay limitations:* beatmap stack offsets (`+8.0px` tolerance), ScoreV1 notelock overlaps, and sub-frame spinner bonus spin precision use conservative tolerances; `Relax` only checks cursor/slider reachability; `Taiko`/`Catch`/`Mania`/`Autopilot` are not frame-simulated; and behavioral heuristics (aim-assist/timewarp/replay-stealing) are not yet implemented.
+  - Every submitted replay (`.osr` header or raw osu!stable LZMA stream) is decompressed safely via `lzma-rs` (16 MiB cap), validated against `bmk` beatmap MD5, and simulated against the `.osu` file (`rosu-pp` / `rosu-map`) covering **Hit Circles, Slider Heads/Ticks/Repeats/LastTick, Spinners, OD hit windows, achievable combo, and ScoreV1 bounds** (keeping `mod_score_multiplier = 0.0` for `MOD_RELAX` to match real `osu!stable` Relax scoring).
+  - Scores record explicit verification tiers (`simulated_verified`, `cursor_simulated`, `structural_only`, `unverified`) and follow strict, ruleset-isolated ranking eligibility policies:
+    - **Vanilla Competitive Ranking (`is_score_ranking_eligible`):** Competitive PP, `ranked_score`, `top_scores`, `/api/leaderboard`, `global_rank`, and Bancho rankings include *only* personal-best ranked plays (`status = 2`) with no unranked mods (`Relax`, `Autoplay`, `Autopilot`, `Cinema`, `Target`, `ScoreV2`) and `verification_status = 'simulated_verified'` for `osu!standard` (`mode = 0`), or `'simulated_verified' | 'structural_only'` for non-standard modes (`Taiko`/`Catch`/`Mania`).
+    - **Standalone `osu!standard (RX)` Leaderboard (`is_score_rx_ranking_eligible`, `user_stats_rx`):** Personal-best ranked `osu!standard` plays with `MOD_RELAX` (`mods & 128 != 0`), excluding `Autoplay`/`Autopilot`/`Cinema`/`Target`/`ScoreV2`, and verified via `cursor_simulated` earn `rosu-pp` Relax PP in a dedicated `user_stats_rx` table exposed via `?rx=1` (`/api/leaderboard?mode=0&rx=1`, `/api/users/{id}?mode=0&rx=1`, `/api/scores/recent?rx=1`), keeping Vanilla stats and Bancho Vanilla sessions isolated. RX plays submitted without a replay payload are saved as `'unverified'` history with `ranking_eligible: false` and `0` PP.
+    - Players with zero ranking-eligible scores in a ruleset receive `global_rank: null` (`Unranked`) and are omitted from competitive leaderboards. Legacy `'unverified'` and non-eligible plays remain preserved in `recent_scores` and score history — never deleted, never reclassified, and never allowed to inflate competitive stats.
+  - *Known replay limitations:* beatmap stack offsets (`+8.0px` tolerance), ScoreV1 notelock overlaps, and sub-frame spinner bonus spin precision use conservative tolerances; `Relax` only checks cursor/slider reachability (`cursor_simulated`); `Taiko`/`Catch`/`Mania`/`Autopilot` are not frame-simulated; and behavioral heuristics (aim-assist/timewarp/replay-stealing) are not yet implemented.
 - **SQLite WAL Concurrency, Backup & Restore:**
-  - Score persistence (`save_score_and_update_stats`) and startup stat recalculation (`recalculate_all_ranking_stats`) use `BEGIN IMMEDIATE` transactions with a 5-second `busy_timeout` to avoid SQLite WAL read-to-write upgrade deadlocks under concurrent load.
+  - Score persistence (`save_score_and_update_stats`) and stat recalculation (`recalculate_all_ranking_stats`) use `BEGIN IMMEDIATE` transactions with a 5-second `busy_timeout` to avoid SQLite WAL read-to-write upgrade deadlocks under concurrent load.
   - Run `./scripts/backup.sh` to capture a `chmod 700/600` online SQLite WAL snapshot + `.osr` archive (14-day retention) and `./scripts/restore.sh <backup_dir>` to restore with stale WAL/SHM cleanup and `PRAGMA integrity_check;`.
-- **Healthcheck, Build Tracking & Testing:** Use `./scripts/healthcheck.sh`, `--version`, or `GET /api/health` to verify the embedded Git commit SHA (`OSU_GIT_COMMIT`), run `cargo test` for the full E2E (`Login → Play → Submit → Replay Validation → PP → Leaderboard → Replay Download`) and concurrent stress suite, and see `deploy/*.service` for `systemd` unit templates.
+- **Healthcheck, Build Tracking & Testing:** Use `./scripts/healthcheck.sh`, `--version`, or `GET /api/health` to verify the embedded Git commit SHA (`OSU_GIT_COMMIT`), run `cargo test` for the full E2E (`Login → Play → Submit → Replay Validation → RX Leaderboard → Replay Download`) and concurrent stress suite, and run `npm test` + `npm run test:integration` inside `frontend/` (recursive privacy key checks, profile/RX ruleset switching, and API contract tests). See `deploy/*.service` for `systemd` unit templates.
 
 ## In-Game Commands
 
@@ -164,3 +165,66 @@ This project is built with the following open-source libraries, tools, and proto
 ## License
 
 Licensed under the [MIT License](LICENSE).
+
+### RX upgrade and rollback
+
+Map leaderboards and global competition have different rules. Qualified and Loved
+maps can retain local personal bests. Only Ranked and Approved cached maps count
+toward global rank, competitive PP, ranked score and eligible activity. Legacy
+PBs with no cached metadata retain their prior classification until a map is cached.
+Updating a map status recalculates the affected players in the same transaction.
+
+The RX server rebuilds Standard total score and playcount from all stored attempts
+at startup, including unverified plays. RX attempts count toward RX only. This
+does not edit scores or grant eligibility to historical attempts. Keep the full
+score history. Other modes keep their existing counters.
+
+**The original 60c41ff binary cannot open a database after migration 0003.**
+Prepare the compatible Vanilla binary before upgrading. The helper needs the
+60c41ff Git object and cached Cargo dependencies. Use a separate target directory
+from the RX build. The default release build uses a temporary target directory
+when CARGO_TARGET_DIR is unset. Use --debug as the second argument for sandbox QA.
+
+```bash
+sandbox=$(mktemp -d)
+env -u CARGO_TARGET_DIR scripts/build-rx-fallback.sh "$sandbox/vanilla"
+python3 scripts/test-rx-rollback.py /path/to/original /path/to/rx "$sandbox/vanilla"
+```
+
+The test starts the RX candidate with `--version` in an isolated empty directory
+(verifying it is read-only and never touches SQLite), then uses `--migrate-only`
+to exercise forward upgrade, fallback, re-upgrade and restart, including a
+simulated play during fallback.
+
+> **Important:** `--version` on the new RX binary is read-only, whereas the
+> `60c41ff-rx-compat` fallback binary still inherits `60c41ff`'s startup flow
+> and runs migrations before `--version`. Always inspect the fallback binary's
+> version inside an empty temporary directory (`(cd "$(mktemp -d)" && /path/to/vanilla-compat --version)`),
+> **never** inside the live production folder.
+
+For an actual release, keep a verified database backup and stage the tested
+compatibility binary as the rollback target. Verify its hash and the version
+suffix -rx-compat. A deployment script that automatically saves and restores
+the unmodified old executable is **not compatible**. Do not use that path
+until it selects the compatible artifact and verifies its version. Fallback
+runs the previous Vanilla logic and hides the separate RX UI. Keep migration
+0003 and the database intact. Reopening with RX reconciles play totals.
+
+### osu!stable in-game RX beatmap leaderboard
+
+On the song selection screen, select osu!standard and enable Relax. The next
+`/web/osu-osz2-getscores.php` request with `m=0` and the Relax bit in `mods`
+selects the separate RX board. Other mods can accompany RX. Turning Relax off
+returns to Vanilla. The Mods view (`v=2`) filters stored personal bests by
+the exact mod combination. It does not promote a lower, non-PB play.
+
+The board orders RX map scores by **`pp DESC, score DESC, id ASC`** (and
+selects RX personal bests by higher `pp` first, tie-broken by `score`, since
+`osu!stable` Relax does not scale score with combo or difficulty mods). Vanilla
+map scores continue ordering by `score DESC, id ASC`. The top 50 and the player's
+own row use the same ranking, even when the player is outside that page. A
+missing personal best leaves the row blank. Qualified and Loved maps can show
+local scores (`pp = 0.0`) without granting global rank; note that if a Qualified
+or Loved map is later promoted to Ranked/Approved, existing `pp = 0.0` scores
+do not retroactively recompute PP from `.osu`. Global PP rankings and live
+Bancho stats are unchanged by opening the board.

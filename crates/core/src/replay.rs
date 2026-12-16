@@ -1522,14 +1522,18 @@ mod tests {
         }
         pts.push((6220, 256.0, 192.0, 0));
 
+        encode_frame_sequence(&pts, 555)
+    }
+
+    fn encode_frame_sequence(pts: &[(i64, f32, f32, u32)], seed: i64) -> String {
         let mut out = String::new();
         let mut prev_t = 0i64;
         for (abs_t, x, y, k) in pts {
             let dt = abs_t - prev_t;
-            prev_t = abs_t;
+            prev_t = *abs_t;
             out.push_str(&format!("{dt}|{x:.2}|{y:.2}|{k},"));
         }
-        out.push_str("-12345|0|0|555");
+        out.push_str(&format!("-12345|0|0|{seed}"));
         out
     }
 
@@ -1611,6 +1615,68 @@ mod tests {
             simulate_replay_against_beatmap(&verified, &tmp_osu, &taiko_meta, pp_check.max_combo)
                 .unwrap();
         assert_eq!(sim_taiko.tier, ReplayVerificationTier::StructuralOnly);
+
+        let _ = std::fs::remove_file(&tmp_osu);
+    }
+
+    #[test]
+    fn simulates_high_score_relax_replay_without_false_score_bound_rejection() {
+        // Generate a 70-circle map where real ScoreV1 combo scaling pushes total score > 100k.
+        let mut osu = String::from(
+            "osu file format v14\n\n[General]\nMode: 0\n\n[Metadata]\nTitle:RxHighScore\nArtist:QA\nVersion:Insane\n\n[Difficulty]\nHPDrainRate:5\nCircleSize:4\nOverallDifficulty:8\nApproachRate:9\nSliderMultiplier:1.4\nSliderTickRate:1\n\n[TimingPoints]\n0,500,4,2,0,100,1,0\n\n[HitObjects]\n",
+        );
+        let mut pts = Vec::new();
+        for i in 0..70_i64 {
+            let t = 1000 + i * 250;
+            osu.push_str(&format!("256,192,{t},1,0,0:0:0:0:\n"));
+            pts.push((t, 256.0_f32, 192.0_f32, 0_u32));
+        }
+        let tmp_osu = std::env::temp_dir().join("osu_sim_rx_highscore.osu");
+        std::fs::write(&tmp_osu, osu).unwrap();
+
+        let pp_check =
+            crate::pp::calculate_pp_from_file(&tmp_osu, MOD_RELAX, 70, 100.0, 0).unwrap();
+        assert!(pp_check.pp > 0.0, "rosu-pp must calculate Relax PP > 0");
+
+        let raw_lzma = compress_frames(&encode_frame_sequence(&pts, 777));
+        let meta_rx = ExpectedReplayMeta {
+            beatmap_md5: "11223344556677889900aabbccddeeff",
+            username: "RxTester",
+            mode: 0,
+            score: 21_000,
+            max_combo: 70,
+            count_300: 70,
+            count_100: 0,
+            count_50: 0,
+            count_geki: 14,
+            count_katu: 0,
+            count_miss: 0,
+            mods: MOD_RELAX,
+            passed: true,
+        };
+        let verified = verify_replay_payload(&raw_lzma, &meta_rx).unwrap();
+        let sim =
+            simulate_replay_against_beatmap(&verified, &tmp_osu, &meta_rx, pp_check.max_combo)
+                .unwrap();
+        assert_eq!(sim.tier, ReplayVerificationTier::CursorSimulated);
+        assert_eq!(sim.simulated_score, 21_000);
+        assert!(
+            sim.score_upper_bound >= 21_000 && sim.score_upper_bound < 60_000,
+            "Relax ScoreV1 simulation must keep real client 0.0 mod multiplier (sim_score={}, upper={})",
+            sim.simulated_score,
+            sim.score_upper_bound
+        );
+
+        let mut spoofed = meta_rx.clone();
+        spoofed.score = 120_000;
+        let err_spoof =
+            simulate_replay_against_beatmap(&verified, &tmp_osu, &spoofed, pp_check.max_combo);
+        assert!(matches!(
+            err_spoof,
+            Err(ReplayError::SimulationMismatch(
+                "claimed score exceeds theoretical ScoreV1 upper bound"
+            ))
+        ));
 
         let _ = std::fs::remove_file(&tmp_osu);
     }
