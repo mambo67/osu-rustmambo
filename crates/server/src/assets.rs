@@ -1,5 +1,6 @@
+use crate::state::AppState;
 use axum::{
-    extract::Path,
+    extract::{Path, State},
     http::{header, HeaderMap, HeaderValue, StatusCode, Uri},
     response::{IntoResponse, Response},
 };
@@ -24,14 +25,14 @@ const DEFAULT_AVATAR_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" vie
 
 /// Serves static files from `frontend/dist` with SPA fallback to `index.html`,
 /// or serves avatar images when accessed via an `a.*` avatar subdomain.
-pub async fn serve_spa(headers: HeaderMap, uri: Uri) -> Response {
+pub async fn serve_spa(State(state): State<AppState>, headers: HeaderMap, uri: Uri) -> Response {
     let host = headers
         .get("host")
         .and_then(|v| v.to_str().ok())
         .unwrap_or_default();
     if host.starts_with("a.") {
         let id = uri.path().trim_start_matches('/').to_string();
-        return serve_avatar(Path(id)).await;
+        return serve_avatar(State(state), Path(id)).await;
     }
 
     let raw_path = uri.path().trim_start_matches('/');
@@ -55,12 +56,45 @@ pub async fn serve_spa(headers: HeaderMap, uri: Uri) -> Response {
     (StatusCode::NOT_FOUND, "Not Found").into_response()
 }
 
-/// Serves user avatars at `/a/{id}` (falls back to a generated SVG avatar).
-pub async fn serve_avatar(Path(_id): Path<String>) -> Response {
-    let mut res = (StatusCode::OK, DEFAULT_AVATAR_SVG).into_response();
+pub fn avatar_format(data: &[u8]) -> Option<image::ImageFormat> {
+    use image::ImageFormat::{Jpeg, Png, WebP};
+    image::guess_format(data)
+        .ok()
+        .filter(|f| matches!(f, Png | Jpeg | WebP))
+}
+
+pub fn avatar_path(state: &AppState, id: i64) -> std::path::PathBuf {
+    std::path::Path::new(&state.config.data_dir)
+        .join("avatars")
+        .join(id.to_string())
+}
+
+pub async fn serve_avatar(State(state): State<AppState>, Path(raw): Path<String>) -> Response {
+    let Ok(id) = raw.parse::<i64>() else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    if id <= 0 {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let mut res = match tokio::fs::read(avatar_path(&state, id)).await {
+        Ok(data) => match avatar_format(&data) {
+            Some(fmt) => ([(header::CONTENT_TYPE, fmt.to_mime_type())], data).into_response(),
+            None => return StatusCode::NOT_FOUND.into_response(),
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (
+            [(header::CONTENT_TYPE, "image/svg+xml")],
+            DEFAULT_AVATAR_SVG,
+        )
+            .into_response(),
+        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    };
     res.headers_mut().insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("image/svg+xml"),
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    res.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("public, max-age=60, must-revalidate"),
     );
     res
 }

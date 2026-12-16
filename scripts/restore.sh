@@ -44,6 +44,11 @@ if [ -f "$BACKUP_SRC/replays.tar.gz" ]; then
   echo "Replays restored to $TARGET_ROOT/data/replays"
 fi
 
+if [ -f "$BACKUP_SRC/avatars.tar.gz" ]; then
+  tar -xzf "$BACKUP_SRC/avatars.tar.gz" -C "$TARGET_ROOT/data"
+  echo "Avatars restored to $TARGET_ROOT/data/avatars"
+fi
+
 if [ -f "$BACKUP_SRC/config.toml" ]; then
   cp "$BACKUP_SRC/config.toml" "$TARGET_ROOT/config.toml"
   chmod 600 "$TARGET_ROOT/config.toml"

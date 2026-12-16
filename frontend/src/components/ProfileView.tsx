@@ -1,3 +1,5 @@
+import { useRef, useState } from "react";
+import { avatarError, changeAvatar } from "../api";
 import type { UserProfile } from "../types";
 import {
   formatEligibleAccuracy,
@@ -11,6 +13,10 @@ import { CountryChip, RoleBadge } from "./Badges";
 import { ScoreCard } from "./ScoreCard";
 
 interface ProfileViewProps {
+  onOpenMap: (md5: string, mode: number, rx: boolean) => void;
+  avatar: (id: number) => string;
+  ownerToken: string;
+  onAvatar: (id: number, url: string) => void;
   profile: UserProfile | null;
   loading: boolean;
   error: string | null;
@@ -23,6 +29,10 @@ interface ProfileViewProps {
 
 export function ProfileView({
   profile,
+  avatar,
+  onAvatar,
+  ownerToken,
+  onOpenMap,
   loading,
   error,
   mode,
@@ -92,7 +102,7 @@ export function ProfileView({
         <div className="profile-identity">
           <img
             className="avatar-lg"
-            src={`/a/${profile.user.id}`}
+            src={avatar(profile.user.id)}
             alt={`${profile.user.username} avatar`}
             width={68}
             height={68}
@@ -109,6 +119,9 @@ export function ProfileView({
             <div className="muted">
               Member since {formatUtcTimestamp(profile.user.created_at)}
             </div>
+            {ownerToken && (
+              <AvatarControls key={profile.user.id} id={profile.user.id} token={ownerToken} onAvatar={onAvatar} />
+            )}
           </div>
         </div>
 
@@ -212,7 +225,7 @@ export function ProfileView({
         ) : (
           <div className="score-list">
             {profile.top_scores.map((s) => (
-              <ScoreCard key={s.id} score={s} />
+              <ScoreCard key={s.id} score={s} onOpenMap={onOpenMap} />
             ))}
           </div>
         )}
@@ -228,11 +241,54 @@ export function ProfileView({
         ) : (
           <div className="score-list">
             {profile.recent_scores.map((s) => (
-              <ScoreCard key={s.id} score={s} />
+              <ScoreCard key={s.id} score={s} onOpenMap={onOpenMap} />
             ))}
           </div>
         )}
       </div>
     </section>
+  );
+}
+
+function AvatarControls({ id, token, onAvatar }: {
+  id: number;
+  token: string;
+  onAvatar: ProfileViewProps["onAvatar"];
+}) {
+  const input = useRef<HTMLInputElement>(null);
+  const [busy, setBusy] = useState(false);
+  const [status, setStatus] = useState("");
+  const [error, setError] = useState("");
+
+  async function update(file: File | null) {
+    const invalid = file && avatarError(file);
+    setStatus("");
+    setError(invalid ?? "");
+    if (invalid) return;
+    setBusy(true);
+    setStatus(file ? "Uploading…" : "Resetting…");
+    const result = await changeAvatar(token, file);
+    setBusy(false);
+    if (!result.ok) {
+      setStatus("");
+      setError(result.error.message);
+      return;
+    }
+    onAvatar(id, result.data.avatar_url ?? "/a/" + id + "?v=" + Date.now());
+    setStatus(file ? "Avatar updated." : "Avatar reset.");
+  }
+
+  return (
+    <div className="avatar-controls">
+      <input hidden ref={input} type="file" accept=".png,.jpg,.jpeg,.webp" onChange={e => {
+        const file = e.target.files?.[0];
+        e.target.value = "";
+        if (file) void update(file);
+      }} />
+      <button className="btn" disabled={busy} onClick={() => input.current?.click()}>Change Avatar</button>
+      <button className="btn" disabled={busy} onClick={() => void update(null)}>Reset Avatar</button>
+      <span className="muted" role="status">{status}</span>
+      {error && <span className="msg err" role="alert">{error}</span>}
+    </div>
   );
 }

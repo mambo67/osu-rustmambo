@@ -48,6 +48,16 @@ fn compute_weighted_pp_and_acc(top_scores: &[(f64, f64)]) -> (f64, f64) {
     (weighted_pp, accuracy)
 }
 
+#[derive(sqlx::FromRow)]
+pub struct PlayerMatch {
+    pub id: i64,
+    pub username: String,
+    pub country: String,
+    pub privileges: i64,
+    pub pp: f64,
+    pub global_rank: Option<i64>,
+}
+
 /// Async SQLite database wrapper with embedded migrations.
 #[derive(Clone)]
 pub struct Database {
@@ -680,6 +690,43 @@ impl Database {
         Ok(())
     }
 
+    pub async fn search_players(
+        &self,
+        query: &str,
+        limit: i64,
+    ) -> Result<Vec<PlayerMatch>, CoreError> {
+        let query = query.trim();
+        if query.is_empty() {
+            return Ok(Vec::new());
+        }
+        let escaped = query
+            .replace('\\', r"\\")
+            .replace('%', r"\%")
+            .replace('_', r"\_");
+        // Compute ranks before filtering the names so a single result keeps its global position.
+        let sql = format!(
+            r"WITH ranks AS (
+            SELECT st.user_id, ROW_NUMBER() OVER (
+                ORDER BY st.pp DESC, st.ranked_score DESC, st.user_id ASC
+            ) AS global_rank FROM user_stats st
+            WHERE st.mode=0 AND st.user_id != 1 AND EXISTS (
+                SELECT 1 FROM scores s WHERE s.user_id=st.user_id AND s.mode=0 AND {}
+            )
+        )
+        SELECT u.id,u.username,u.country,u.privileges,CASE WHEN r.global_rank IS NULL THEN 0.0 ELSE COALESCE(st.pp,0.0) END AS pp,r.global_rank
+        FROM users u LEFT JOIN user_stats st ON st.user_id=u.id AND st.mode=0
+        LEFT JOIN ranks r ON r.user_id=u.id
+        WHERE u.id != 1 AND (u.username LIKE ?1 ESCAPE '\' OR u.safe_name LIKE ?1 ESCAPE '\')
+        ORDER BY u.username COLLATE NOCASE,u.id LIMIT ?2",
+            VANILLA_SQL.as_str()
+        );
+        Ok(sqlx::query_as(&sql)
+            .bind(format!("%{escaped}%"))
+            .bind(limit.clamp(1, 20))
+            .fetch_all(&self.pool)
+            .await?)
+    }
+
     /// Rank the whole map before cutting the page, so the requester keeps their
     /// true position even outside the top 50. Both results use one SQLite snapshot.
     pub async fn get_beatmap_standings(
@@ -708,7 +755,7 @@ impl Database {
                 WHERE s.beatmap_md5 = ?1 AND s.mode = ?2 AND s.user_id != 1 AND {predicate}
                   AND (?3 IS NULL OR s.mods = ?3)
              )
-             SELECT s.*, u.username, ranked.map_rank
+             SELECT s.*, u.username, u.country, ranked.map_rank
              FROM ranked JOIN scores s ON s.id = ranked.id
              JOIN users u ON u.id = ranked.user_id
              WHERE ranked.map_rank <= ?4 OR ranked.user_id = ?5

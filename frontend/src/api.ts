@@ -1,4 +1,5 @@
 import type {
+  PlayerMatch, BeatmapBoard,
   HealthResponse,
   LeaderboardRow,
   OnlinePlayer,
@@ -318,4 +319,30 @@ export async function fetchUserProfile(
     throw new ApiRequestError(result.error);
   }
   return result.data;
+}
+
+export function searchPlayers(query: string, options: ApiRequestOptions = {}) {
+  return fetchApiJson<PlayerMatch[]>("/api/users/search?q=" + encodeURIComponent(query.trim()), options);
+}
+
+export function loadBeatmap(md5: string, mode: number, rx: boolean, options: ApiRequestOptions = {}) {
+  const params = new URLSearchParams({ mode: String(mode), rx: mode === 0 && rx ? "1" : "0" });
+  return fetchApiJson<BeatmapBoard>("/api/beatmaps/" + encodeURIComponent(md5) + "?" + params, options);
+}
+
+export function avatarError(file: Pick<File, "size" | "type">): string | null {
+  if (file.size > 2 * 1024 * 1024) return "Maximum size is 2 MiB.";
+  if (!["image/png", "image/jpeg", "image/webp"].includes(file.type)) return "Choose a PNG, JPEG or WebP image.";
+  return null;
+}
+
+export function changeAvatar(token: string, file: File | null, fetcher?: Fetcher) {
+  return fetchApiJson<{ ok: boolean; avatar_url?: string }>("/api/users/me/avatar", {
+    fetcher,
+    init: {
+      method: file ? "POST" : "DELETE",
+      headers: { Authorization: "Bearer " + token },
+      body: file,
+    },
+  });
 }

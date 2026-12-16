@@ -1,0 +1,73 @@
+import { useEffect, useState } from "react";
+import { loadBeatmap } from "../api";
+import type { BeatmapBoard } from "../types";
+import { RULESET_TABS, resolveRulesetTab, formatMods, formatScoreNumber } from "../utils";
+import { CountryChip, GradeBadge, VerificationBadge } from "./Badges";
+
+interface Props {
+  md5: string;
+  mode: number;
+  rx: boolean;
+  onMode: (mode: number, rx: boolean) => void;
+  onPlayer: (id: number) => void;
+  onBack: () => void;
+}
+
+export function BeatmapView({ md5, mode, rx, onMode, onPlayer, onBack }: Props) {
+  const [data, setData] = useState<BeatmapBoard | null>(null);
+  const [error, setError] = useState("");
+  const [attempt, setAttempt] = useState(0);
+  const tab = resolveRulesetTab(mode, rx);
+  useEffect(() => {
+    const controller = new AbortController();
+    setData(null);
+    setError("");
+    void loadBeatmap(md5, mode, rx, { signal: controller.signal }).then(result => {
+      if (controller.signal.aborted) return;
+      if (result.ok) setData(result.data);
+      else setError(result.error.message);
+    });
+    return () => controller.abort();
+  }, [md5, mode, rx, attempt]);
+
+  const map = data?.beatmap;
+  return (
+    <section className="card map-board">
+      <div className="section-head">
+        <h2>Beatmap Leaderboard</h2>
+        <button className="btn" onClick={onBack}>← Back</button>
+      </div>
+      {map && <div className="map-details">
+        <h3>{map.artist} – {map.title} [{map.version}]</h3>
+        <span className="map-status">{["Pending", "Pending", "Ranked", "Approved", "Qualified", "Loved"][map.status] ?? "Unranked"}</span>
+        <span>Mapped by {map.creator}</span><span>★ {map.stars.toFixed(2)}</span>
+        <span>{map.bpm} BPM</span><span>{map.max_combo}× max combo</span>
+      </div>}
+      <div className="tabs" aria-label="Beatmap ruleset">
+        {RULESET_TABS.map(t => <button key={t.key} aria-pressed={tab.key === t.key}
+          className={"btn " + (tab.key === t.key ? "active" : "")} onClick={() => onMode(t.mode, t.rx)}>
+          {t.mode === 0 ? (t.rx ? "RX (Standard)" : "Vanilla") : t.label}
+        </button>)}
+      </div>
+      {tab.experimental && <p className="notice-banner">{tab.statusTag} · Structural replay checks only.</p>}
+      {map && [4,5].includes(map.status) && <p className="muted">Map scores only. These plays do not count toward global ranking.</p>}
+      {error ? <div role="alert">{error} <button className="btn" onClick={() => setAttempt(n => n+1)}>Retry</button></div>
+        : !data ? <p role="status">Loading beatmap…</p>
+        : !data.scores.length ? <div className="empty-state">No scores yet for {tab.label}.</div>
+        : <div className="map-scroll" tabIndex={0} role="region" aria-label="Beatmap scores">
+          <table>
+            <thead><tr>{["Rank","Player","Grade","Score","Accuracy","Combo","Mods","PP","Verification","Replay"].map(h => <th key={h}>{h}</th>)}</tr></thead>
+            <tbody>{data.scores.map(s => <tr key={s.score_id}>
+              <td>#{s.rank}</td>
+              <td><CountryChip code={s.country} /> <button className="link-btn" onClick={() => onPlayer(s.user_id)}>{s.username}</button></td>
+              <td><GradeBadge grade={s.grade} /></td>
+              <td>{formatScoreNumber(s.score)}</td><td>{s.accuracy.toFixed(2)}%</td>
+              <td>{s.max_combo}×</td><td>{formatMods(s.mods)}</td><td>{s.pp.toFixed(2)}</td>
+              <td><VerificationBadge status={s.verification_status} /></td>
+              <td>{s.has_replay ? <a className="btn btn-sm" href={"/api/replays/" + s.score_id} download={s.score_id + ".osr"}>↓ .osr</a> : "—"}</td>
+            </tr>)}</tbody>
+          </table>
+        </div>}
+    </section>
+  );
+}

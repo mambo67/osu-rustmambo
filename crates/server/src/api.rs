@@ -97,10 +97,7 @@ fn extract_bearer_token(headers: &HeaderMap) -> Option<&str> {
         .filter(|t| !t.is_empty())
 }
 
-async fn authenticate_web_token(
-    state: &AppState,
-    headers: &HeaderMap,
-) -> Result<UserRecord, Response> {
+async fn require_auth_user(state: &AppState, headers: &HeaderMap) -> Result<UserRecord, Response> {
     let Some(token) = extract_bearer_token(headers) else {
         return Err(json_error(StatusCode::UNAUTHORIZED, "missing bearer token"));
     };
@@ -121,7 +118,7 @@ async fn require_staff(
     headers: &HeaderMap,
     owner_only: bool,
 ) -> Result<UserRecord, Response> {
-    let user = authenticate_web_token(state, headers).await?;
+    let user = require_auth_user(state, headers).await?;
     let allowed = if owner_only {
         is_owner(user.privileges)
     } else {
@@ -545,7 +542,7 @@ pub async fn login(
 
 /// `GET /api/auth/me`
 pub async fn auth_me(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    match authenticate_web_token(&state, &headers).await {
+    match require_auth_user(&state, &headers).await {
         Ok(user) => {
             Json(serde_json::json!({ "user": serialize_private_user(&user) })).into_response()
         }
@@ -708,6 +705,205 @@ pub async fn admin_update_beatmap_status(
         Ok(None) => json_error(StatusCode::NOT_FOUND, "beatmap not found"),
         Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
+}
+
+#[derive(Deserialize)]
+pub struct SearchQuery {
+    q: Option<String>,
+    limit: Option<i64>,
+}
+
+pub async fn search_players(
+    State(state): State<AppState>,
+    Query(q): Query<SearchQuery>,
+) -> Response {
+    let Ok(players) = state
+        .db
+        .search_players(q.q.as_deref().unwrap_or_default(), q.limit.unwrap_or(10))
+        .await
+    else {
+        return json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Player search unavailable",
+        );
+    };
+    Json(
+        players
+            .into_iter()
+            .map(|p| {
+                serde_json::json!({
+                    "id":p.id,"username":p.username,"country":p.country,
+                    "role":role_from_privileges(p.privileges),"pp":p.pp,
+                    "global_rank":p.global_rank,"ranking_eligible":p.global_rank.is_some()
+                })
+            })
+            .collect::<Vec<_>>(),
+    )
+    .into_response()
+}
+
+pub async fn beatmap_board(
+    State(state): State<AppState>,
+    Path(md5): Path<String>,
+    Query(q): Query<LeaderboardQuery>,
+) -> Response {
+    let missing = || json_error(StatusCode::NOT_FOUND, "Beatmap not found");
+    if md5.len() != 32
+        || !md5
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    {
+        return missing();
+    }
+    let map = match state.db.get_beatmap_by_md5(&md5).await {
+        Ok(Some(m)) => m,
+        Ok(None) => return missing(),
+        Err(_) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, "Map unavailable"),
+    };
+    let mode = q.mode.unwrap_or(0);
+    let rx = parse_rx_flag(q.rx.as_deref());
+    if !(0..=3).contains(&mode) || (rx && mode != 0) {
+        return json_error(StatusCode::BAD_REQUEST, "Invalid ruleset");
+    }
+    let Ok(rows) = state
+        .db
+        .get_beatmap_standings(
+            &md5,
+            mode,
+            rx,
+            None,
+            None,
+            q.limit.unwrap_or(50).clamp(1, 100),
+        )
+        .await
+    else {
+        return json_error(StatusCode::INTERNAL_SERVER_ERROR, "Leaderboard unavailable");
+    };
+    // Map-local PBs on Qualified/Loved maps do not contribute to global rank.
+    let scores = rows
+        .into_iter()
+        .map(|s| {
+            serde_json::json!({
+                "rank": s.map_rank,
+                "score_id": s.id,
+                "user_id": s.user_id,
+                "username": s.username,
+                "country": s.country,
+                "score": s.score,
+                "max_combo": s.max_combo,
+                "count_300": s.count_300,
+                "count_100": s.count_100,
+                "count_50": s.count_50,
+                "count_miss": s.count_miss,
+                "accuracy": s.accuracy,
+                "mods": s.mods,
+                "pp": s.pp,
+                "grade": s.grade,
+                "verification_status": s.verification_status,
+                "created_at": s.created_at,
+                "ranking_eligible": matches!(map.status, 2 | 3),
+                "has_replay": replay_file_exists(&state.config.data_dir, s.id),
+            })
+        })
+        .collect::<Vec<_>>();
+    Json(serde_json::json!({
+        "beatmap": map, "mode": mode, "rx": rx, "scores": scores
+    }))
+    .into_response()
+}
+
+pub const AVATAR_LIMIT: usize = 2 * 1024 * 1024;
+async fn avatar_bytes(req: axum::extract::Request) -> Result<axum::body::Bytes, Response> {
+    use axum::extract::{FromRequest, Multipart};
+    let too_large = || json_error(StatusCode::PAYLOAD_TOO_LARGE, "Avatar exceeds 2 MiB");
+    if req
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.starts_with("multipart/form-data"))
+    {
+        let mut form = Multipart::from_request(req, &())
+            .await
+            .map_err(|_| json_error(StatusCode::BAD_REQUEST, "Invalid multipart form"))?;
+        let invalid = |e: axum::extract::multipart::MultipartError| {
+            json_error(e.status(), "Invalid or oversized multipart form")
+        };
+        let mut avatar = None;
+        while let Some(field) = form.next_field().await.map_err(invalid)? {
+            if field.name() == Some("avatar") {
+                let bytes = field.bytes().await.map_err(invalid)?;
+                if bytes.len() > AVATAR_LIMIT {
+                    return Err(too_large());
+                }
+                avatar = Some(bytes);
+            }
+        }
+        avatar.ok_or_else(|| json_error(StatusCode::BAD_REQUEST, "Missing avatar field"))
+    } else {
+        axum::body::to_bytes(req.into_body(), AVATAR_LIMIT)
+            .await
+            .map_err(|_| too_large())
+    }
+}
+
+pub async fn upload_avatar(State(state): State<AppState>, req: axum::extract::Request) -> Response {
+    let user = match require_auth_user(&state, req.headers()).await {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    let data = match avatar_bytes(req).await {
+        Ok(data) => data,
+        Err(r) => return r,
+    };
+    let invalid = || {
+        json_error(
+            StatusCode::BAD_REQUEST,
+            "Expected a valid PNG, JPEG or WebP image",
+        )
+    };
+    let Some(fmt) = crate::assets::avatar_format(&data) else {
+        return invalid();
+    };
+    let decoded = tokio::task::spawn_blocking(move || {
+        let mut reader = image::ImageReader::with_format(std::io::Cursor::new(&data), fmt);
+        let mut limits = image::Limits::default();
+        limits.max_alloc = Some(64 * 1024 * 1024);
+        reader.limits(limits);
+        reader.decode().ok().map(|_| data)
+    })
+    .await;
+    let Ok(Some(data)) = decoded else {
+        return invalid();
+    };
+    // A single extensionless file per player makes format changes atomic too.
+    let path = crate::assets::avatar_path(&state, user.id);
+    let version = uuid::Uuid::new_v4();
+    let tmp = path.with_extension(format!("{version}.tmp"));
+    let save = async {
+        tokio::fs::create_dir_all(path.parent().unwrap()).await?;
+        tokio::fs::write(&tmp, data).await?;
+        tokio::fs::rename(&tmp, &path).await
+    }
+    .await;
+    if save.is_err() {
+        let _ = tokio::fs::remove_file(tmp).await;
+        return json_error(StatusCode::INTERNAL_SERVER_ERROR, "Could not save avatar");
+    }
+    Json(serde_json::json!({"ok":true,"avatar_url":format!("/a/{}?v={version}",user.id)}))
+        .into_response()
+}
+
+pub async fn reset_avatar(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let user = match require_auth_user(&state, &headers).await {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    if let Err(e) = tokio::fs::remove_file(crate::assets::avatar_path(&state, user.id)).await {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            return json_error(StatusCode::INTERNAL_SERVER_ERROR, "Could not reset avatar");
+        }
+    }
+    Json(serde_json::json!({"ok":true})).into_response()
 }
 
 #[cfg(test)]
