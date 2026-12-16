@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import http from "node:http";
+import type { AddressInfo } from "node:net";
 import test from "node:test";
 
 import {
@@ -14,43 +16,113 @@ import type {
 } from "../../src/types.ts";
 import { assertNoForbiddenKeys } from "../privacy-assert.ts";
 
-const productionBase = process.env.PROD_API_BASE ?? "http://127.0.0.1:8080";
 const sandboxBase = process.env.SANDBOX_API_BASE ?? "http://127.0.0.1:18080";
+const requireSandbox = process.env.REQUIRE_SANDBOX === "1";
 
 async function apiReachable(baseUrl: string): Promise<boolean> {
-  const health = await fetchApiJson<HealthResponse>(`${baseUrl}/api/health`);
+  const health = await fetchApiJson<HealthResponse>(`${baseUrl}/api/health`, {
+    init: { signal: AbortSignal.timeout(3000) },
+  });
   return health.ok;
 }
 
-test("production-compatible backend: dashboard survives missing recent-scores route", async (t) => {
-  if (!(await apiReachable(productionBase))) {
-    t.skip(`production API not reachable at ${productionBase}`);
-    return;
-  }
+interface LegacyFixture {
+  baseUrl: string;
+  close: () => Promise<void>;
+}
 
-  const results = await loadDashboardResults(0, { baseUrl: productionBase });
-  const view = dashboardViewFromResults(results);
+/**
+ * A tiny old-backend fixture. It deliberately returns an HTML SPA fallback for
+ * `/api/scores/recent`, reproducing the production compatibility problem
+ * without connecting to production.
+ */
+async function startLegacyFixture(): Promise<LegacyFixture> {
+  const server = http.createServer((req, res) => {
+    const path = new URL(req.url ?? "/", "http://127.0.0.1").pathname;
+    const json = (status: number, body: unknown) => {
+      res.writeHead(status, { "content-type": "application/json" });
+      res.end(JSON.stringify(body));
+    };
 
-  assert.equal(view.serverOnline, true, "health must keep the server Online");
-  assert.equal(results.stats.ok, true, "stats must load on the production backend");
-  assert.equal(results.leaderboard.ok, true, "leaderboard must load on the production backend");
-  assert.equal(view.boardError, null);
-  assert.ok(view.stats);
+    switch (path) {
+      case "/api/health":
+        json(200, {
+          status: "ok",
+          server_name: "legacy fixture",
+          domain: "localhost",
+          port: 0,
+        });
+        break;
+      case "/api/stats":
+        json(200, {
+          server_name: "legacy fixture",
+          online_users: 0,
+          registered_users: 1,
+          total_scores: 0,
+          total_beatmaps: 0,
+          registration_enabled: true,
+        });
+        break;
+      case "/api/leaderboard":
+      case "/api/online":
+        json(200, []);
+        break;
+      case "/api/scores/recent":
+        res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+        res.end("<!doctype html><html><body><div id=\"root\"></div></body></html>");
+        break;
+      default:
+        json(404, { error: "not found" });
+        break;
+    }
+  });
 
-  if (!results.recentScores.ok) {
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", resolve);
+  });
+  const address = server.address() as AddressInfo;
+
+  return {
+    baseUrl: `http://127.0.0.1:${address.port}`,
+    close: () =>
+      new Promise<void>((resolve, reject) => {
+        server.close((error) => (error ? reject(error) : resolve()));
+      }),
+  };
+}
+
+test("legacy backend compatibility: dashboard survives missing recent-scores route", async () => {
+  const fixture = await startLegacyFixture();
+  try {
+    const results = await loadDashboardResults(0, { baseUrl: fixture.baseUrl });
+    const view = dashboardViewFromResults(results);
+
+    assert.equal(view.serverOnline, true, "health must keep the server Online");
+    assert.equal(results.stats.ok, true, "stats must load on the legacy backend");
+    assert.equal(results.leaderboard.ok, true, "leaderboard must load on the legacy backend");
+    assert.equal(view.boardError, null);
+    assert.ok(view.stats);
+    assert.equal(results.recentScores.ok, false, "HTML must never be parsed as score JSON");
+    if (!results.recentScores.ok) {
+      assert.equal(results.recentScores.error.kind, "unexpected-html");
+    }
     assert.equal(view.recentUnavailable, true);
     assert.deepEqual(view.recentActivity, []);
     assert.ok(
       view.warnings.some((warning) => warning.includes("Recent scores")),
       "missing recent scores must produce a partial-data warning",
     );
-  } else {
-    assert.ok(Array.isArray(view.recentActivity));
+  } finally {
+    await fixture.close();
   }
 });
 
-test("updated sandbox backend: dashboard, profiles, 404 fallback, and privacy contract", async (t) => {
+test("temporary sandbox backend: dashboard, profiles, 404 fallback, and privacy contract", async (t) => {
   if (!(await apiReachable(sandboxBase))) {
+    if (requireSandbox) {
+      assert.fail(`sandbox API is required but not reachable at ${sandboxBase}`);
+    }
     t.skip(`sandbox API not reachable at ${sandboxBase}`);
     return;
   }
@@ -86,6 +158,16 @@ test("updated sandbox backend: dashboard, profiles, 404 fallback, and privacy co
   assert.deepEqual(view.warnings, []);
   assert.ok(Array.isArray(view.leaderboard));
   assert.ok(Array.isArray(view.recentActivity));
+  assert.equal(results.health.ok, true);
+  if (results.health.ok) {
+    assert.ok(results.health.data.commit, "health must expose the embedded commit");
+  }
+  assert.equal(results.stats.ok, true);
+  if (results.stats.ok) {
+    assert.equal(typeof results.stats.data.registered_users, "number");
+    assert.ok(results.stats.data.registered_users >= 1);
+    assert.equal(typeof results.stats.data.online_users, "number");
+  }
 
   // Profile mode switching works independently for all four modes.
   for (const mode of [0, 1, 2, 3]) {
