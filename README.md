@@ -49,11 +49,13 @@ cd ..
 cargo run --release --bin osu-aio-server
 ```
 
-If using Cloudflare Tunnel with a token stored in `~/.config/cloudflared/tunnel.token` (or the `CLOUDFLARED_TOKEN` environment variable), start both the server and tunnel together:
+If using Cloudflare Tunnel, store the token in a file owned by the service user with mode `600` (default: `~/.config/cloudflared/tunnel.token`) and start both the server and tunnel together:
 
 ```bash
 ./start.sh
 ```
+
+`start.sh` passes the file with `--token-file`, so the token is not exposed in `ps` or `/proc/<pid>/cmdline`. If no token file exists, it falls back to the `TUNNEL_TOKEN` environment variable, which `cloudflared` reads from the environment and which is never placed in argv. Override the path with `CLOUDFLARED_TOKEN_FILE` or `TUNNEL_TOKEN_FILE`.
 
 Open the Web UI (Leaderboards, Profiles, Registration/Login, Owner Panel) at `http://localhost:8080` (or your configured domain, e.g., `https://osu.example.com`).
 
@@ -145,7 +147,19 @@ For an actual release, keep a verified database backup and stage the tested comp
 - Use `./scripts/healthcheck.sh`, `--version`, or `GET /api/health` to verify the embedded Git commit SHA (`OSU_GIT_COMMIT`).
 - Run `cargo test` for the full E2E (`Login → Play → Submit → Replay Validation → RX Leaderboard → Replay Download`) and concurrent stress suite.
 - Run `npm test` and `npm run test:integration` inside `frontend/` (recursive privacy key checks, profile/RX ruleset switching, and API contract tests).
-- See `deploy/*.service` for `systemd` unit templates.
+
+### systemd (optional)
+
+`deploy/osu-rustmambo.service` and `deploy/cloudflared-osu-rustmambo.service` are generic templates. Install the release package at `/opt/osu-rustmambo`, replace `YOUR_USER` (and the token path if needed), and store the tunnel token in a file with mode `600`. Then install and enable them:
+
+```bash
+sudo install -m 644 deploy/osu-rustmambo.service deploy/cloudflared-osu-rustmambo.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now osu-rustmambo.service cloudflared-osu-rustmambo.service
+sudo systemd-analyze verify /etc/systemd/system/osu-rustmambo.service /etc/systemd/system/cloudflared-osu-rustmambo.service
+```
+
+The server unit keeps `WorkingDirectory` writable for SQLite WAL/SHM files and logs to journald (`journalctl -u osu-rustmambo.service`). The tunnel unit uses `--token-file`, never `--token`, and starts after the server unit.
 
 ## Continuous Integration
 
@@ -260,7 +274,7 @@ The Linux release archive contains:
 
 Production-only files such as `config.toml`, `.env`, tokens, databases, `data/`, `backups/`, `rollback/`, logs, `node_modules/`, and `.git/` are deliberately excluded.
 
-The bundled systemd templates assume the extracted package is installed at `/opt/osu-rustmambo` with the binary at `/opt/osu-rustmambo/osu-aio-server`. Adjust `WorkingDirectory`, `ExecStart`, and `User` if you install it elsewhere; the release package does not include a real `config.toml`.
+The bundled systemd templates assume the extracted package is installed at `/opt/osu-rustmambo` with the binary at `/opt/osu-rustmambo/osu-aio-server`. Adjust `WorkingDirectory`, `ExecStart`, and `User` if you install it elsewhere; the release package does not include a real `config.toml`. Store the tunnel token at `/home/YOUR_USER/.config/cloudflared/tunnel.token` with mode `600` (or change the path in the unit and in `start.sh`). The units use `--token-file`; never use `--token`, because process arguments are visible to other local users and may be captured by logs.
 
 ## Next Milestones
 
