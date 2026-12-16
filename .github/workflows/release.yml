@@ -9,15 +9,15 @@ on:
       tag:
         description: "Tag name to build and publish"
         required: true
-        default: "v0.1.0"
+        default: "v0.1.1"
 
 permissions:
   contents: write
 
 jobs:
-  release:
-    name: Build & Publish Linux x86_64 Release
-    runs-on: ubuntu-latest
+  build:
+    name: Build & Test on Ubuntu 22.04 (GLIBC 2.35)
+    runs-on: ubuntu-22.04
 
     steps:
       - name: Checkout repository
@@ -33,7 +33,9 @@ jobs:
           else
             TAG="${GITHUB_REF_NAME}"
           fi
+          PREV_TAG=$(git describe --tags --abbrev=0 "${TAG}^" 2>/dev/null || true)
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "prev_tag=${PREV_TAG}" >> "$GITHUB_OUTPUT"
 
       - name: Setup Node.js 22
         uses: actions/setup-node@v4
@@ -64,12 +66,16 @@ jobs:
           cargo clippy --all-targets -- -D warnings
           cargo test --workspace
 
-      - name: Build release binary
+      - name: Build release binary & check GLIBC floor
+        id: glibc
         env:
           OSU_GIT_COMMIT: ${{ github.sha }}
         run: |
           cargo build --release --locked --bin osu-aio-server
           ./target/release/osu-aio-server --version
+          MAX_GLIBC=$(objdump -T target/release/osu-aio-server | grep -oE 'GLIBC_[0-9]+\.[0-9]+' | sort -Vu | tail -n 1 || echo "unknown")
+          echo "Max required GLIBC symbol: ${MAX_GLIBC}"
+          echo "max_glibc=${MAX_GLIBC}" >> "$GITHUB_OUTPUT"
 
       - name: Package release archive
         env:
@@ -105,42 +111,111 @@ jobs:
       - name: Generate release notes
         env:
           TAG: ${{ steps.meta.outputs.tag }}
+          PREV_TAG: ${{ steps.meta.outputs.prev_tag }}
+          MAX_GLIBC: ${{ steps.glibc.outputs.max_glibc }}
         run: |
-          cat > dist-release/NOTES.md <<EOF
-          # osu!RustMambo ${TAG}
+          TAG_NOTES=$(git tag -l --format='%(contents)' "$TAG" || true)
+          if [ -n "$PREV_TAG" ]; then
+            COMMITS=$(git log --no-merges --pretty=format:"- %s (\`%h\`)" "${PREV_TAG}..HEAD" || true)
+          else
+            COMMITS=""
+          fi
 
-          An all-in-one **osu!stable** private server compiled into a single Rust binary — including Bancho, score submission, \`.osr\` replay verification, \`rosu-pp\` PP calculation, \`osu!direct\`, embedded SQLite (WAL), and an embedded React Web Portal.
+          {
+            echo "# osu!RustMambo ${TAG}"
+            echo ""
+            if [ -n "$TAG_NOTES" ]; then
+              echo "$TAG_NOTES"
+              echo ""
+            fi
+            if [ -n "$COMMITS" ]; then
+              echo "## Changes Since ${PREV_TAG}"
+              echo "$COMMITS"
+              echo ""
+            fi
+            echo "## Linux Compatibility & Verification"
+            echo "- **Build Runner:** \`ubuntu-22.04\`"
+            echo "- **Max Required GLIBC:** \`${MAX_GLIBC}\` (compatible with Ubuntu 22.04, Ubuntu 24.04+, and Debian 12+)"
+            echo "- **Verified On:** \`ubuntu-24.04\` (\`--version\` read-only check and \`--migrate-only\` SQLite initialization)"
+            echo ""
+            echo "## Prebuilt Artifact (\`linux-x86_64\`)"
+            echo "- \`${tar_name}\` — SHA256: \`${tar_sha}\`"
+          } > dist-release/NOTES.md
 
-          ## Highlights
-          - **Bancho & In-Game Features:** Client login, presence & 252-country mapping, chat channels, \`/np\` & \`!np\` Star Rating/PP breakdown, \`!roll\`, \`!sync\`, \`!rank\`, \`!setrole\`, and in-game **osu!direct**.
-          - **osu!standard (\`simulated_verified\`):** Frame-by-frame \`.osu\` replay simulation covering hit circles, slider heads/ticks/repeats/last-tick, spinners, OD hit windows, achievable combo, and ScoreV1 bounds.
-          - **Standalone osu!standard (RX) (\`cursor_simulated\`):** Dedicated \`user_stats_rx\` rankings, \`rosu-pp\` Relax PP, \`?rx=1\` APIs/UI tabs, and in-game RX beatmap leaderboards ordered by \`pp DESC, score DESC, id ASC\`, isolated from Vanilla rankings.
-          - **Web Portal (\`rust-embed\`):** Vanilla & RX leaderboards, player profiles (\`Unranked\` when no eligible scores exist), recent verified plays, \`.osr\` replay downloads, connection guide, and Owner/Staff management panel.
-          - **Security & Operations:** Loopback-bound default (\`127.0.0.1:8080\`), trusted-proxy rate limiting, exact CORS origins, atomic Last-Owner protection, read-only \`--version\`, \`--migrate-only\`, and WAL-safe backup/restore scripts.
+      - name: Upload release bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-bundle
+          path: dist-release/
+          retention-days: 7
 
-          ## Prebuilt Artifact (\`linux-x86_64\`)
-          - \`${tar_name}\` — SHA256: \`${tar_sha}\`
+  verify-ubuntu-24-04:
+    name: Verify Binary on Ubuntu 24.04 (GLIBC 2.39)
+    needs: build
+    runs-on: ubuntu-24.04
 
-          ## Known Limitations
-          - \`Taiko\`, \`Catch\`, and \`Mania\` use structural LZMA verification (\`structural_only\`) and are marked Beta/Experimental.
-          - Multiplayer lobbies, Spectator streaming, and behavioral anti-cheat heuristics (timewarp/aim-assist) are not yet implemented.
-          EOF
+    steps:
+      - name: Download release bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: release-bundle
+          path: dist-release
+
+      - name: Extract and test binary on Ubuntu 24.04
+        run: |
+          cd dist-release
+          sha256sum -c SHA256SUMS
+          TAR_FILE=$(ls osu-rustmambo-*-linux-x86_64.tar.gz)
+          mkdir -p extracted
+          tar -xzf "$TAR_FILE" -C extracted
+          cd extracted/osu-rustmambo-*-linux-x86_64
+          sha256sum -c SHA256SUMS
+
+          # 1. --version must work on GLIBC 2.39 and stay strictly read-only.
+          ./osu-aio-server --version
+          test ! -e data
+
+          # 2. --migrate-only must initialize SQLite and run all embedded migrations cleanly.
+          ./osu-aio-server --migrate-only
+          test -f data/osu_aio.db
+          echo "Ubuntu 24.04 compatibility verification PASSED."
+
+  publish:
+    name: Publish GitHub Release
+    needs: [build, verify-ubuntu-24-04]
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download release bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: release-bundle
+          path: dist-release
 
       - name: Create or update GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ steps.meta.outputs.tag }}
         run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          TAR_FILE=$(ls dist-release/osu-rustmambo-*-linux-x86_64.tar.gz)
+
           FLAG="--latest"
           if [[ "$TAG" == *-* ]]; then
             FLAG="--prerelease"
           fi
 
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" "dist-release/${tar_name}" "dist-release/SHA256SUMS" --clobber
+            gh release upload "$TAG" "$TAR_FILE" dist-release/SHA256SUMS --clobber
             gh release edit "$TAG" --title "$TAG" --notes-file dist-release/NOTES.md
           else
-            gh release create "$TAG" "dist-release/${tar_name}" "dist-release/SHA256SUMS" \
+            gh release create "$TAG" "$TAR_FILE" dist-release/SHA256SUMS \
               --title "$TAG" \
               --notes-file dist-release/NOTES.md \
               $FLAG
