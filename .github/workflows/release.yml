@@ -1,0 +1,147 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag name to build and publish"
+        required: true
+        default: "v0.1.0"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build & Publish Linux x86_64 Release
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve release tag
+        id: meta
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Test & build frontend
+        working-directory: frontend
+        run: |
+          npm ci
+          npm test
+          npx tsc --noEmit
+          npm run build
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run Rust checks & tests
+        run: |
+          cargo fmt --check
+          cargo clippy --all-targets -- -D warnings
+          cargo test --workspace
+
+      - name: Build release binary
+        env:
+          OSU_GIT_COMMIT: ${{ github.sha }}
+        run: |
+          cargo build --release --locked --bin osu-aio-server
+          ./target/release/osu-aio-server --version
+
+      - name: Package release archive
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          PKG_ROOT="osu-rustmambo-${TAG}-linux-x86_64"
+          TAR_NAME="${PKG_ROOT}.tar.gz"
+          rm -rf dist-release "$PKG_ROOT"
+          mkdir -p dist-release "$PKG_ROOT"
+
+          install -m 755 target/release/osu-aio-server "$PKG_ROOT/osu-aio-server"
+          install -m 644 config.example.toml "$PKG_ROOT/config.example.toml"
+          install -m 644 README.md "$PKG_ROOT/README.md"
+          install -m 644 LICENSE "$PKG_ROOT/LICENSE"
+
+          (
+            cd "$PKG_ROOT"
+            sha256sum osu-aio-server config.example.toml README.md LICENSE > SHA256SUMS
+            chmod 644 SHA256SUMS
+          )
+
+          tar -czf "dist-release/${TAR_NAME}" "$PKG_ROOT"
+          (
+            cd dist-release
+            sha256sum "${TAR_NAME}" > SHA256SUMS
+          )
+          rm -rf "$PKG_ROOT"
+
+          TAR_SHA=$(awk '{print $1}' dist-release/SHA256SUMS)
+          echo "tar_name=${TAR_NAME}" >> "$GITHUB_ENV"
+          echo "tar_sha=${TAR_SHA}" >> "$GITHUB_ENV"
+
+      - name: Generate release notes
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          cat > dist-release/NOTES.md <<EOF
+          # osu!RustMambo ${TAG}
+
+          An all-in-one **osu!stable** private server compiled into a single Rust binary — including Bancho, score submission, \`.osr\` replay verification, \`rosu-pp\` PP calculation, \`osu!direct\`, embedded SQLite (WAL), and an embedded React Web Portal.
+
+          ## Highlights
+          - **Bancho & In-Game Features:** Client login, presence & 252-country mapping, chat channels, \`/np\` & \`!np\` Star Rating/PP breakdown, \`!roll\`, \`!sync\`, \`!rank\`, \`!setrole\`, and in-game **osu!direct**.
+          - **osu!standard (\`simulated_verified\`):** Frame-by-frame \`.osu\` replay simulation covering hit circles, slider heads/ticks/repeats/last-tick, spinners, OD hit windows, achievable combo, and ScoreV1 bounds.
+          - **Standalone osu!standard (RX) (\`cursor_simulated\`):** Dedicated \`user_stats_rx\` rankings, \`rosu-pp\` Relax PP, \`?rx=1\` APIs/UI tabs, and in-game RX beatmap leaderboards ordered by \`pp DESC, score DESC, id ASC\`, isolated from Vanilla rankings.
+          - **Web Portal (\`rust-embed\`):** Vanilla & RX leaderboards, player profiles (\`Unranked\` when no eligible scores exist), recent verified plays, \`.osr\` replay downloads, connection guide, and Owner/Staff management panel.
+          - **Security & Operations:** Loopback-bound default (\`127.0.0.1:8080\`), trusted-proxy rate limiting, exact CORS origins, atomic Last-Owner protection, read-only \`--version\`, \`--migrate-only\`, and WAL-safe backup/restore scripts.
+
+          ## Prebuilt Artifact (\`linux-x86_64\`)
+          - \`${tar_name}\` — SHA256: \`${tar_sha}\`
+
+          ## Known Limitations
+          - \`Taiko\`, \`Catch\`, and \`Mania\` use structural LZMA verification (\`structural_only\`) and are marked Beta/Experimental.
+          - Multiplayer lobbies, Spectator streaming, and behavioral anti-cheat heuristics (timewarp/aim-assist) are not yet implemented.
+          EOF
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          FLAG="--latest"
+          if [[ "$TAG" == *-* ]]; then
+            FLAG="--prerelease"
+          fi
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "dist-release/${tar_name}" "dist-release/SHA256SUMS" --clobber
+            gh release edit "$TAG" --title "$TAG" --notes-file dist-release/NOTES.md
+          else
+            gh release create "$TAG" "dist-release/${tar_name}" "dist-release/SHA256SUMS" \
+              --title "$TAG" \
+              --notes-file dist-release/NOTES.md \
+              $FLAG
+          fi
