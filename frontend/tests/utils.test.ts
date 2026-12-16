@@ -15,9 +15,14 @@ import {
 test("leaderboard displays -- accuracy and Unranked for users with zero eligible scores", () => {
   assert.equal(hasRankedActivity(0, 0), false);
   assert.equal(hasRankedActivity(23144, 3.57), true);
+  assert.equal(hasRankedActivity(0, 0, 2, true), true);
+  assert.equal(hasRankedActivity(999, 500, 1, false), false);
+  assert.equal(formatLeaderboardRank(null, 0, 0), "Unranked");
   assert.equal(formatLeaderboardRank(2, 0, 0), "Unranked");
+  assert.equal(formatLeaderboardRank(2, 0, 0, true), "#2");
   assert.equal(formatLeaderboardRank(1, 23144, 3.57), "#1");
   assert.equal(formatEligibleAccuracy(100, 0, 0), "--");
+  assert.equal(formatEligibleAccuracy(83.33, 0, 0, 2, true), "83.33%");
   assert.equal(formatEligibleAccuracy(100, 23144, 3.57), "100.00%");
 });
 

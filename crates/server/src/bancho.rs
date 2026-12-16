@@ -72,7 +72,17 @@ async fn handle_login(state: AppState, headers: &HeaderMap, body: &[u8]) -> Resp
 
     let user_id = user.id as i32;
     let stats = state.db.get_user_stats(user.id, 0).await.ok().flatten();
-    let global_rank = state.db.get_global_rank(user.id, 0).await.unwrap_or(0);
+    let global_rank = match state.db.get_global_rank(user.id, 0).await {
+        Ok(rank) => rank.unwrap_or(0),
+        Err(e) => {
+            tracing::warn!(
+                user_id = user.id,
+                mode = 0,
+                "failed to compute global_rank on login: {e}"
+            );
+            0
+        }
+    };
 
     // Replace any stale session for this user.
     state.disconnect_user(user_id);
@@ -605,11 +615,17 @@ async fn handle_change_action(state: &AppState, token: &str, user_id: i32, actio
         .await
         .ok()
         .flatten();
-    let global_rank = state
-        .db
-        .get_global_rank(user_id as i64, mode)
-        .await
-        .unwrap_or(0);
+    let global_rank = match state.db.get_global_rank(user_id as i64, mode).await {
+        Ok(rank) => rank.unwrap_or(0),
+        Err(e) => {
+            tracing::warn!(
+                user_id,
+                mode,
+                "failed to compute global_rank on action change: {e}"
+            );
+            0
+        }
+    };
 
     let stats_packet = {
         let Some(mut session) = state.sessions.get_mut(token) else {
