@@ -8,9 +8,11 @@ import {
 } from "../../src/api.ts";
 import type {
   HealthResponse,
+  LeaderboardRow,
   RecentScoreActivity,
   UserProfile,
 } from "../../src/types.ts";
+import { assertNoForbiddenKeys } from "../privacy-assert.ts";
 
 const productionBase = process.env.PROD_API_BASE ?? "http://127.0.0.1:8080";
 const sandboxBase = process.env.SANDBOX_API_BASE ?? "http://127.0.0.1:18080";
@@ -94,12 +96,13 @@ test("updated sandbox backend: dashboard, profiles, 404 fallback, and privacy co
     if (profile.ok) {
       assert.equal(profile.data.mode, mode);
       assert.equal(profile.data.user.id, userId);
-      assert.equal("email" in profile.data.user, false, "public profile must not expose email");
       assert.equal(
-        JSON.stringify(profile.data).includes("email"),
-        false,
-        "public profile payload must not contain email fields",
+        profile.data.global_rank,
+        null,
+        "newly registered user with no eligible scores must have null global_rank",
       );
+      assert.equal(profile.data.ranking_eligible, false);
+      assertNoForbiddenKeys(profile.data, `/api/users/${userId}?mode=${mode}`);
       assert.ok(
         profile.data.top_scores.every((score) => score.ranking_eligible),
         "top plays must contain only ranking-eligible scores",
@@ -118,32 +121,85 @@ test("updated sandbox backend: dashboard, profiles, 404 fallback, and privacy co
     assert.ok(missing.error.message.length > 0);
   }
 
-  // Public leaderboard rows must not leak private auth data.
-  const board = await fetchApiJson<Array<Record<string, unknown>>>(
+  // Non-API unknown routes must still fall back to the SPA shell.
+  const spaFallback = await fetch(`${sandboxBase}/players/2`);
+  assert.equal(spaFallback.status, 200);
+  assert.match(spaFallback.headers.get("content-type") ?? "", /^text\/html/);
+  assert.match(await spaFallback.text(), /<div id="root"><\/div>/);
+
+  // Public leaderboard rows must not leak private auth data and must match profile global_rank.
+  const board = await fetchApiJson<LeaderboardRow[]>(
     `${sandboxBase}/api/leaderboard?mode=0&limit=10`,
   );
   assert.equal(board.ok, true);
   if (board.ok) {
+    assertNoForbiddenKeys(board.data, "/api/leaderboard");
+    let seenUnranked = false;
+    let previousRank = 0;
     for (const row of board.data) {
-      assert.equal("email" in row, false);
-      assert.equal("token" in row, false);
-      assert.equal("password" in row, false);
+      if (row.ranking_eligible) {
+        assert.equal(
+          seenUnranked,
+          false,
+          "ranked players must always precede unranked players on leaderboard",
+        );
+        assert.equal(typeof row.rank, "number");
+        assert.ok((row.rank ?? 0) > previousRank, "ranked rows must ascend strictly");
+        previousRank = row.rank as number;
+      } else {
+        seenUnranked = true;
+        assert.equal(row.rank, null, "unranked leaderboard row must have null rank");
+      }
+
+      const rowProfile = await fetchApiJson<UserProfile>(
+        `${sandboxBase}/api/users/${row.user_id}?mode=0`,
+      );
+      assert.equal(rowProfile.ok, true);
+      if (rowProfile.ok) {
+        assert.equal(
+          row.rank,
+          rowProfile.data.global_rank,
+          `leaderboard rank must match profile global_rank for user ${row.user_id}`,
+        );
+      }
     }
-    const ranks = board.data.map((row) => Number(row.rank));
-    assert.deepEqual(
-      ranks,
-      [...ranks].sort((a, b) => a - b),
-      "leaderboard rows must be ordered by rank",
-    );
   }
 
-  // Recent activity must expose only ranking-eligible plays and serve the
-  // matching public `.osr` when the score has a replay.
+  // Public online player list (plus a populated mock payload) must not expose private fields.
+  const online = await fetchApiJson<Array<Record<string, unknown>>>(
+    `${sandboxBase}/api/online`,
+  );
+  assert.equal(online.ok, true);
+  if (online.ok) {
+    assert.ok(Array.isArray(online.data));
+    assertNoForbiddenKeys(online.data, "/api/online");
+    const mockOnlineSample =
+      online.data.length > 0
+        ? online.data
+        : [
+            {
+              user_id: userId,
+              username,
+              country: "TH",
+              role: "player",
+              mode: 0,
+              action: 0,
+              info_text: "Mock online state",
+              pp: 0,
+              global_rank: 0,
+            },
+          ];
+    assertNoForbiddenKeys(mockOnlineSample, "/api/online(populated)");
+  }
+
+  // Recent activity must expose only ranking-eligible plays, strip private keys,
+  // and serve the matching public `.osr` when the score has a replay.
   const recent = await fetchApiJson<RecentScoreActivity[]>(
     `${sandboxBase}/api/scores/recent?limit=20`,
   );
   assert.equal(recent.ok, true);
   if (recent.ok) {
+    assertNoForbiddenKeys(recent.data, "/api/scores/recent");
     assert.ok(
       recent.data.every((score) => score.ranking_eligible),
       "recent activity must contain only ranking-eligible scores",
@@ -203,7 +259,33 @@ test("updated sandbox backend: dashboard, profiles, 404 fallback, and privacy co
   assert.equal(badLogin.status, 401);
   const badLoginBody = (await badLogin.json()) as { error?: string };
   assert.ok(badLoginBody.error, "failed login must return a JSON error body");
-  t.diagnostic("login success and invalid-password rejection verified");
+
+  // Logout must invalidate only that specific bearer token and preserve other sessions.
+  const logout = await fetch(`${sandboxBase}/api/auth/logout`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${loginBody.token}` },
+  });
+  assert.equal(logout.status, 200);
+  const loggedOutSession = await fetch(`${sandboxBase}/api/auth/me`, {
+    headers: { Authorization: `Bearer ${loginBody.token}` },
+  });
+  assert.equal(loggedOutSession.status, 401);
+
+  const otherSessionStillValid = await fetch(`${sandboxBase}/api/auth/me`, {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  assert.equal(
+    otherSessionStillValid.status,
+    200,
+    "logging out one bearer token must not invalidate another session for the same account",
+  );
+  const stillValidBody = (await otherSessionStillValid.json()) as {
+    user?: { id?: number };
+  };
+  assert.equal(stillValidBody.user?.id, userId);
+  t.diagnostic(
+    "login success, invalid-password rejection, and targeted logout session isolation verified",
+  );
 
   // A regular player must receive 403 from staff-only endpoints.
   const secondName = `Qb${stamp}`;

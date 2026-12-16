@@ -34,24 +34,42 @@ export const MODES: ModeMeta[] = [
 export function hasRankedActivity(
   rankedScore: number | null | undefined,
   pp: number | null | undefined,
+  rank?: number | null,
+  rankingEligible?: boolean,
 ): boolean {
+  if (rankingEligible !== undefined) {
+    return rankingEligible;
+  }
+  if (rank === null) {
+    return false;
+  }
   return (rankedScore ?? 0) > 0 || (pp ?? 0) > 0;
 }
 
 export function formatLeaderboardRank(
-  rank: number,
+  rank: number | null | undefined,
   rankedScore: number,
   pp: number,
+  rankingEligible?: boolean,
 ): string {
-  return hasRankedActivity(rankedScore, pp) && rank > 0 ? `#${rank}` : "Unranked";
+  if (rank === null || rank === undefined || rank <= 0) {
+    return "Unranked";
+  }
+  return hasRankedActivity(rankedScore, pp, rank, rankingEligible) ? `#${rank}` : "Unranked";
 }
 
 export function formatEligibleAccuracy(
   accuracy: number | null | undefined,
   rankedScore: number | null | undefined,
   pp: number | null | undefined,
+  rank?: number | null,
+  rankingEligible?: boolean,
 ): string {
-  if (!hasRankedActivity(rankedScore, pp) || accuracy === null || accuracy === undefined) {
+  if (
+    !hasRankedActivity(rankedScore, pp, rank, rankingEligible) ||
+    accuracy === null ||
+    accuracy === undefined
+  ) {
     return "--";
   }
   return `${accuracy.toFixed(2)}%`;

@@ -112,7 +112,8 @@ pub struct UserStatsRecord {
 /// Public leaderboard row combining user identity and stats.
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
 pub struct LeaderboardEntry {
-    pub rank: i64,
+    pub rank: Option<i64>,
+    pub ranking_eligible: bool,
     pub user_id: i64,
     pub username: String,
     pub country: String,

@@ -45,7 +45,8 @@ export interface ServerStats {
 }
 
 export interface LeaderboardRow {
-  rank: number;
+  rank: number | null;
+  ranking_eligible?: boolean;
   user_id: number;
   username: string;
   country: string;
@@ -117,7 +118,8 @@ export interface UserProfile {
     created_at: string;
   };
   mode: number;
-  global_rank: number;
+  global_rank: number | null;
+  ranking_eligible?: boolean;
   online: boolean;
   stats: {
     user_id: number;

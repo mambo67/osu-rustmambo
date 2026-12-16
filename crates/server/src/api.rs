@@ -326,6 +326,7 @@ pub async fn leaderboard(
                 .map(|r| {
                     serde_json::json!({
                         "rank": r.rank,
+                        "ranking_eligible": r.ranking_eligible,
                         "user_id": r.user_id,
                         "username": r.username,
                         "country": r.country,
@@ -365,7 +366,17 @@ pub async fn get_user(
     };
 
     let stats = state.db.get_user_stats(user.id, mode).await.ok().flatten();
-    let global_rank = state.db.get_global_rank(user.id, mode).await.unwrap_or(0);
+    let global_rank = match state.db.get_global_rank(user.id, mode).await {
+        Ok(rank) => rank,
+        Err(e) => {
+            tracing::warn!(
+                user_id = user.id,
+                mode,
+                "failed to compute global_rank: {e}"
+            );
+            None
+        }
+    };
     let top_scores: Vec<serde_json::Value> = state
         .db
         .get_user_top_scores(user.id, mode, 10)
@@ -388,6 +399,7 @@ pub async fn get_user(
         "mode": mode,
         "stats": stats,
         "global_rank": global_rank,
+        "ranking_eligible": global_rank.is_some(),
         "online": state.user_tokens.contains_key(&(user.id as i32)),
         "top_scores": top_scores,
         "recent_scores": recent_scores,

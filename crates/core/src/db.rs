@@ -17,6 +17,12 @@ use crate::CoreError;
 /// SQL predicate matching `models::is_score_ranking_eligible` (`UNRANKED_MODS_MASK = 549464192`).
 const RANKING_ELIGIBLE_PREDICATE: &str = "(s.status = 2 AND (s.mods & 549464192) = 0 AND (s.verification_status = 'simulated_verified' OR (s.mode != 0 AND s.verification_status = 'structural_only')))";
 
+fn ranking_eligible_predicate(alias: &str) -> String {
+    format!(
+        "({alias}.status = 2 AND ({alias}.mods & 549464192) = 0 AND ({alias}.verification_status = 'simulated_verified' OR ({alias}.mode != 0 AND {alias}.verification_status = 'structural_only')))"
+    )
+}
+
 /// Async SQLite database wrapper with embedded migrations.
 #[derive(Clone)]
 pub struct Database {
@@ -309,60 +315,124 @@ impl Database {
         Ok(stats)
     }
 
-    /// Computes a player's 1-based global PP rank for a mode (tie-broken by eligible `ranked_score`).
-    pub async fn get_global_rank(&self, user_id: i64, mode: i64) -> Result<i32, CoreError> {
-        let row: Option<(i64,)> = sqlx::query_as(
+    async fn compute_global_rank_on_conn(
+        conn: &mut sqlx::SqliteConnection,
+        user_id: i64,
+        mode: i64,
+    ) -> Result<Option<i32>, CoreError> {
+        if user_id == 1 {
+            return Ok(None);
+        }
+
+        let user_eligible_sql = format!(
+            "SELECT EXISTS(
+                SELECT 1 FROM scores s
+                WHERE s.user_id = ?1 AND s.mode = ?2 AND {RANKING_ELIGIBLE_PREDICATE}
+            )"
+        );
+        let (has_eligible,): (i64,) = sqlx::query_as(&user_eligible_sql)
+            .bind(user_id)
+            .bind(mode)
+            .fetch_one(&mut *conn)
+            .await?;
+        if has_eligible == 0 {
+            return Ok(None);
+        }
+
+        let es_predicate = ranking_eligible_predicate("es");
+        let rank_sql = format!(
             "SELECT COUNT(*) + 1
              FROM user_stats s
              JOIN users u ON u.id = s.user_id
              WHERE s.mode = ?1
                AND u.id != 1
+               AND EXISTS (
+                 SELECT 1 FROM scores es
+                 WHERE es.user_id = u.id AND es.mode = ?1 AND {es_predicate}
+               )
                AND (
                  s.pp > COALESCE((SELECT pp FROM user_stats WHERE user_id = ?2 AND mode = ?1), 0.0)
                  OR (
                    s.pp = COALESCE((SELECT pp FROM user_stats WHERE user_id = ?2 AND mode = ?1), 0.0)
                    AND s.ranked_score > COALESCE((SELECT ranked_score FROM user_stats WHERE user_id = ?2 AND mode = ?1), 0)
                  )
-               )",
-        )
-        .bind(mode)
-        .bind(user_id)
-        .fetch_optional(&self.pool)
-        .await?;
+                 OR (
+                   s.pp = COALESCE((SELECT pp FROM user_stats WHERE user_id = ?2 AND mode = ?1), 0.0)
+                   AND s.ranked_score = COALESCE((SELECT ranked_score FROM user_stats WHERE user_id = ?2 AND mode = ?1), 0)
+                   AND u.id < ?2
+                 )
+               )"
+        );
+        let row: Option<(i64,)> = sqlx::query_as(&rank_sql)
+            .bind(mode)
+            .bind(user_id)
+            .fetch_optional(&mut *conn)
+            .await?;
 
-        Ok(row.map(|r| r.0 as i32).unwrap_or(0))
+        Ok(row.map(|r| r.0 as i32))
     }
 
-    /// Returns the top players sorted by PP for the requested game mode.
+    /// Computes a player's 1-based global PP rank for a mode (tie-broken by eligible
+    /// `ranked_score`, then `user_id`), returning `None` when the user has zero
+    /// ranking-eligible scores in that mode.
+    pub async fn get_global_rank(&self, user_id: i64, mode: i64) -> Result<Option<i32>, CoreError> {
+        let mut conn = self.pool.acquire().await?;
+        Self::compute_global_rank_on_conn(&mut conn, user_id, mode).await
+    }
+
+    /// Returns only ranking-eligible players ordered competitively by PP, eligible
+    /// `ranked_score`, and `user_id`.
     pub async fn get_leaderboard(
         &self,
         mode: i64,
         limit: i64,
     ) -> Result<Vec<LeaderboardEntry>, CoreError> {
         let limit = limit.clamp(1, 100);
-        let rows = sqlx::query_as::<_, LeaderboardEntry>(
-            "SELECT
-                ROW_NUMBER() OVER (ORDER BY s.pp DESC, s.ranked_score DESC, u.id ASC) AS rank,
-                u.id AS user_id,
-                u.username,
-                u.country,
-                u.privileges,
-                s.mode,
-                s.pp,
-                s.accuracy,
-                s.playcount,
-                s.ranked_score,
-                s.total_score
-             FROM user_stats s
-             JOIN users u ON u.id = s.user_id
-             WHERE s.mode = ?1 AND u.id != 1
-             ORDER BY s.pp DESC, s.ranked_score DESC, u.id ASC
-             LIMIT ?2",
-        )
-        .bind(mode)
-        .bind(limit)
-        .fetch_all(&self.pool)
-        .await?;
+        let es_predicate = ranking_eligible_predicate("es");
+        let sql = format!(
+            "WITH ranked_candidates AS (
+                SELECT
+                    u.id AS user_id,
+                    u.username,
+                    u.country,
+                    u.privileges,
+                    s.mode,
+                    s.pp,
+                    s.accuracy,
+                    s.playcount,
+                    s.ranked_score,
+                    s.total_score,
+                    EXISTS (
+                        SELECT 1 FROM scores es
+                        WHERE es.user_id = u.id AND es.mode = ?1 AND {es_predicate}
+                    ) AS ranking_eligible
+                FROM user_stats s
+                JOIN users u ON u.id = s.user_id
+                WHERE s.mode = ?1 AND u.id != 1
+            )
+            SELECT
+                ROW_NUMBER() OVER (ORDER BY pp DESC, ranked_score DESC, user_id ASC) AS rank,
+                ranking_eligible,
+                user_id,
+                username,
+                country,
+                privileges,
+                mode,
+                pp,
+                accuracy,
+                playcount,
+                ranked_score,
+                total_score
+             FROM ranked_candidates
+             WHERE ranking_eligible = 1
+             ORDER BY pp DESC, ranked_score DESC, user_id ASC
+             LIMIT ?2"
+        );
+        let rows = sqlx::query_as::<_, LeaderboardEntry>(&sql)
+            .bind(mode)
+            .bind(limit)
+            .fetch_all(&self.pool)
+            .await?;
 
         Ok(rows)
     }
@@ -511,17 +581,10 @@ impl Database {
         sqlx::query("BEGIN IMMEDIATE").execute(&mut *conn).await?;
 
         let result: Result<ScoreSubmissionOutcome, CoreError> = async {
-            let old_rank: i32 = sqlx::query_as::<_, (i64,)>(
-                "SELECT COUNT(*) + 1 FROM user_stats s
-                 JOIN users u ON u.id = s.user_id
-                 WHERE s.mode = ?1 AND u.id != 1
-                   AND s.pp > COALESCE((SELECT pp FROM user_stats WHERE user_id = ?2 AND mode = ?1), 0.0)",
-            )
-            .bind(input.mode)
-            .bind(input.user_id)
-            .fetch_one(&mut *conn)
-            .await
-            .map(|(r,)| r as i32)?;
+            let old_rank =
+                Self::compute_global_rank_on_conn(&mut conn, input.user_id, input.mode)
+                    .await?
+                    .unwrap_or(0);
 
             let old_stats = sqlx::query_as::<_, UserStatsRecord>(
                 "SELECT user_id, mode, total_score, ranked_score, playcount, accuracy, pp
@@ -630,23 +693,10 @@ impl Database {
             .execute(&mut *conn)
             .await?;
 
-            let new_rank: i32 = sqlx::query_as::<_, (i64,)>(
-                "SELECT COUNT(*) + 1 FROM user_stats s
-                 JOIN users u ON u.id = s.user_id
-                 WHERE s.mode = ?1 AND u.id != 1
-                   AND (
-                     s.pp > COALESCE((SELECT pp FROM user_stats WHERE user_id = ?2 AND mode = ?1), 0.0)
-                     OR (
-                       s.pp = COALESCE((SELECT pp FROM user_stats WHERE user_id = ?2 AND mode = ?1), 0.0)
-                       AND s.ranked_score > COALESCE((SELECT ranked_score FROM user_stats WHERE user_id = ?2 AND mode = ?1), 0)
-                     )
-                   )",
-            )
-            .bind(input.mode)
-            .bind(input.user_id)
-            .fetch_one(&mut *conn)
-            .await
-            .map(|(r,)| r as i32)?;
+            let new_rank =
+                Self::compute_global_rank_on_conn(&mut conn, input.user_id, input.mode)
+                    .await?
+                    .unwrap_or(0);
 
             let updated_stats = UserStatsRecord {
                 user_id: input.user_id,
@@ -1208,6 +1258,36 @@ mod tests {
         .await
         .unwrap();
 
+        // A third user has a genuine `simulated_verified` score with 0.0 PP (rank must use
+        // eligible score existence, not `pp > 0` alone).
+        let zero_pp_user = db
+            .create_user("ZeroPpValid", "z@example.com", "password123", "TH", false)
+            .await
+            .unwrap();
+        db.save_score_and_update_stats(&NewScoreInput {
+            user_id: zero_pp_user.id,
+            beatmap_md5: "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee".to_string(),
+            mode: 0,
+            score: 12_000,
+            max_combo: 20,
+            count_300: 15,
+            count_100: 5,
+            count_50: 0,
+            count_miss: 0,
+            count_katu: 0,
+            count_geki: 3,
+            perfect: false,
+            mods: 0,
+            grade: "B".to_string(),
+            accuracy: 83.33,
+            pp: 0.0,
+            passed: true,
+            beatmap_ranked: true,
+            verification_status: "simulated_verified".to_string(),
+        })
+        .await
+        .unwrap();
+
         db.recalculate_all_ranking_stats().await.unwrap();
 
         let v_stats = db
@@ -1223,12 +1303,26 @@ mod tests {
         assert!((l_stats.pp - 0.0).abs() < 1e-6);
         assert_eq!(l_stats.ranked_score, 0);
 
-        // Global rank & leaderboard must put VerifiedStd #1 above LegacyOnly #2
-        assert_eq!(db.get_global_rank(verified_user.id, 0).await.unwrap(), 1);
-        assert_eq!(db.get_global_rank(legacy_user.id, 0).await.unwrap(), 2);
+        // Global rank & leaderboard must put VerifiedStd #1, ZeroPpValid #2, and LegacyOnly Unranked (None)
+        assert_eq!(
+            db.get_global_rank(verified_user.id, 0).await.unwrap(),
+            Some(1)
+        );
+        assert_eq!(
+            db.get_global_rank(zero_pp_user.id, 0).await.unwrap(),
+            Some(2)
+        );
+        assert_eq!(db.get_global_rank(legacy_user.id, 0).await.unwrap(), None);
         let lb = db.get_leaderboard(0, 10).await.unwrap();
+        assert_eq!(lb.len(), 2);
         assert_eq!(lb[0].username, "VerifiedStd");
+        assert_eq!(lb[0].rank, Some(1));
+        assert!(lb[0].ranking_eligible);
         assert_eq!(lb[0].ranked_score, 80_000);
+        assert_eq!(lb[1].username, "ZeroPpValid");
+        assert_eq!(lb[1].rank, Some(2));
+        assert!(lb[1].ranking_eligible);
+        assert!(!lb.iter().any(|row| row.user_id == legacy_user.id));
 
         // top_scores must exclude unverified, structural_only (std), and cursor_simulated scores
         let top = db
@@ -1246,13 +1340,31 @@ mod tests {
             .unwrap();
         assert_eq!(recent.len(), 4);
         assert_eq!(recent.iter().filter(|s| s.ranking_eligible).count(), 1);
-        assert_eq!(
-            recent
+        assert_eq!(recent.iter().filter(|s| !s.ranking_eligible).count(), 3);
+        for status in ["unverified", "cursor_simulated", "structural_only"] {
+            let row = recent
                 .iter()
-                .filter(|s| s.verification_status == "unverified")
-                .count(),
-            1
-        );
+                .find(|s| s.verification_status == status)
+                .unwrap_or_else(|| panic!("recent history must retain a {status} score"));
+            assert!(
+                !row.ranking_eligible,
+                "{status} must remain visible but non-competitive"
+            );
+        }
+        let recent_verified = recent
+            .iter()
+            .find(|s| s.verification_status == "simulated_verified")
+            .expect("recent history must retain the verified score");
+        assert!(recent_verified.ranking_eligible);
+
+        // No historical rows were deleted or reclassified by the stats recalculation.
+        let (raw_score_count,): (i64,) =
+            sqlx::query_as("SELECT COUNT(*) FROM scores WHERE user_id = ?1")
+                .bind(verified_user.id)
+                .fetch_one(&db.pool)
+                .await
+                .unwrap();
+        assert_eq!(raw_score_count, 4);
 
         // Bancho beatmap leaderboard must exclude unverified scores on `aaaa...` and include verified on `dddd...`
         assert!(db
@@ -1272,8 +1384,30 @@ mod tests {
         assert_eq!(d_scores.len(), 1);
         assert_eq!(d_scores[0].score, 80_000);
 
+        // Stale non-zero stats in `user_stats` (without recalculating) must not grant
+        // a competitive rank or leaderboard presence without an eligible score.
+        sqlx::query(
+            "UPDATE user_stats SET pp = 500.0, ranked_score = 9999999 WHERE user_id = ?1 AND mode = 0",
+        )
+        .bind(legacy_user.id)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        assert_eq!(db.get_global_rank(legacy_user.id, 0).await.unwrap(), None);
+        let stale_lb = db.get_leaderboard(0, 10).await.unwrap();
+        assert!(!stale_lb.iter().any(|row| row.user_id == legacy_user.id));
+        assert_eq!(
+            db.get_global_rank(verified_user.id, 0).await.unwrap(),
+            Some(1)
+        );
+
         let _ = std::fs::remove_file(&tmp_db);
         let _ = std::fs::remove_file(format!("{}-wal", tmp_db.display()));
         let _ = std::fs::remove_file(format!("{}-shm", tmp_db.display()));
+    }
+
+    #[test]
+    fn ranking_eligible_predicate_matches_constant() {
+        assert_eq!(ranking_eligible_predicate("s"), RANKING_ELIGIBLE_PREDICATE);
     }
 }

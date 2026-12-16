@@ -4,7 +4,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
-use osu_aio_core::{rijndael256, BeatmapRecord, Database, ServerConfig, PRIV_FULL_OWNER};
+use osu_aio_core::{
+    rijndael256, BeatmapRecord, Database, NewScoreInput, ServerConfig, PRIV_FULL_OWNER,
+};
 use serde_json::Value;
 
 use crate::build_router;
@@ -600,6 +602,309 @@ async fn e2e_osu_stable_gameplay_and_replay_verification_flow() {
     )
     .unwrap();
     assert!(verified_dl.had_osr_header);
+}
+
+#[tokio::test]
+async fn e2e_profile_history_keeps_legacy_and_relax_plays_out_of_rankings() {
+    use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+    use std::str::FromStr;
+
+    let env = spawn_test_server("history").await;
+    let client = reqwest::Client::new();
+    let user = env
+        .db
+        .create_user(
+            "HistoryQa",
+            "history@example.com",
+            "password123",
+            "TH",
+            false,
+        )
+        .await
+        .unwrap();
+    let rival = env
+        .db
+        .create_user(
+            "LegacyRival",
+            "rival@example.com",
+            "password123",
+            "TH",
+            false,
+        )
+        .await
+        .unwrap();
+
+    let fixtures = [
+        (
+            "11111111111111111111111111111111",
+            500_000_i64,
+            500.0_f64,
+            0_i64,
+            "unverified",
+        ),
+        (
+            "22222222222222222222222222222222",
+            200_000,
+            250.0,
+            128,
+            "cursor_simulated",
+        ),
+        (
+            "33333333333333333333333333333333",
+            150_000,
+            120.0,
+            0,
+            "structural_only",
+        ),
+        (
+            "44444444444444444444444444444444",
+            80_000,
+            42.5,
+            0,
+            "simulated_verified",
+        ),
+    ];
+
+    let mut score_ids = Vec::new();
+    for (md5, score, pp, mods, verification_status) in fixtures {
+        let outcome = env
+            .db
+            .save_score_and_update_stats(&NewScoreInput {
+                user_id: user.id,
+                beatmap_md5: md5.to_string(),
+                mode: 0,
+                score,
+                max_combo: 100,
+                count_300: 95,
+                count_100: 5,
+                count_50: 0,
+                count_miss: 0,
+                count_katu: 0,
+                count_geki: 10,
+                perfect: true,
+                mods,
+                grade: "S".to_string(),
+                accuracy: if verification_status == "simulated_verified" {
+                    98.5
+                } else {
+                    100.0
+                },
+                pp,
+                passed: true,
+                beatmap_ranked: true,
+                verification_status: verification_status.to_string(),
+            })
+            .await
+            .unwrap();
+        score_ids.push(outcome.score_id);
+    }
+
+    // Insert pre-hardening legacy rows (`status = 2`, `pp > 0`, `verification_status = 'unverified'`)
+    // directly into SQLite and inflate `user_stats` to verify `recalculate_all_ranking_stats`
+    // excludes them without deleting or reclassifying historical records.
+    let db_url = format!("sqlite://{}", env.base_dir.join("data/test.db").display());
+    let connect_opts = SqliteConnectOptions::from_str(&db_url)
+        .unwrap()
+        .busy_timeout(std::time::Duration::from_secs(5));
+    let raw_pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(connect_opts)
+        .await
+        .unwrap();
+
+    let legacy_insert = sqlx::query(
+        "INSERT INTO scores (
+            user_id, beatmap_md5, mode, score, max_combo,
+            count_300, count_100, count_50, count_miss, count_katu, count_geki,
+            perfect, mods, grade, accuracy, pp, status, verification_status
+         ) VALUES (?1, '55555555555555555555555555555555', 0, 600000, 320, 250, 0, 0, 0, 0, 0, 1, 0, 'X', 100.0, 750.0, 2, 'unverified')",
+    )
+    .bind(user.id)
+    .execute(&raw_pool)
+    .await
+    .unwrap();
+    let direct_legacy_id = legacy_insert.last_insert_rowid();
+
+    sqlx::query(
+        "UPDATE user_stats SET ranked_score = 680000, pp = 750.0, accuracy = 100.0 WHERE user_id = ?1 AND mode = 0",
+    )
+    .bind(user.id)
+    .execute(&raw_pool)
+    .await
+    .unwrap();
+
+    let rival_insert = sqlx::query(
+        "INSERT INTO scores (
+            user_id, beatmap_md5, mode, score, max_combo,
+            count_300, count_100, count_50, count_miss, count_katu, count_geki,
+            perfect, mods, grade, accuracy, pp, status, verification_status
+         ) VALUES (?1, '66666666666666666666666666666666', 0, 999999, 500, 400, 0, 0, 0, 0, 0, 1, 0, 'X', 100.0, 999.0, 2, 'unverified')",
+    )
+    .bind(rival.id)
+    .execute(&raw_pool)
+    .await
+    .unwrap();
+    let rival_legacy_id = rival_insert.last_insert_rowid();
+
+    sqlx::query(
+        "UPDATE user_stats SET ranked_score = 999999, pp = 999.0, accuracy = 100.0, playcount = 1, total_score = 999999 WHERE user_id = ?1 AND mode = 0",
+    )
+    .bind(rival.id)
+    .execute(&raw_pool)
+    .await
+    .unwrap();
+
+    env.db.recalculate_all_ranking_stats().await.unwrap();
+
+    let profile: Value = client
+        .get(format!("{}/api/users/{}?mode=0", env.base_url, user.id))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let recent = profile["recent_scores"].as_array().unwrap();
+    assert_eq!(
+        recent.len(),
+        5,
+        "profile history must retain every submitted and legacy score"
+    );
+    for (status, eligible) in [
+        ("unverified", false),
+        ("cursor_simulated", false),
+        ("structural_only", false),
+        ("simulated_verified", true),
+    ] {
+        let row = recent
+            .iter()
+            .find(|row| row["verification_status"] == status)
+            .unwrap_or_else(|| panic!("missing {status} in profile history"));
+        assert_eq!(
+            row["ranking_eligible"], eligible,
+            "wrong eligibility for {status}"
+        );
+        assert!(
+            row["verification_status"].is_string(),
+            "every historical row must label its verification status"
+        );
+    }
+    let direct_legacy_row = recent
+        .iter()
+        .find(|row| row["id"] == direct_legacy_id)
+        .expect("direct legacy status=2 score must stay visible in recent_scores");
+    assert_eq!(direct_legacy_row["verification_status"], "unverified");
+    assert_eq!(direct_legacy_row["ranking_eligible"], false);
+    assert_eq!(direct_legacy_row["score"], 600_000);
+    assert!((direct_legacy_row["pp"].as_f64().unwrap() - 750.0).abs() < 1e-6);
+
+    let top = profile["top_scores"].as_array().unwrap();
+    assert_eq!(top.len(), 1, "top scores must contain only eligible plays");
+    assert_eq!(top[0]["id"], score_ids[3]);
+    assert_eq!(top[0]["verification_status"], "simulated_verified");
+    assert_eq!(top[0]["ranking_eligible"], true);
+    assert_eq!(profile["stats"]["ranked_score"], 80_000);
+    assert!((profile["stats"]["pp"].as_f64().unwrap() - 42.5).abs() < 1e-6);
+    assert!(
+        (profile["stats"]["accuracy"].as_f64().unwrap() - 98.5).abs() < 1e-6,
+        "accuracy must be computed strictly from eligible scores"
+    );
+    assert_eq!(profile["stats"]["total_score"], 930_000);
+    assert_eq!(profile["stats"]["playcount"], 4);
+    assert_eq!(
+        profile["global_rank"], 1,
+        "eligible 42.5pp player must rank #1 ahead of legacy unverified-only accounts"
+    );
+    assert_eq!(profile["ranking_eligible"], true);
+    assert!(profile["user"].get("email").is_none());
+
+    let rival_profile: Value = client
+        .get(format!("{}/api/users/{}?mode=0", env.base_url, rival.id))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(rival_profile["recent_scores"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        rival_profile["recent_scores"][0]["verification_status"],
+        "unverified"
+    );
+    assert_eq!(rival_profile["recent_scores"][0]["ranking_eligible"], false);
+    assert!(
+        (rival_profile["recent_scores"][0]["pp"].as_f64().unwrap() - 999.0).abs() < 1e-6,
+        "historical 999pp unverified score must remain visible in recent_scores"
+    );
+    assert!(rival_profile["top_scores"].as_array().unwrap().is_empty());
+    assert!((rival_profile["stats"]["pp"].as_f64().unwrap() - 0.0).abs() < 1e-6);
+    assert_eq!(rival_profile["stats"]["ranked_score"], 0);
+    assert!(
+        rival_profile["global_rank"].is_null(),
+        "user with no ranking-eligible scores must have null global_rank (got {})",
+        rival_profile["global_rank"]
+    );
+    assert_eq!(rival_profile["ranking_eligible"], false);
+
+    let public_recent: Value = client
+        .get(format!("{}/api/scores/recent?limit=20", env.base_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let public_recent = public_recent.as_array().unwrap();
+    assert_eq!(public_recent.len(), 1, "homepage recent must stay filtered");
+    assert_eq!(public_recent[0]["id"], score_ids[3]);
+    assert_eq!(public_recent[0]["ranking_eligible"], true);
+    assert!(public_recent[0].get("email").is_none());
+
+    let leaderboard: Value = client
+        .get(format!("{}/api/leaderboard?mode=0&limit=10", env.base_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let lb_rows = leaderboard.as_array().unwrap();
+    let row = lb_rows
+        .iter()
+        .find(|row| row["user_id"] == user.id)
+        .expect("player must appear on the leaderboard");
+    assert_eq!(row["rank"], 1);
+    assert_eq!(row["ranking_eligible"], true);
+    assert_eq!(row["ranked_score"], 80_000);
+    assert!((row["pp"].as_f64().unwrap() - 42.5).abs() < 1e-6);
+    assert!((row["accuracy"].as_f64().unwrap() - 98.5).abs() < 1e-6);
+    assert!(
+        !lb_rows.iter().any(|row| row["user_id"] == rival.id),
+        "unranked legacy-only player must not appear on competitive leaderboard"
+    );
+
+    // Confirm raw SQLite score history was neither deleted nor reclassified.
+    let (raw_count,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM scores WHERE user_id = ?1")
+        .bind(user.id)
+        .fetch_one(&raw_pool)
+        .await
+        .unwrap();
+    assert_eq!(raw_count, 5);
+
+    for (legacy_id, expected_pp) in [(direct_legacy_id, 750.0), (rival_legacy_id, 999.0)] {
+        let (status, ver_status, pp): (i64, String, f64) =
+            sqlx::query_as("SELECT status, verification_status, pp FROM scores WHERE id = ?1")
+                .bind(legacy_id)
+                .fetch_one(&raw_pool)
+                .await
+                .unwrap();
+        assert_eq!(status, 2);
+        assert_eq!(ver_status, "unverified");
+        assert!((pp - expected_pp).abs() < 1e-6);
+    }
+
+    raw_pool.close().await;
 }
 
 #[tokio::test]

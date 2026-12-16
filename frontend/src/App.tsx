@@ -797,12 +797,22 @@ export default function App() {
                           </tr>
                         ) : (
                           leaderboard.map((row) => {
-                            const eligible = hasRankedActivity(row.ranked_score, row.pp);
+                            const eligible = hasRankedActivity(
+                              row.ranked_score,
+                              row.pp,
+                              row.rank,
+                              row.ranking_eligible,
+                            );
                             return (
                               <tr key={row.user_id} className={eligible ? "" : "row-unranked"}>
                                 <td>
                                   <span className={eligible ? "rank-num" : "unranked-pill"}>
-                                    {formatLeaderboardRank(row.rank, row.ranked_score, row.pp)}
+                                    {formatLeaderboardRank(
+                                      row.rank,
+                                      row.ranked_score,
+                                      row.pp,
+                                      row.ranking_eligible,
+                                    )}
                                   </span>
                                 </td>
                                 <td>
@@ -835,6 +845,8 @@ export default function App() {
                                     row.accuracy,
                                     row.ranked_score,
                                     row.pp,
+                                    row.rank,
+                                    row.ranking_eligible,
                                   )}
                                 </td>
                                 <td className="hide-mobile">

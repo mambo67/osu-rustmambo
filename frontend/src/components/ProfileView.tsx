@@ -69,8 +69,19 @@ export function ProfileView({
   const totalScore = profile.stats?.total_score ?? 0;
   const pp = profile.stats?.pp ?? 0;
   const playcount = profile.stats?.playcount ?? 0;
-  const rankDisplay = formatLeaderboardRank(profile.global_rank, rankedScore, pp);
-  const accDisplay = formatEligibleAccuracy(profile.stats?.accuracy, rankedScore, pp);
+  const rankDisplay = formatLeaderboardRank(
+    profile.global_rank,
+    rankedScore,
+    pp,
+    profile.ranking_eligible,
+  );
+  const accDisplay = formatEligibleAccuracy(
+    profile.stats?.accuracy,
+    rankedScore,
+    pp,
+    profile.global_rank,
+    profile.ranking_eligible,
+  );
 
   return (
     <section className="card profile-panel">
