@@ -40,9 +40,8 @@ export function CommunityPanel({ stats }: CommunityPanelProps) {
               simulation (<code>simulated_verified</code>).
             </li>
             <li>
-              <strong>Fair Ranking Policy:</strong> Legacy <code>unverified</code> plays and Relax{" "}
-              <code>cursor_simulated</code> scores stay visible in player history without inflating
-              competitive PP or Ranked Score.
+              <strong>Fair Ranking Policy:</strong> Unverified plays stay in history. Eligible Relax plays
+              earn PP and ranked score on the separate RX leaderboard only.
             </li>
           </ul>
         )}

@@ -26,6 +26,16 @@ use crate::state::AppState;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == "--version" || a == "-V") {
+        println!(
+            "osu!RustMambo {} ({})",
+            env!("CARGO_PKG_VERSION"),
+            env!("OSU_GIT_COMMIT")
+        );
+        return Ok(());
+    }
+
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| {
         EnvFilter::new("osu_aio_server=info,osu_aio_core=info,tower_http=info")
     });
@@ -36,19 +46,14 @@ async fn main() -> anyhow::Result<()> {
 
     let db = Database::connect(&config.database_url).await?;
 
-    // Optional CLI flags: `--version` / `-V` and `--promote-owner <username>`.
-    let mut args = std::env::args().skip(1);
-    while let Some(arg) = args.next() {
-        if arg == "--version" || arg == "-V" {
-            println!(
-                "osu!RustMambo {} ({})",
-                env!("CARGO_PKG_VERSION"),
-                env!("OSU_GIT_COMMIT")
-            );
+    // Optional CLI flags: `--migrate-only` and `--promote-owner <username>`.
+    let mut iter = args.into_iter();
+    while let Some(arg) = iter.next() {
+        if arg == "--migrate-only" {
             return Ok(());
         }
         if arg == "--promote-owner" {
-            let username = args
+            let username = iter
                 .next()
                 .ok_or_else(|| anyhow::anyhow!("--promote-owner requires a username"))?;
             promote_owner_user(&db, &username).await?;

@@ -30,12 +30,24 @@ pub fn role_from_privileges(privileges: i64) -> &'static str {
     }
 }
 
-/// Bitmask of osu! mods disqualified from competitive PP and ranked leaderboards:
+/// Relax mod bitflag (`1 << 7 = 128`).
+pub const MOD_RELAX: i64 = 1 << 7;
+
+/// Bitmask of osu! mods disqualified from competitive Vanilla PP and Vanilla ranked leaderboards:
 /// Relax (1<<7) | Autoplay (1<<11) | Autopilot (1<<13) | Cinema (1<<22) | Target (1<<23) | ScoreV2 (1<<29).
 pub const UNRANKED_MODS_MASK: i64 =
-    (1 << 7) | (1 << 11) | (1 << 13) | (1 << 22) | (1 << 23) | (1 << 29);
+    MOD_RELAX | (1 << 11) | (1 << 13) | (1 << 22) | (1 << 23) | (1 << 29);
 
-/// Explicit server-wide ranking eligibility policy for a score row.
+/// Bitmask of osu! mods disqualified even from the separate Relax (RX) leaderboard:
+/// Autoplay | Autopilot | Cinema | Target | ScoreV2.
+pub const UNRANKED_RX_MODS_MASK: i64 = UNRANKED_MODS_MASK & !MOD_RELAX;
+
+/// Returns true if the submitted mod bitmask includes Relax (`1 << 7`).
+pub fn is_relax_mod(mods: i64) -> bool {
+    (mods & MOD_RELAX) != 0
+}
+
+/// Explicit server-wide ranking eligibility policy for a score row (Vanilla ruleset).
 ///
 /// - Personal best status must be ranked (`status == 2`)
 /// - Unranked mods (`UNRANKED_MODS_MASK`) are never ranking-eligible
@@ -56,6 +68,25 @@ pub fn is_score_ranking_eligible(
         "structural_only" => mode != 0,
         _ => false,
     }
+}
+
+/// Explicit ranking eligibility policy for the separate `osu!standard (RX)` ruleset.
+///
+/// - Mode must be `osu!standard` (`mode == 0`) with `MOD_RELAX` active
+/// - Personal best status must be ranked (`status == 2`)
+/// - No other unranked/prohibited mods (`UNRANKED_RX_MODS_MASK`)
+/// - Must pass `.osu` cursor & slider reachability simulation (`"cursor_simulated"`)
+pub fn is_score_rx_ranking_eligible(
+    mode: i64,
+    status: i64,
+    mods: i64,
+    verification_status: &str,
+) -> bool {
+    mode == 0
+        && status == 2
+        && (mods & MOD_RELAX) != 0
+        && (mods & UNRANKED_RX_MODS_MASK) == 0
+        && verification_status == "cursor_simulated"
 }
 
 /// Maps a role name to its corresponding `privileges` bitmask.
@@ -146,6 +177,7 @@ pub struct BeatmapRecord {
 /// Beatmap leaderboard row joined with player username.
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
 pub struct BeatmapScoreEntry {
+    pub map_rank: i64,
     pub id: i64,
     pub user_id: i64,
     pub username: String,

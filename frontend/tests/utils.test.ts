@@ -9,6 +9,8 @@ import {
   getVerificationMeta,
   hasRankedActivity,
   MODES,
+  resolveRulesetTab,
+  RULESET_TABS,
   UNKNOWN_MOD_LABEL,
 } from "../src/utils.ts";
 
@@ -104,6 +106,8 @@ test("formats osu!stable mod bitmasks and verification tiers accurately", () => 
   assert.equal(formatMods(128), "+RX");
   assert.equal(getVerificationMeta("simulated_verified").tone, "verified");
   assert.equal(getVerificationMeta("cursor_simulated").tone, "cursor");
+  assert.match(getVerificationMeta("cursor_simulated").title, /RX leaderboard/);
+  assert.doesNotMatch(getVerificationMeta("cursor_simulated").title, /unranked/i);
   assert.equal(getVerificationMeta("structural_only").tone, "structural");
   assert.equal(getVerificationMeta("unverified").tone, "unverified");
 });
@@ -117,4 +121,16 @@ test("builds -devserver command cleanly for domain or host fallback", () => {
     buildDevserverCommand("localhost", "127.0.0.1:8080"),
     "osu!.exe -devserver 127.0.0.1:8080",
   );
+});
+
+test("RULESET_TABS exposes standalone osu!standard (RX) tab without breaking MODES", () => {
+  const rxTab = resolveRulesetTab(0, true);
+  assert.equal(rxTab.key, "std-rx");
+  assert.equal(rxTab.mode, 0);
+  assert.equal(rxTab.rx, true);
+  assert.equal(rxTab.isRelax, true);
+  assert.equal(rxTab.label, "osu!standard (RX)");
+  assert.equal(resolveRulesetTab(0, false).key, "std");
+  assert.equal(resolveRulesetTab(1, true).key, "taiko");
+  assert.equal(RULESET_TABS.length, 5);
 });

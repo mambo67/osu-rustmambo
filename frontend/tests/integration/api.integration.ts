@@ -319,6 +319,42 @@ test("updated sandbox backend: dashboard, profiles, 404 fallback, and privacy co
   const forbiddenBody = (await forbidden.json()) as { error?: string };
   assert.ok(forbiddenBody.error);
 
+  // Standalone osu!standard (RX) endpoints remain private and consistent with RX profiles.
+  const rxBoard = await fetchApiJson<LeaderboardRow[]>(
+    `${sandboxBase}/api/leaderboard?mode=0&limit=10&rx=1`,
+  );
+  assert.equal(rxBoard.ok, true);
+  if (rxBoard.ok) {
+    assertNoForbiddenKeys(rxBoard.data, "/api/leaderboard?rx=1");
+    for (const row of rxBoard.data) {
+      assert.equal(row.ranking_eligible, true);
+      assert.equal(typeof row.rank, "number");
+      const rxProfile = await fetchApiJson<UserProfile>(
+        `${sandboxBase}/api/users/${row.user_id}?mode=0&rx=1`,
+      );
+      assert.equal(rxProfile.ok, true);
+      if (rxProfile.ok) {
+        assertNoForbiddenKeys(rxProfile.data, "/api/users/:id?rx=1");
+        assert.equal(rxProfile.data.rx, true);
+        assert.equal(row.rank, rxProfile.data.global_rank);
+      }
+    }
+  }
+
+  const rxRecent = await fetchApiJson<RecentScoreActivity[]>(
+    `${sandboxBase}/api/scores/recent?limit=20&rx=1`,
+  );
+  assert.equal(rxRecent.ok, true);
+  if (rxRecent.ok) {
+    assertNoForbiddenKeys(rxRecent.data, "/api/scores/recent?rx=1");
+    assert.ok(
+      rxRecent.data.every(
+        (score) => score.ranking_eligible && (score.mods & 128) !== 0,
+      ),
+      "RX recent activity must contain only ranking-eligible RX plays",
+    );
+  }
+
   // Owners can update roles and receive an updated user payload.
   if (meBody.user.role === "owner") {
     const promoted = await fetch(

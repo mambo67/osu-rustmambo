@@ -233,3 +233,22 @@ test("fetchApiJson rejects a 200 HTML response and keeps HTTP errors structured"
     assert.equal(missing.error.message, "route not found");
   }
 });
+
+test("loadDashboardResults requests rx=1 leaderboard and recent scores when rx is enabled", async () => {
+  const seenUrls: string[] = [];
+  const routes = happyRoutes();
+  const baseFetcher = routedFetcher(routes);
+  const fetcher: Fetcher = async (input, init) => {
+    seenUrls.push(String(input));
+    return baseFetcher(input, init);
+  };
+
+  await loadDashboardResults(0, {
+    baseUrl: "http://test.local",
+    fetcher,
+    rx: true,
+  });
+
+  assert.ok(seenUrls.includes("http://test.local/api/leaderboard?mode=0&limit=50&rx=1"));
+  assert.ok(seenUrls.includes("http://test.local/api/scores/recent?limit=5&rx=1"));
+});

@@ -118,6 +118,7 @@ export interface UserProfile {
     created_at: string;
   };
   mode: number;
+  rx?: boolean;
   global_rank: number | null;
   ranking_eligible?: boolean;
   online: boolean;
@@ -150,5 +151,16 @@ export interface ModeMeta {
   label: string;
   shortLabel: string;
   experimental: boolean;
+  statusTag: string;
+}
+
+export interface RulesetTab {
+  key: string;
+  mode: number;
+  rx: boolean;
+  label: string;
+  shortLabel: string;
+  experimental: boolean;
+  isRelax: boolean;
   statusTag: string;
 }

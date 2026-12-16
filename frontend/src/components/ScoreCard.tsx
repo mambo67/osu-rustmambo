@@ -53,7 +53,7 @@ export function ScoreCard({ score, onOpenPlayer }: ScoreCardProps) {
             {!score.ranking_eligible && (
               <span
                 className="eligibility-pill"
-                title="Excluded from ranked PP and competitive leaderboards"
+                title="Does not count toward competitive ranking in this ruleset"
               >
                 Unranked
               </span>

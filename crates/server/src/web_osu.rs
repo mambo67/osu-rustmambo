@@ -8,8 +8,9 @@ use axum::{
 use bancho_protocol::PacketWriter;
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use osu_aio_core::{
-    calculate_pp_from_file, rijndael256, simulate_replay_against_beatmap, verify_replay_payload,
-    BeatmapScoreEntry, ExpectedReplayMeta, NewScoreInput, ReplayVerificationTier,
+    calculate_pp_from_file, is_relax_mod, rijndael256, simulate_replay_against_beatmap,
+    verify_replay_payload, BeatmapScoreEntry, ExpectedReplayMeta, NewScoreInput,
+    ReplayVerificationTier, UNRANKED_RX_MODS_MASK,
 };
 use serde::Deserialize;
 use tracing::{info, warn};
@@ -21,8 +22,19 @@ use crate::state::AppState;
 pub struct AuthQuery {
     pub u: Option<String>,
     pub h: Option<String>,
-    pub c: Option<String>,
-    pub m: Option<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ScoreQuery {
+    // stable sends the map package hash in h, separate from the player hash ha.
+    us: Option<String>,
+    ha: Option<String>,
+    u: Option<String>,
+    h: Option<String>,
+    c: Option<String>,
+    m: Option<i64>,
+    mods: Option<u32>,
+    v: Option<u8>,
 }
 
 /// `/web/osu-getfriends.php` — returns newline-separated friend IDs.
@@ -51,14 +63,20 @@ pub async fn check_updates() -> impl IntoResponse {
 /// `/web/osu-osz2-getscores.php` — returns beatmap status + personal best + leaderboard scores.
 pub async fn get_scores(
     State(state): State<AppState>,
-    Query(q): Query<AuthQuery>,
+    Query(q): Query<ScoreQuery>,
 ) -> impl IntoResponse {
-    let user = match (q.u.as_deref(), q.h.as_deref()) {
+    let credentials = if q.us.is_some() || q.ha.is_some() {
+        (q.us.as_deref(), q.ha.as_deref())
+    } else {
+        (q.u.as_deref(), q.h.as_deref())
+    };
+    let user = match credentials {
         (Some(u), Some(h)) => match state.db.authenticate_bancho(u, h).await {
             Ok(user) => Some(user),
             Err(_) => return (StatusCode::UNAUTHORIZED, "error: pass").into_response(),
         },
-        _ => None,
+        (None, _) => None,
+        _ => return (StatusCode::UNAUTHORIZED, "error: pass").into_response(),
     };
 
     let beatmap_md5 = q.c.unwrap_or_default();
@@ -81,30 +99,28 @@ pub async fn get_scores(
     let set_id = b.set_id;
     let header_title = format!("{} - {}", b.artist, b.title);
 
-    let scores = state
+    const PAGE_SIZE: i64 = 50;
+    let mods = i64::from(q.mods.unwrap_or_default());
+    let rx = mode == 0 && is_relax_mod(mods);
+    let exact_mods = (q.v == Some(2)).then_some(mods);
+    let requester = user.map(|u| u.id);
+    let rows = match state
         .db
-        .get_beatmap_scores(&beatmap_md5, mode, 50)
+        .get_beatmap_standings(&beatmap_md5, mode, rx, exact_mods, requester, PAGE_SIZE)
         .await
-        .unwrap_or_default();
-
-    let personal_best = match user {
-        Some(ref u) => state
-            .db
-            .get_user_beatmap_best(u.id, &beatmap_md5, mode)
-            .await
-            .ok()
-            .flatten()
-            .map(|pb| {
-                let rank = scores
-                    .iter()
-                    .position(|s| s.id == pb.id)
-                    .map(|idx| idx + 1)
-                    .unwrap_or(1);
-                format_osu_score_line(&state.config.data_dir, &pb, rank)
-            })
-            .unwrap_or_default(),
-        None => String::new(),
+    {
+        Ok(rows) => rows,
+        Err(e) => {
+            warn!("failed to load beatmap leaderboard: {e}");
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
     };
+    let personal_best = rows
+        .iter()
+        .find(|s| Some(s.user_id) == requester)
+        .map(|s| format_osu_score_line(&state.config.data_dir, s))
+        .unwrap_or_default();
+    let scores = &rows[..rows.partition_point(|s| s.map_rank <= PAGE_SIZE)];
 
     let mut out = format!(
         "{}|false|{}|{}|{}|0|\n0\n{}\n10.0\n{}\n",
@@ -116,15 +132,15 @@ pub async fn get_scores(
         personal_best
     );
 
-    for (idx, s) in scores.iter().enumerate() {
-        out.push_str(&format_osu_score_line(&state.config.data_dir, s, idx + 1));
+    for s in scores {
+        out.push_str(&format_osu_score_line(&state.config.data_dir, s));
         out.push('\n');
     }
 
     (StatusCode::OK, out).into_response()
 }
 
-fn format_osu_score_line(data_dir: &str, s: &BeatmapScoreEntry, rank: usize) -> String {
+fn format_osu_score_line(data_dir: &str, s: &BeatmapScoreEntry) -> String {
     let replay_path = PathBuf::from(data_dir)
         .join("replays")
         .join(format!("{}.osr", s.id));
@@ -144,7 +160,7 @@ fn format_osu_score_line(data_dir: &str, s: &BeatmapScoreEntry, rank: usize) -> 
         s.perfect,
         s.mods,
         s.user_id,
-        rank,
+        s.map_rank,
         has_replay,
     )
 }
@@ -336,7 +352,13 @@ pub async fn submit_score(
         return (StatusCode::BAD_REQUEST, "error: no").into_response();
     }
 
-    if has_unranked_mods(mods as u32) {
+    let is_std_rx = mode == 0 && is_relax_mod(mods);
+    let has_unranked = if is_std_rx {
+        (mods & UNRANKED_RX_MODS_MASK) != 0
+    } else {
+        has_unranked_mods(mods as u32)
+    };
+    if has_unranked {
         leaderboard_ranked = false;
         awards_pp = false;
     }
@@ -370,9 +392,14 @@ pub async fn submit_score(
             }
         },
         None => {
-            if passed && leaderboard_ranked {
+            if passed && leaderboard_ranked && !is_std_rx {
                 warn!(username = %user.username, "rejected ranked score without replay payload");
                 return (StatusCode::BAD_REQUEST, "error: no").into_response();
+            }
+            if is_std_rx {
+                // Allow RX scores without a replay payload to be recorded in history as unverified.
+                leaderboard_ranked = false;
+                awards_pp = false;
             }
             None
         }
@@ -450,14 +477,25 @@ pub async fn submit_score(
 
     let verified_replay_bytes = verified_replay.map(|v| v.raw_lzma_bytes);
 
-    let old_total_score = state
-        .db
-        .get_user_stats(user.id, mode)
-        .await
-        .ok()
-        .flatten()
-        .map(|s| s.total_score)
-        .unwrap_or(0);
+    let old_total_score = if is_std_rx {
+        state
+            .db
+            .get_user_stats_rx(user.id)
+            .await
+            .ok()
+            .flatten()
+            .map(|s| s.total_score)
+            .unwrap_or(0)
+    } else {
+        state
+            .db
+            .get_user_stats(user.id, mode)
+            .await
+            .ok()
+            .flatten()
+            .map(|s| s.total_score)
+            .unwrap_or(0)
+    };
 
     let outcome = match state
         .db
@@ -503,26 +541,28 @@ pub async fn submit_score(
         }
     }
 
-    // Push updated stats to live Bancho session + peers.
-    let user_id_i32 = user.id as i32;
-    if let Some(token) = state
-        .user_tokens
-        .get(&user_id_i32)
-        .map(|t| t.value().clone())
-    {
-        let stats_packet = state.sessions.get_mut(&token).map(|mut s| {
-            s.ranked_score = outcome.stats.ranked_score;
-            s.total_score = outcome.stats.total_score;
-            s.accuracy = outcome.stats.accuracy as f32;
-            s.playcount = outcome.stats.playcount as i32;
-            s.global_rank = outcome.new_rank;
-            s.pp = outcome.stats.pp.round().clamp(0.0, u16::MAX as f64) as u16;
-            s.stats_data()
-        });
-        if let Some(pkt) = stats_packet {
-            let mut w = PacketWriter::new();
-            w.write_user_stats(&pkt);
-            state.broadcast_except(None, &w.finish());
+    // Push updated Vanilla stats to live Bancho session + peers (keep RX stats isolated).
+    if !is_std_rx {
+        let user_id_i32 = user.id as i32;
+        if let Some(token) = state
+            .user_tokens
+            .get(&user_id_i32)
+            .map(|t| t.value().clone())
+        {
+            let stats_packet = state.sessions.get_mut(&token).map(|mut s| {
+                s.ranked_score = outcome.stats.ranked_score;
+                s.total_score = outcome.stats.total_score;
+                s.accuracy = outcome.stats.accuracy as f32;
+                s.playcount = outcome.stats.playcount as i32;
+                s.global_rank = outcome.new_rank;
+                s.pp = outcome.stats.pp.round().clamp(0.0, u16::MAX as f64) as u16;
+                s.stats_data()
+            });
+            if let Some(pkt) = stats_packet {
+                let mut w = PacketWriter::new();
+                w.write_user_stats(&pkt);
+                state.broadcast_except(None, &w.finish());
+            }
         }
     }
 

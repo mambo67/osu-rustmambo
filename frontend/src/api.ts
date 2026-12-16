@@ -199,6 +199,7 @@ export interface DashboardLoadOptions {
   baseUrl?: string;
   fetcher?: Fetcher;
   signal?: AbortSignal;
+  rx?: boolean;
 }
 
 function settled<T>(
@@ -222,7 +223,8 @@ export async function loadDashboardResults(
   mode: number,
   options: DashboardLoadOptions = {},
 ): Promise<DashboardResults> {
-  const { baseUrl = "", fetcher, signal } = options;
+  const { baseUrl = "", fetcher, signal, rx = false } = options;
+  const rxParam = rx && mode === 0 ? "&rx=1" : "";
   const request = <T>(path: string) =>
     fetchApiJson<T>(`${baseUrl}${path}`, { fetcher, signal });
 
@@ -230,9 +232,9 @@ export async function loadDashboardResults(
     await Promise.allSettled([
       request<HealthResponse>("/api/health"),
       request<ServerStats>("/api/stats"),
-      request<LeaderboardRow[]>(`/api/leaderboard?mode=${mode}&limit=50`),
+      request<LeaderboardRow[]>(`/api/leaderboard?mode=${mode}&limit=50${rxParam}`),
       request<OnlinePlayer[]>("/api/online"),
-      request<RecentScoreActivity[]>("/api/scores/recent?limit=5"),
+      request<RecentScoreActivity[]>(`/api/scores/recent?limit=5${rxParam}`),
     ]);
 
   return {
@@ -304,11 +306,13 @@ export function dashboardViewFromResults(
 export async function fetchUserProfile(
   userId: number,
   mode: number,
-  options: ApiRequestOptions = {},
+  options: ApiRequestOptions & { rx?: boolean } = {},
 ): Promise<UserProfile> {
+  const { rx = false, ...requestOptions } = options;
+  const rxParam = rx && mode === 0 ? "&rx=1" : "";
   const result = await fetchApiJson<UserProfile>(
-    `/api/users/${userId}?mode=${mode}`,
-    options,
+    `/api/users/${userId}?mode=${mode}${rxParam}`,
+    requestOptions,
   );
   if (!result.ok) {
     throw new ApiRequestError(result.error);

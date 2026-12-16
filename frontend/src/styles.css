@@ -328,7 +328,8 @@ tbody tr:hover {
 
 .unranked-pill,
 .eligibility-pill,
-.mode-beta-pill {
+.mode-beta-pill,
+.mode-relax-pill {
   display: inline-block;
   font-size: 11px;
   font-weight: 700;
@@ -347,10 +348,19 @@ tbody tr:hover {
   color: var(--warn);
 }
 
-.btn.active .mode-beta-pill {
+.btn.active .mode-beta-pill,
+.btn.active .mode-relax-pill {
   background: rgba(15, 16, 24, 0.38);
   border-color: rgba(255, 255, 255, 0.45);
   color: #fff;
+}
+
+.mode-relax-pill {
+  font-size: 10px;
+  padding: 1px 6px;
+  background: rgba(102, 204, 255, 0.16);
+  border-color: rgba(102, 204, 255, 0.48);
+  color: #8be0ff;
 }
 
 .notice-banner {

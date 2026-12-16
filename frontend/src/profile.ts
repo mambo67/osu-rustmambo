@@ -10,6 +10,7 @@ export type ProfileFetcher = (
   userId: number,
   mode: number,
   signal: AbortSignal,
+  rx?: boolean,
 ) => Promise<UserProfile>;
 
 export interface ProfileState {
@@ -18,6 +19,7 @@ export interface ProfileState {
   error: string | null;
   userId: number | null;
   mode: number | null;
+  rx: boolean;
 }
 
 const EMPTY_STATE: ProfileState = {
@@ -26,6 +28,7 @@ const EMPTY_STATE: ProfileState = {
   error: null,
   userId: null,
   mode: null,
+  rx: false,
 };
 
 function profileErrorMessage(error: unknown): string {
@@ -39,8 +42,12 @@ function profileErrorMessage(error: unknown): string {
   return error instanceof Error ? error.message : "Failed to load profile";
 }
 
-const defaultProfileFetcher: ProfileFetcher = (userId, mode, signal) =>
-  fetchUserProfile(userId, mode, { signal });
+const defaultProfileFetcher: ProfileFetcher = (
+  userId,
+  mode,
+  signal,
+  rx = false,
+) => fetchUserProfile(userId, mode, { signal, rx });
 
 /**
  * Coordinates profile requests outside React so rapid mode/player switches can
@@ -77,10 +84,13 @@ export class ProfileRequests {
   async load(
     userId: number,
     mode: number,
-    options: { force?: boolean } = {},
+    options: { force?: boolean; rx?: boolean } = {},
   ): Promise<void> {
+    const rx = mode === 0 && Boolean(options.rx);
     const sameTarget =
-      this.state.userId === userId && this.state.mode === mode;
+      this.state.userId === userId &&
+      this.state.mode === mode &&
+      this.state.rx === rx;
     if (
       !options.force &&
       sameTarget &&
@@ -95,10 +105,10 @@ export class ProfileRequests {
     const controller = new AbortController();
     this.controller = controller;
 
-    this.emit({ userId, mode, loading: true, error: null });
+    this.emit({ userId, mode, rx, loading: true, error: null });
 
     try {
-      const profile = await this.fetcher(userId, mode, controller.signal);
+      const profile = await this.fetcher(userId, mode, controller.signal, rx);
       if (requestId !== this.requestId) return;
       this.emit({ profile, loading: false, error: null });
     } catch (error) {
@@ -125,9 +135,9 @@ export class ProfileRequests {
   }
 
   retry(): Promise<void> {
-    const { userId, mode } = this.state;
+    const { userId, mode, rx } = this.state;
     if (userId === null || mode === null) return Promise.resolve();
-    return this.load(userId, mode, { force: true });
+    return this.load(userId, mode, { force: true, rx });
   }
 
   reset(): void {

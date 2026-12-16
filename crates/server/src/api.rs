@@ -215,15 +215,25 @@ fn serialize_user_score(data_dir: &str, s: &UserScoreEntry) -> serde_json::Value
 #[derive(Debug, Deserialize)]
 pub struct RecentScoresQuery {
     pub limit: Option<i64>,
+    pub rx: Option<String>,
 }
 
-/// `GET /api/scores/recent?limit=5`
+fn parse_rx_flag(raw: Option<&str>) -> bool {
+    matches!(raw.map(str::trim), Some("1" | "true" | "TRUE"))
+}
+
+/// `GET /api/scores/recent?limit=5` (add `&rx=1` for osu!standard Relax)
 pub async fn recent_scores(
     State(state): State<AppState>,
     Query(q): Query<RecentScoresQuery>,
 ) -> Response {
     let limit = q.limit.unwrap_or(5).clamp(1, 20);
-    match state.db.get_recent_eligible_scores(limit).await {
+    let rx = parse_rx_flag(q.rx.as_deref());
+    match state
+        .db
+        .get_recent_eligible_scores_for_ruleset(rx, limit)
+        .await
+    {
         Ok(rows) => {
             let enriched: Vec<serde_json::Value> = rows
                 .into_iter()
@@ -309,17 +319,24 @@ pub async fn online_players(State(state): State<AppState>) -> impl IntoResponse 
 pub struct LeaderboardQuery {
     pub mode: Option<i64>,
     pub limit: Option<i64>,
+    pub rx: Option<String>,
 }
 
-/// `GET /api/leaderboard?mode=0&limit=50`
+/// `GET /api/leaderboard?mode=0&limit=50` (add `&rx=1` for osu!standard Relax)
 pub async fn leaderboard(
     State(state): State<AppState>,
     Query(q): Query<LeaderboardQuery>,
 ) -> Response {
     let mode = q.mode.unwrap_or(0).clamp(0, 3);
     let limit = q.limit.unwrap_or(50).clamp(1, 100);
+    let rx = mode == 0 && parse_rx_flag(q.rx.as_deref());
 
-    match state.db.get_leaderboard(mode, limit).await {
+    let rows_result = if rx {
+        state.db.get_leaderboard_rx(limit).await
+    } else {
+        state.db.get_leaderboard(mode, limit).await
+    };
+    match rows_result {
         Ok(rows) => {
             let enriched: Vec<serde_json::Value> = rows
                 .into_iter()
@@ -350,28 +367,40 @@ pub async fn leaderboard(
 #[derive(Debug, Deserialize)]
 pub struct UserProfileQuery {
     pub mode: Option<i64>,
+    pub rx: Option<String>,
 }
 
-/// `GET /api/users/{id}?mode=0`
+/// `GET /api/users/{id}?mode=0` (add `&rx=1` for osu!standard Relax)
 pub async fn get_user(
     State(state): State<AppState>,
     Path(id): Path<i64>,
     Query(q): Query<UserProfileQuery>,
 ) -> Response {
     let mode = q.mode.unwrap_or(0).clamp(0, 3);
+    let rx = mode == 0 && parse_rx_flag(q.rx.as_deref());
     let user = match state.db.get_user_by_id(id).await {
         Ok(Some(u)) if u.id != 1 => u,
         Ok(_) => return json_error(StatusCode::NOT_FOUND, "user not found"),
         Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     };
 
-    let stats = state.db.get_user_stats(user.id, mode).await.ok().flatten();
-    let global_rank = match state.db.get_global_rank(user.id, mode).await {
+    let stats = if rx {
+        state.db.get_user_stats_rx(user.id).await.ok().flatten()
+    } else {
+        state.db.get_user_stats(user.id, mode).await.ok().flatten()
+    };
+    let rank_result = if rx {
+        state.db.get_global_rank_rx(user.id).await
+    } else {
+        state.db.get_global_rank(user.id, mode).await
+    };
+    let global_rank = match rank_result {
         Ok(rank) => rank,
         Err(e) => {
             tracing::warn!(
                 user_id = user.id,
                 mode,
+                rx,
                 "failed to compute global_rank: {e}"
             );
             None
@@ -379,7 +408,7 @@ pub async fn get_user(
     };
     let top_scores: Vec<serde_json::Value> = state
         .db
-        .get_user_top_scores(user.id, mode, 10)
+        .get_user_top_scores_for_ruleset(user.id, mode, rx, 10)
         .await
         .unwrap_or_default()
         .iter()
@@ -387,7 +416,7 @@ pub async fn get_user(
         .collect();
     let recent_scores: Vec<serde_json::Value> = state
         .db
-        .get_user_recent_scores(user.id, mode, 10)
+        .get_user_recent_scores_for_ruleset(user.id, mode, rx, 10)
         .await
         .unwrap_or_default()
         .iter()
@@ -397,6 +426,7 @@ pub async fn get_user(
     Json(serde_json::json!({
         "user": serialize_public_user(&user),
         "mode": mode,
+        "rx": rx,
         "stats": stats,
         "global_rank": global_rank,
         "ranking_eligible": global_rank.is_some(),
