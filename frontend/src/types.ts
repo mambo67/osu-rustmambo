@@ -146,6 +146,39 @@ export interface BeatmapRow {
   stars: number;
 }
 
+export interface BeatmapSearchItem {
+  id: number;
+  set_id: number;
+  md5: string;
+  title: string;
+  artist: string;
+  version: string;
+  creator: string;
+  mode: number;
+  status: number;
+  stars: number;
+  bpm: number;
+  max_combo: number;
+  score_count: number;
+}
+
+export interface BeatmapSearchResponse {
+  items: BeatmapSearchItem[];
+  total: number;
+  limit: number;
+  offset: number;
+}
+
+export interface BeatmapSearchParams {
+  q?: string;
+  mode?: number;
+  status?: number;
+  minStars?: number;
+  maxStars?: number;
+  limit?: number;
+  offset?: number;
+}
+
 export interface ModeMeta {
   id: number;
   label: string;

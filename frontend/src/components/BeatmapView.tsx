@@ -16,21 +16,54 @@ interface Props {
 export function BeatmapView({ md5, mode, rx, onMode, onPlayer, onBack }: Props) {
   const [data, setData] = useState<BeatmapBoard | null>(null);
   const [error, setError] = useState("");
+  const [notCached, setNotCached] = useState(false);
   const [attempt, setAttempt] = useState(0);
   const tab = resolveRulesetTab(mode, rx);
   useEffect(() => {
     const controller = new AbortController();
     setData(null);
     setError("");
+    setNotCached(false);
     void loadBeatmap(md5, mode, rx, { signal: controller.signal }).then(result => {
       if (controller.signal.aborted) return;
       if (result.ok) setData(result.data);
+      // A 404 means this server has no cached metadata for the map (it was
+      // never synced, or it is an unsubmitted map). That is an expected
+      // state, not a server failure, so it gets its own friendly card
+      // instead of the generic error box. The public endpoint deliberately
+      // does not fetch from a mirror on demand.
+      else if (result.error.status === 404) setNotCached(true);
       else setError(result.error.message);
     });
     return () => controller.abort();
   }, [md5, mode, rx, attempt]);
 
   const map = data?.beatmap;
+  if (notCached) {
+    return (
+      <section className="card map-board">
+        <div className="section-head">
+          <h2>Beatmap Leaderboard</h2>
+          <button className="btn" onClick={onBack}>← Back</button>
+        </div>
+        <div className="empty-state map-not-cached" role="status">
+          <h3>Beatmap Metadata Not Cached / Unsubmitted</h3>
+          <p>
+            This server does not have metadata for this beatmap yet. It may not
+            have been synced, or it may be an unsubmitted map that only exists
+            in a player's client.
+          </p>
+          <p className="muted">
+            MD5: <code className="map-md5">{md5}</code>
+          </p>
+          <div className="map-not-cached-actions">
+            <button className="btn" onClick={onBack}>← Back</button>
+            <button className="btn" onClick={() => setAttempt(n => n + 1)}>Retry</button>
+          </div>
+        </div>
+      </section>
+    );
+  }
   return (
     <section className="card map-board">
       <div className="section-head">

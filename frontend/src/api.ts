@@ -1,5 +1,5 @@
 import type {
-  PlayerMatch, BeatmapBoard,
+  PlayerMatch, BeatmapBoard, BeatmapSearchParams, BeatmapSearchResponse,
   HealthResponse,
   LeaderboardRow,
   OnlinePlayer,
@@ -323,6 +323,23 @@ export async function fetchUserProfile(
 
 export function searchPlayers(query: string, options: ApiRequestOptions = {}) {
   return fetchApiJson<PlayerMatch[]>("/api/users/search?q=" + encodeURIComponent(query.trim()), options);
+}
+
+export function searchBeatmaps(params: BeatmapSearchParams = {}, options: ApiRequestOptions = {}) {
+  const query = new URLSearchParams();
+  const text = params.q?.trim();
+  if (text) query.set("q", text);
+  if (params.mode !== undefined) query.set("mode", String(params.mode));
+  if (params.status !== undefined) query.set("status", String(params.status));
+  if (params.minStars !== undefined) query.set("min_stars", String(params.minStars));
+  if (params.maxStars !== undefined) query.set("max_stars", String(params.maxStars));
+  if (params.limit !== undefined) query.set("limit", String(params.limit));
+  if (params.offset !== undefined) query.set("offset", String(params.offset));
+  const suffix = query.toString();
+  return fetchApiJson<BeatmapSearchResponse>(
+    "/api/beatmaps/search" + (suffix ? "?" + suffix : ""),
+    options,
+  );
 }
 
 export function loadBeatmap(md5: string, mode: number, rx: boolean, options: ApiRequestOptions = {}) {

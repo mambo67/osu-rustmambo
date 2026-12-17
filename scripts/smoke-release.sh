@@ -6,7 +6,9 @@
 #
 # The script verifies --version, runs --migrate-only in a temporary directory,
 # starts the server on an ephemeral loopback port, checks /api/health, checks
-# that the embedded SPA assets are served, and verifies API/SPA fallbacks.
+# that the embedded SPA assets are served, verifies API/SPA fallbacks, and
+# exercises the public community endpoints. Everything runs offline against
+# the temporary loopback server; no external network is contacted.
 set -euo pipefail
 
 BIN="${1:-}"
@@ -150,6 +152,31 @@ jq -e 'type == "array"' "$WORK/rx-board.json" >/dev/null \
 curl -fsS "http://127.0.0.1:$PORT/api/scores/recent?limit=5" -o "$WORK/recent.json"
 jq -e 'type == "array"' "$WORK/recent.json" >/dev/null \
   || fail "recent scores did not return a JSON array"
+
+# Community endpoints (offline; the temporary database starts empty).
+curl -fsS "http://127.0.0.1:$PORT/api/users/search?q=a" -o "$WORK/user-search.json"
+jq -e 'type == "array"' "$WORK/user-search.json" >/dev/null \
+  || fail "user search did not return a JSON array"
+
+curl -fsS "http://127.0.0.1:$PORT/api/beatmaps/search?q=a" -o "$WORK/beatmap-search.json"
+jq -e '(.items | type == "array") and (.total | type == "number")' \
+  "$WORK/beatmap-search.json" >/dev/null \
+  || fail "beatmap search did not return {items: [...], total: <number>}"
+
+STATUS="$(curl -sS -o "$WORK/beatmap-not-found.json" -w '%{http_code}' "http://127.0.0.1:$PORT/api/beatmaps/invalid-md5")"
+[ "$STATUS" = "404" ] || fail "unknown beatmap returned HTTP $STATUS instead of 404"
+jq -e '.error' "$WORK/beatmap-not-found.json" >/dev/null \
+  || fail "unknown beatmap did not return a JSON error body"
+
+STATUS="$(curl -sS -D "$WORK/avatar.headers" -o "$WORK/avatar.bin" -w '%{http_code}' "http://127.0.0.1:$PORT/a/2")"
+[ "$STATUS" = "200" ] || fail "default avatar returned HTTP $STATUS instead of 200"
+grep -qi '^X-Content-Type-Options: nosniff' "$WORK/avatar.headers" \
+  || fail "avatar response is missing X-Content-Type-Options: nosniff"
+
+STATUS="$(curl -sS -X POST -o "$WORK/avatar-unauthorized.json" -w '%{http_code}' "http://127.0.0.1:$PORT/api/users/me/avatar")"
+[ "$STATUS" = "401" ] || fail "avatar upload without a token returned HTTP $STATUS instead of 401"
+jq -e '.error' "$WORK/avatar-unauthorized.json" >/dev/null \
+  || fail "unauthorized avatar upload did not return a JSON error body"
 
 STATUS="$(curl -sS -o "$WORK/not-found.json" -w '%{http_code}' "http://127.0.0.1:$PORT/api/not-a-real-route")"
 [ "$STATUS" = "404" ] || fail "unknown API route returned HTTP $STATUS instead of 404"

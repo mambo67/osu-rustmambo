@@ -13,6 +13,7 @@ import {
 import { CountryChip, RoleBadge } from "./components/Badges";
 import { CommunityPanel } from "./components/CommunityPanel";
 import { ConnectGuideCard } from "./components/ConnectGuideCard";
+import { BeatmapBrowser } from "./components/BeatmapBrowser";
 import { BeatmapView } from "./components/BeatmapView";
 import { PlayerSearch } from "./components/PlayerSearch";
 import { ProfileView } from "./components/ProfileView";
@@ -40,7 +41,7 @@ import {
   RULESET_TABS,
 } from "./utils";
 
-type ViewTab = "beatmap" | "overview" | "profile" | "connect";
+type ViewTab = "beatmap" | "beatmaps" | "overview" | "profile" | "connect";
 
 interface InitialRoute {
   tab: ViewTab;
@@ -70,6 +71,9 @@ function readInitialRoute(): InitialRoute {
   }
   if (params.get("view") === "connect") {
     return { tab: "connect", playerId: null, mode, rx };
+  }
+  if (params.get("view") === "beatmaps") {
+    return { tab: "beatmaps", playerId: null, mode, rx };
   }
   return { tab: "overview", playerId: null, mode, rx };
 }
@@ -175,8 +179,8 @@ export default function App() {
           url.searchParams.set("rx", "1");
         }
       }
-    } else if (tab === "connect") {
-      url.searchParams.set("view", "connect");
+    } else if (tab === "connect" || tab === "beatmaps") {
+      url.searchParams.set("view", tab);
     } else if (tab === "overview") {
       const resolvedMode = targetMode ?? 0;
       if (resolvedMode !== 0) {
@@ -673,6 +677,17 @@ export default function App() {
           </button>
           <button
             type="button"
+            className={`btn ${activeView === "beatmaps" || activeView === "beatmap" ? "active" : ""}`}
+            onClick={() => {
+              setActiveView("beatmaps");
+              setSelectedPlayerId(null);
+              syncUrl("beatmaps", null);
+            }}
+          >
+            Beatmaps
+          </button>
+          <button
+            type="button"
             className={`btn ${activeView === "connect" ? "active" : ""}`}
             onClick={() => {
               setActiveView("connect");
@@ -801,6 +816,11 @@ export default function App() {
               onModeChange={changeProfileMode}
               onClose={closeProfile}
               onRetry={() => void profileRequests.retry()}
+            />
+          ) : activeView === "beatmaps" ? (
+            <BeatmapBrowser
+              refreshRevision={refreshRevision}
+              onOpenMap={(md5, mapMode) => openMap(md5, mapMode, false)}
             />
           ) : activeView === "connect" ? (
             <>
