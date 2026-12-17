@@ -376,6 +376,61 @@ export function bannerError(file: Pick<File, "size" | "type">): string | null {
   return null;
 }
 
+function authJsonInit(token: string, method: string, body?: unknown): RequestInit {
+  return {
+    method,
+    headers: {
+      Authorization: "Bearer " + token,
+      ...(body === undefined ? {} : { "Content-Type": "application/json" }),
+    },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  };
+}
+
+export function updateProfile(
+  token: string,
+  changes: { bio?: string; country?: string },
+  fetcher?: Fetcher,
+) {
+  return fetchApiJson<{ ok: boolean; user: import("./types").AuthUser }>(
+    "/api/users/me/profile",
+    { fetcher, init: authJsonInit(token, "PATCH", changes) },
+  );
+}
+
+export function changePassword(
+  token: string,
+  currentPassword: string,
+  newPassword: string,
+  fetcher?: Fetcher,
+) {
+  return fetchApiJson<{ ok: boolean }>("/api/users/me/password", {
+    fetcher,
+    init: authJsonInit(token, "POST", {
+      current_password: currentPassword,
+      new_password: newPassword,
+    }),
+  });
+}
+
+export function fetchFriends(token: string, fetcher?: Fetcher) {
+  return fetchApiJson<import("./types").FriendEntry[]>("/api/users/me/friends", {
+    fetcher,
+    init: authJsonInit(token, "GET"),
+  });
+}
+
+export function setFriend(token: string, userId: number, add: boolean, fetcher?: Fetcher) {
+  return fetchApiJson<{ ok: boolean; friend: boolean; mutual: boolean }>(
+    `/api/users/${userId}/friend`,
+    { fetcher, init: authJsonInit(token, add ? "POST" : "DELETE") },
+  );
+}
+
+export function fetchScoreDetail(scoreId: number, options: ApiRequestOptions = {}) {
+  return fetchApiJson<import("./types").ScoreDetail>(`/api/scores/${scoreId}`, options);
+}
+
 export function changeBanner(token: string, file: File | null, fetcher?: Fetcher) {
   return fetchApiJson<{ ok: boolean; banner_url?: string }>("/api/users/me/banner", {
     fetcher,

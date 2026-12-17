@@ -14,6 +14,8 @@ pub enum ClientPacketId {
     SendPrivateMessage = 25,
     ChannelJoin = 63,
     ChannelPart = 78,
+    FriendAdd = 73,
+    FriendRemove = 74,
     ReceiveUpdates = 79,
     UserPresenceRequest = 97,
     UserPresenceRequestAll = 98,
@@ -30,6 +32,8 @@ impl ClientPacketId {
             4 => Some(Self::Pong),
             25 => Some(Self::SendPrivateMessage),
             63 => Some(Self::ChannelJoin),
+            73 => Some(Self::FriendAdd),
+            74 => Some(Self::FriendRemove),
             78 => Some(Self::ChannelPart),
             79 => Some(Self::ReceiveUpdates),
             85 => Some(Self::UserStatsRequest),
@@ -159,6 +163,8 @@ pub enum ClientPacket {
     RequestStatusUpdate,
     Pong,
     ChannelJoin(String),
+    FriendAdd(i32),
+    FriendRemove(i32),
     ChannelPart(String),
     UserStatsRequest(Vec<i32>),
     UserPresenceRequest(Vec<i32>),
@@ -223,6 +229,8 @@ fn decode_single_packet(id: u16, payload: &[u8]) -> Result<ClientPacket, Protoco
         Some(ClientPacketId::RequestStatusUpdate) => Ok(ClientPacket::RequestStatusUpdate),
         Some(ClientPacketId::Pong) => Ok(ClientPacket::Pong),
         Some(ClientPacketId::ChannelJoin) => Ok(ClientPacket::ChannelJoin(r.read_string()?)),
+        Some(ClientPacketId::FriendAdd) => Ok(ClientPacket::FriendAdd(r.read_i32()?)),
+        Some(ClientPacketId::FriendRemove) => Ok(ClientPacket::FriendRemove(r.read_i32()?)),
         Some(ClientPacketId::ChannelPart) => Ok(ClientPacket::ChannelPart(r.read_string()?)),
         Some(ClientPacketId::UserStatsRequest) => {
             Ok(ClientPacket::UserStatsRequest(r.read_i32_list()?))
@@ -371,6 +379,23 @@ mod tests {
         assert_eq!(pr.read_string().unwrap(), "Welcome!");
         assert_eq!(pr.read_string().unwrap(), "#osu");
         assert_eq!(pr.read_i32().unwrap(), 1);
+    }
+
+    #[test]
+    fn decode_friend_add_remove_packets() {
+        fn framed(id: u16, target: i32) -> Vec<u8> {
+            let mut bytes = Vec::new();
+            bytes.extend_from_slice(&id.to_le_bytes());
+            bytes.push(0);
+            bytes.extend_from_slice(&4_u32.to_le_bytes());
+            bytes.extend_from_slice(&target.to_le_bytes());
+            bytes
+        }
+        let mut raw = framed(ClientPacketId::FriendAdd as u16, 42);
+        raw.extend_from_slice(&framed(ClientPacketId::FriendRemove as u16, 7));
+        let packets = decode_client_packets(&raw).unwrap();
+        assert!(matches!(packets[0], ClientPacket::FriendAdd(42)));
+        assert!(matches!(packets[1], ClientPacket::FriendRemove(7)));
     }
 
     #[test]

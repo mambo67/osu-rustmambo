@@ -125,6 +125,58 @@ pub struct UserRecord {
     pub password_hash: String,
     pub privileges: i64,
     pub country: String,
+    #[sqlx(default)]
+    pub bio: String,
+    pub created_at: String,
+}
+
+/// One friend row for the web friends list (never carries `email`).
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct FriendEntry {
+    pub id: i64,
+    pub username: String,
+    pub country: String,
+    pub privileges: i64,
+    pub mutual: bool,
+}
+
+/// One daily rank/PP snapshot point for the profile history graph.
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct RankHistoryPoint {
+    pub day: String,
+    pub global_rank: Option<i64>,
+    pub pp: f64,
+    pub accuracy: f64,
+}
+
+/// Full public detail for one score (`GET /api/scores/{id}`; never `email`).
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct ScoreDetail {
+    pub id: i64,
+    pub user_id: i64,
+    pub username: String,
+    pub country: String,
+    pub beatmap_md5: String,
+    pub beatmap_set_id: Option<i64>,
+    pub beatmap_title: String,
+    pub beatmap_artist: Option<String>,
+    pub beatmap_version: String,
+    pub beatmap_stars: Option<f64>,
+    pub beatmap_max_combo: Option<i64>,
+    pub beatmap_status: Option<i64>,
+    pub mode: i64,
+    pub score: i64,
+    pub max_combo: i64,
+    pub count_300: i64,
+    pub count_100: i64,
+    pub count_50: i64,
+    pub count_miss: i64,
+    pub mods: i64,
+    pub grade: String,
+    pub accuracy: f64,
+    pub pp: f64,
+    pub status: i64,
+    pub verification_status: String,
     pub created_at: String,
 }
 

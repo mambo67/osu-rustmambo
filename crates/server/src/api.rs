@@ -7,6 +7,7 @@ use axum::{
     response::{IntoResponse, Response},
     Json,
 };
+use osu_aio_core::auth::{hash_plaintext_password, verify_plaintext_password};
 use osu_aio_core::{
     encode_osr_file, is_admin_or_owner, is_owner, privileges_for_role, role_from_privileges,
     CoreError, UserRecord, UserScoreEntry,
@@ -33,6 +34,7 @@ fn serialize_public_user(user: &UserRecord) -> serde_json::Value {
         "privileges": user.privileges,
         "role": role_from_privileges(user.privileges),
         "country": user.country,
+        "bio": user.bio,
         "created_at": user.created_at,
     })
 }
@@ -47,6 +49,7 @@ fn serialize_private_user(user: &UserRecord) -> serde_json::Value {
         "privileges": user.privileges,
         "role": role_from_privileges(user.privileges),
         "country": user.country,
+        "bio": user.bio,
         "created_at": user.created_at,
     })
 }
@@ -448,6 +451,11 @@ pub async fn get_user(
         .await
         .unwrap_or_default();
     let has_banner = crate::assets::banner_path(&state, user.id).is_file();
+    let rank_history = state
+        .db
+        .get_rank_history(user.id, mode, rx)
+        .await
+        .unwrap_or_default();
     let top_scores: Vec<serde_json::Value> = state
         .db
         .get_user_top_scores_for_ruleset(user.id, mode, rx, 10)
@@ -474,12 +482,285 @@ pub async fn get_user(
         "country_rank": country_rank,
         "grade_counts": grade_counts,
         "has_banner": has_banner,
+        "rank_history": rank_history,
         "ranking_eligible": global_rank.is_some(),
         "online": state.user_tokens.contains_key(&(user.id as i32)),
         "top_scores": top_scores,
         "recent_scores": recent_scores,
     }))
     .into_response()
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UpdateProfileRequest {
+    pub bio: Option<String>,
+    pub country: Option<String>,
+}
+
+/// `PATCH /api/users/me/profile` — edit own bio and/or country.
+pub async fn update_my_profile(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<UpdateProfileRequest>,
+) -> Response {
+    let me = match require_auth_user(&state, &headers).await {
+        Ok(u) => u,
+        Err(err_res) => return err_res,
+    };
+    let bio = match &req.bio {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.chars().count() > 500 {
+                return json_error(
+                    StatusCode::BAD_REQUEST,
+                    "bio must be at most 500 characters",
+                );
+            }
+            if trimmed.chars().any(|c| c.is_control() && c != '\n') {
+                return json_error(
+                    StatusCode::BAD_REQUEST,
+                    "bio must not contain control characters",
+                );
+            }
+            Some(trimmed.to_string())
+        }
+        None => None,
+    };
+    let country = match &req.country {
+        Some(raw) => {
+            let code = raw.trim().to_ascii_uppercase();
+            if code.len() != 2 || !code.bytes().all(|b| b.is_ascii_uppercase()) || code == "XX" {
+                return json_error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid country (expected a 2-letter code)",
+                );
+            }
+            Some(code)
+        }
+        None => None,
+    };
+    match state
+        .db
+        .update_user_profile(me.id, bio.as_deref(), country.as_deref())
+        .await
+    {
+        Ok(Some(updated)) => {
+            if let Some(code) = &country {
+                state.update_session_country(updated.id as i32, code);
+            }
+            Json(serde_json::json!({
+                "ok": true,
+                "user": serialize_private_user(&updated),
+            }))
+            .into_response()
+        }
+        Ok(None) => json_error(StatusCode::NOT_FOUND, "user not found"),
+        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ChangePasswordRequest {
+    pub current_password: String,
+    pub new_password: String,
+}
+
+/// `POST /api/users/me/password` — verify current password, rehash, and
+/// revoke the user's other web sessions (the current token stays valid).
+pub async fn change_my_password(
+    State(state): State<AppState>,
+    ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(req): Json<ChangePasswordRequest>,
+) -> Response {
+    let client_key = extract_client_ip(peer_addr.ip(), &headers, &state.config.trusted_proxies);
+    if !state.allow_auth_request(&client_key) {
+        return json_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many authentication attempts, please wait a minute",
+        );
+    }
+    let me = match require_auth_user(&state, &headers).await {
+        Ok(u) => u,
+        Err(err_res) => return err_res,
+    };
+    if !verify_plaintext_password(&req.current_password, &me.password_hash) {
+        return json_error(StatusCode::UNAUTHORIZED, "current password is incorrect");
+    }
+    let new_len = req.new_password.chars().count();
+    if !(6..=128).contains(&new_len) {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "new password must be between 6 and 128 characters",
+        );
+    }
+    let password_hash = match hash_plaintext_password(&req.new_password) {
+        Ok(hash) => hash,
+        Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+    match state
+        .db
+        .update_user_password_hash(me.id, &password_hash)
+        .await
+    {
+        Ok(true) => {
+            let current_token = extract_bearer_token(&headers).map(str::to_string);
+            state.web_tokens.retain(|token, session| {
+                session.user_id != me.id || Some(token) == current_token.as_ref()
+            });
+            Json(serde_json::json!({ "ok": true })).into_response()
+        }
+        Ok(false) => json_error(StatusCode::NOT_FOUND, "user not found"),
+        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+/// `GET /api/scores/{id}` — full public score detail (never email).
+pub async fn score_detail(State(state): State<AppState>, Path(id): Path<i64>) -> Response {
+    if id <= 0 {
+        return json_error(StatusCode::BAD_REQUEST, "invalid score id");
+    }
+    let detail = match state.db.get_score_detail(id).await {
+        Ok(Some(d)) => d,
+        Ok(None) => return json_error(StatusCode::NOT_FOUND, "score not found"),
+        Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+    let rx = detail.mode == 0 && (detail.mods & 128) != 0;
+    let map_ok = detail
+        .beatmap_status
+        .map(|status| status == 2 || status == 3)
+        .unwrap_or(true);
+    let ranking_eligible = map_ok
+        && if rx {
+            osu_aio_core::is_score_rx_ranking_eligible(
+                detail.mode,
+                detail.status,
+                detail.mods,
+                &detail.verification_status,
+            )
+        } else {
+            osu_aio_core::is_score_ranking_eligible(
+                detail.mode,
+                detail.status,
+                detail.mods,
+                &detail.verification_status,
+            )
+        };
+    Json(serde_json::json!({
+        "id": detail.id,
+        "user_id": detail.user_id,
+        "username": detail.username,
+        "country": detail.country,
+        "beatmap_md5": detail.beatmap_md5,
+        "beatmap_set_id": detail.beatmap_set_id,
+        "beatmap_title": detail.beatmap_title,
+        "beatmap_artist": detail.beatmap_artist,
+        "beatmap_version": detail.beatmap_version,
+        "beatmap_stars": detail.beatmap_stars,
+        "beatmap_max_combo": detail.beatmap_max_combo,
+        "beatmap_status": detail.beatmap_status,
+        "mode": detail.mode,
+        "rx": rx,
+        "score": detail.score,
+        "max_combo": detail.max_combo,
+        "count_300": detail.count_300,
+        "count_100": detail.count_100,
+        "count_50": detail.count_50,
+        "count_miss": detail.count_miss,
+        "mods": detail.mods,
+        "grade": detail.grade,
+        "accuracy": detail.accuracy,
+        "pp": detail.pp,
+        "verification_status": detail.verification_status,
+        "ranking_eligible": ranking_eligible,
+        "has_replay": replay_file_exists(&state.config.data_dir, detail.id),
+        "created_at": detail.created_at,
+    }))
+    .into_response()
+}
+
+/// `GET /api/users/me/friends` — own friends with online/mutual flags.
+pub async fn my_friends(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let me = match require_auth_user(&state, &headers).await {
+        Ok(u) => u,
+        Err(err_res) => return err_res,
+    };
+    match state.db.list_friends(me.id).await {
+        Ok(friends) => Json(
+            friends
+                .iter()
+                .map(|f| {
+                    serde_json::json!({
+                        "id": f.id,
+                        "username": f.username,
+                        "country": f.country,
+                        "role": role_from_privileges(f.privileges),
+                        "online": state.user_tokens.contains_key(&(f.id as i32)),
+                        "mutual": f.mutual,
+                    })
+                })
+                .collect::<Vec<_>>(),
+        )
+        .into_response(),
+        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn sync_bancho_friends(state: &AppState, user_id: i64) {
+    if let Ok(ids) = state.db.list_friend_ids(user_id).await {
+        state.enqueue_friends_list(user_id as i32, &ids);
+    }
+}
+
+/// `POST /api/users/{id}/friend` — add a friend and sync Bancho if online.
+pub async fn add_friend(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> Response {
+    let me = match require_auth_user(&state, &headers).await {
+        Ok(u) => u,
+        Err(err_res) => return err_res,
+    };
+    if id <= 1 || id == me.id {
+        return json_error(StatusCode::BAD_REQUEST, "invalid friend target");
+    }
+    match state.db.get_user_by_id(id).await {
+        Ok(Some(_)) => {}
+        Ok(None) => return json_error(StatusCode::NOT_FOUND, "user not found"),
+        Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+    match state.db.add_friend(me.id, id).await {
+        Ok(mutual) => {
+            sync_bancho_friends(&state, me.id).await;
+            Json(serde_json::json!({ "ok": true, "friend": true, "mutual": mutual }))
+                .into_response()
+        }
+        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+/// `DELETE /api/users/{id}/friend` — remove a friend and sync Bancho.
+pub async fn remove_friend(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> Response {
+    let me = match require_auth_user(&state, &headers).await {
+        Ok(u) => u,
+        Err(err_res) => return err_res,
+    };
+    if id <= 1 || id == me.id {
+        return json_error(StatusCode::BAD_REQUEST, "invalid friend target");
+    }
+    match state.db.remove_friend(me.id, id).await {
+        Ok(()) => {
+            sync_bancho_friends(&state, me.id).await;
+            Json(serde_json::json!({ "ok": true, "friend": false, "mutual": false }))
+                .into_response()
+        }
+        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
 }
 
 #[derive(Debug, Deserialize)]

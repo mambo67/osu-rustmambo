@@ -1,6 +1,13 @@
 import { useEffect, useRef, useState } from "react";
-import { avatarError, bannerError, changeAvatar, changeBanner } from "../api";
-import type { UserProfile } from "../types";
+import {
+  avatarError,
+  bannerError,
+  changeAvatar,
+  changeBanner,
+  fetchFriends,
+  setFriend,
+} from "../api";
+import type { AuthUser, UserProfile } from "../types";
 import {
   formatEligibleAccuracy,
   formatLeaderboardRank,
@@ -9,7 +16,9 @@ import {
   resolveRulesetTab,
   RULESET_TABS,
 } from "../utils";
+import { AccountSettings } from "./AccountSettings";
 import { CountryChip, RoleBadge } from "./Badges";
+import { RankHistoryChart } from "./RankHistoryChart";
 import { ScoreCard } from "./ScoreCard";
 
 interface ProfileViewProps {
@@ -25,6 +34,9 @@ interface ProfileViewProps {
   onModeChange: (mode: number, rx?: boolean) => void;
   onClose: () => void;
   onRetry: () => void;
+  viewerToken?: string;
+  viewerId?: number | null;
+  onProfileUpdated?: (user: AuthUser) => void;
 }
 
 export function ProfileView({
@@ -40,6 +52,9 @@ export function ProfileView({
   onModeChange,
   onClose,
   onRetry,
+  viewerToken = "",
+  viewerId = null,
+  onProfileUpdated,
 }: ProfileViewProps) {
   const activeTab = resolveRulesetTab(mode, rx);
   // Local banner override after upload/reset, keyed to the viewed profile so
@@ -51,6 +66,52 @@ export function ProfileView({
   useEffect(() => {
     setBannerOverride(null);
   }, [profile?.user.id]);
+  const [showSettings, setShowSettings] = useState(false);
+  const [friendState, setFriendState] = useState<{
+    userId: number;
+    friend: boolean;
+    mutual: boolean;
+  } | null>(null);
+  const [friendBusy, setFriendBusy] = useState(false);
+  const profileId = profile?.user.id;
+  useEffect(() => {
+    setShowSettings(false);
+    setFriendState(null);
+    if (!viewerToken || !profileId || viewerId === profileId) return;
+    let cancelled = false;
+    void fetchFriends(viewerToken).then((result) => {
+      if (cancelled || !result.ok) return;
+      const entry = result.data.find((f) => f.id === profileId);
+      // Do not overwrite a toggle that landed while this fetch was in flight.
+      setFriendState((prev) =>
+        prev?.userId === profileId
+          ? prev
+          : {
+              userId: profileId,
+              friend: Boolean(entry),
+              mutual: Boolean(entry?.mutual),
+            },
+      );
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [viewerToken, viewerId, profileId]);
+
+  async function toggleFriend() {
+    if (!viewerToken || !profileId || friendBusy) return;
+    const add = !(friendState?.friend ?? false);
+    setFriendBusy(true);
+    const result = await setFriend(viewerToken, profileId, add);
+    setFriendBusy(false);
+    if (result.ok) {
+      setFriendState({
+        userId: profileId,
+        friend: result.data.friend,
+        mutual: result.data.mutual,
+      });
+    }
+  }
 
   if (!error && (loading || !profile)) {
     return (
@@ -150,6 +211,35 @@ export function ProfileView({
               <div className="muted">
                 Member since {formatUtcTimestamp(profile.user.created_at)}
               </div>
+              {viewerToken && viewerId !== null && viewerId !== profile.user.id && (
+                <div className="friend-actions">
+                  {friendState?.friend ? (
+                    <>
+                      <span className="btn friend-state" aria-label="Friend status">
+                        ✓ Friends
+                      </span>
+                      {friendState.mutual && <span className="mutual-pill">Mutual</span>}
+                      <button
+                        type="button"
+                        className="btn"
+                        disabled={friendBusy}
+                        onClick={() => void toggleFriend()}
+                      >
+                        Remove Friend
+                      </button>
+                    </>
+                  ) : (
+                    <button
+                      type="button"
+                      className="btn primary"
+                      disabled={friendBusy}
+                      onClick={() => void toggleFriend()}
+                    >
+                      + Add Friend
+                    </button>
+                  )}
+                </div>
+              )}
               {ownerToken && (
                 <>
                   <AvatarControls key={profile.user.id} id={profile.user.id} token={ownerToken} onAvatar={onAvatar} />
@@ -265,6 +355,41 @@ export function ProfileView({
         ))}
       </div>
 
+      {profile.user.bio && profile.user.bio.trim() !== "" && (
+        <div className="profile-section about-me">
+          <div className="section-head">
+            <h3>About Me</h3>
+          </div>
+          <p className="bio-text">{profile.user.bio}</p>
+        </div>
+      )}
+
+      <div className="profile-section">
+        <RankHistoryChart points={profile.rank_history ?? []} />
+      </div>
+
+      {ownerToken && (
+        <div className="profile-section">
+          <button
+            type="button"
+            className="btn"
+            aria-expanded={showSettings}
+            onClick={() => setShowSettings((v) => !v)}
+          >
+            Account Settings
+          </button>
+          {showSettings && (
+            <AccountSettings
+              key={profile.user.id}
+              token={ownerToken}
+              initialBio={profile.user.bio ?? ""}
+              initialCountry={profile.user.country}
+              onUpdated={(user) => onProfileUpdated?.(user)}
+            />
+          )}
+        </div>
+      )}
+
       <div className="profile-section">
         <div className="section-head">
           <h3>Top Plays (Ranking-Eligible)</h3>
@@ -288,7 +413,12 @@ export function ProfileView({
         ) : (
           <div className="score-list">
             {profile.top_scores.map((s) => (
-              <ScoreCard key={s.id} score={s} onOpenMap={onOpenMap} />
+              <ScoreCard
+                key={s.id}
+                score={s}
+                onOpenMap={onOpenMap}
+                onOpenPlayer={() => {}}
+              />
             ))}
           </div>
         )}
@@ -304,7 +434,7 @@ export function ProfileView({
         ) : (
           <div className="score-list">
             {profile.recent_scores.map((s) => (
-              <ScoreCard key={s.id} score={s} onOpenMap={onOpenMap} />
+              <ScoreCard key={s.id} score={s} onOpenMap={onOpenMap} onOpenPlayer={() => {}} />
             ))}
           </div>
         )}

@@ -160,7 +160,8 @@ async fn handle_login(state: AppState, headers: &HeaderMap, body: &[u8]) -> Resp
         latitude: 13.7563,
         global_rank: 0,
     });
-    writer.write_friends_list(&[]);
+    let friend_ids = state.db.list_friend_ids(user.id).await.unwrap_or_default();
+    writer.write_friends_list(&friend_ids);
     writer.write_notification(&format!(
         "Welcome to {}! Running pure-Rust single-package server.",
         state.config.server_name
@@ -264,6 +265,12 @@ async fn handle_packets(state: AppState, token: &str, body: &[u8]) -> Response {
                     session.enqueue(&w.finish());
                 }
             }
+            ClientPacket::FriendAdd(target_id) => {
+                handle_friend_change(&state, user_id, target_id, true).await;
+            }
+            ClientPacket::FriendRemove(target_id) => {
+                handle_friend_change(&state, user_id, target_id, false).await;
+            }
             ClientPacket::ChannelPart(channel) => {
                 if let Some(mut session) = state.sessions.get_mut(token) {
                     session.channels.remove(&channel);
@@ -349,18 +356,22 @@ async fn handle_chat_command(
     let reply = match cmd.as_str() {
         "!help" => {
             if is_owner(privileges) {
-                "Commands: !np [mods] | !roll [max] | !sync | !rank <ranked|approved|qualified|loved|unranked> | !setrole <user> <role> (or /np in PM to BanchoBot)".to_string()
+                "Commands: !np [mods] | !rs [user] [rx] | !top [user] [rx] | !stats [user] [rx] | !with <mods> | !roll [max] | !sync | !rank <ranked|approved|qualified|loved|unranked> | !setrole <user> <role> (or /np in PM to BanchoBot)".to_string()
             } else if is_admin_or_owner(privileges) {
-                "Commands: !np [mods] | !roll [max] | !sync | !rank <ranked|approved|qualified|loved|unranked> (or /np in PM to BanchoBot)"
+                "Commands: !np [mods] | !rs [user] [rx] | !top [user] [rx] | !stats [user] [rx] | !with <mods> | !roll [max] | !sync | !rank <ranked|approved|qualified|loved|unranked> (or /np in PM to BanchoBot)"
                     .to_string()
             } else {
-                "Commands: !help | !np [mods] | !roll [max] (or send /np in PM to BanchoBot)"
+                "Commands: !help | !np [mods] | !rs [user] [rx] | !top [user] [rx] | !stats [user] [rx] | !with <mods> | !roll [max] (or send /np in PM to BanchoBot)"
                     .to_string()
             }
         }
         "!np" | "!pp" => {
             let mods_override = parts.next().map(parse_mods_str);
             build_np_reply(state, token, None, mods_override).await
+        }
+        "!rs" | "!last" | "!top" | "!stats" | "!with" => {
+            let args: Vec<String> = parts.map(str::to_string).collect();
+            bot_command_reply(state, token, user_id, username, &cmd, &args).await
         }
         "!roll" => {
             let max = parts
@@ -489,8 +500,13 @@ async fn handle_bot_pm(state: &AppState, token: &str, user_id: i32, username: &s
         let mods_arg = trimmed.split_whitespace().nth(1).map(parse_mods_str);
         build_np_reply(state, token, None, mods_arg).await
     } else if trimmed.eq_ignore_ascii_case("!help") {
-        "Send /np (Now Playing) or !np [mods] (e.g. !np +HDHR) to calculate Star Rating & PP!"
+        "Commands: /np or !np [mods] | !rs [user] [rx] | !top [user] [rx] | !stats [user] [rx] | !with <mods> | !roll [max] — e.g. !np +HDHR, !with HDDT, !rs, !top rx"
             .to_string()
+    } else if is_bot_info_command(trimmed) {
+        let mut split = trimmed.split_whitespace();
+        let cmd = split.next().unwrap_or_default().to_ascii_lowercase();
+        let args: Vec<String> = split.map(str::to_string).collect();
+        bot_command_reply(state, token, user_id, username, &cmd, &args).await
     } else if trimmed.to_ascii_lowercase().starts_with("!roll") {
         let max = trimmed
             .split_whitespace()
@@ -512,6 +528,233 @@ async fn handle_bot_pm(state: &AppState, token: &str, user_id: i32, username: &s
         state.config.bot_id,
     );
     state.enqueue_for_user(user_id, &w.finish());
+}
+
+fn is_bot_info_command(trimmed: &str) -> bool {
+    let cmd = trimmed
+        .split_whitespace()
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    matches!(cmd.as_str(), "!rs" | "!last" | "!top" | "!stats" | "!with")
+}
+
+/// Splits `[username] [rx]` arguments: a standalone `rx` token selects the
+/// Relax ruleset, the remaining tokens form the (possibly spaced) username.
+fn parse_target_args(args: &[String]) -> (Option<String>, bool) {
+    let mut rx = false;
+    let mut name_parts: Vec<&str> = Vec::new();
+    for arg in args {
+        if arg.eq_ignore_ascii_case("rx") {
+            rx = true;
+        } else {
+            name_parts.push(arg);
+        }
+    }
+    let name = name_parts.join(" ");
+    (if name.is_empty() { None } else { Some(name) }, rx)
+}
+
+async fn resolve_command_target(
+    state: &AppState,
+    user_id: i32,
+    username: &str,
+    args: &[String],
+) -> Result<(i64, String, bool), String> {
+    let (name, rx) = parse_target_args(args);
+    match name {
+        None => Ok((user_id as i64, username.to_string(), rx)),
+        Some(name) => match state.db.get_user_by_name(&name).await {
+            Ok(Some(user)) if user.id != 1 => Ok((user.id, user.username, rx)),
+            _ => Err(format!("User not found: {name}")),
+        },
+    }
+}
+
+/// Shared BanchoBot info commands for public chat and PM: `!rs`, `!top`,
+/// `!stats`, `!with`. Never exposes email or other private fields.
+async fn bot_command_reply(
+    state: &AppState,
+    token: &str,
+    user_id: i32,
+    username: &str,
+    cmd: &str,
+    args: &[String],
+) -> String {
+    match cmd {
+        "!rs" | "!last" => {
+            let (target_id, target_name, rx) =
+                match resolve_command_target(state, user_id, username, args).await {
+                    Ok(v) => v,
+                    Err(msg) => return msg,
+                };
+            match state.db.get_latest_score(target_id, rx).await {
+                Ok(Some(s)) => {
+                    let status = if rx {
+                        "RX"
+                    } else if s.ranking_eligible {
+                        "Ranked"
+                    } else {
+                        "Unranked"
+                    };
+                    format!(
+                        "{target_name} recent{}: {} [{}] {} | {} {:.2}% {}x | {:.0}pp ({status})",
+                        if rx { " (RX)" } else { "" },
+                        s.beatmap_title,
+                        s.beatmap_version,
+                        format_mods(s.mods as u32),
+                        s.grade,
+                        s.accuracy,
+                        s.max_combo,
+                        s.pp
+                    )
+                }
+                Ok(None) => format!(
+                    "{target_name} has no {} scores yet.",
+                    if rx { "Relax" } else { "recent" }
+                ),
+                Err(_) => "Could not load recent score.".to_string(),
+            }
+        }
+        "!top" => {
+            let (target_id, target_name, rx) =
+                match resolve_command_target(state, user_id, username, args).await {
+                    Ok(v) => v,
+                    Err(msg) => return msg,
+                };
+            match state
+                .db
+                .get_user_top_scores_for_ruleset(target_id, 0, rx, 3)
+                .await
+            {
+                Ok(scores) if !scores.is_empty() => {
+                    let plays: Vec<String> = scores
+                        .iter()
+                        .enumerate()
+                        .map(|(i, s)| {
+                            format!(
+                                "#{} {} [{}] {} {:.2}% {:.0}pp",
+                                i + 1,
+                                s.beatmap_title,
+                                s.beatmap_version,
+                                format_mods(s.mods as u32),
+                                s.accuracy,
+                                s.pp
+                            )
+                        })
+                        .collect();
+                    format!(
+                        "{target_name} top plays{}: {}",
+                        if rx { " (RX)" } else { "" },
+                        plays.join(" | ")
+                    )
+                }
+                Ok(_) => format!(
+                    "{target_name} has no ranking-eligible {} plays yet.",
+                    if rx { "Relax" } else { "osu!standard" }
+                ),
+                Err(_) => "Could not load top plays.".to_string(),
+            }
+        }
+        "!stats" => {
+            let (target_id, target_name, rx) =
+                match resolve_command_target(state, user_id, username, args).await {
+                    Ok(v) => v,
+                    Err(msg) => return msg,
+                };
+            let user = state.db.get_user_by_id(target_id).await.ok().flatten();
+            let country = user.map(|u| u.country).unwrap_or_else(|| "XX".to_string());
+            let stats = if rx {
+                state.db.get_user_stats_rx(target_id).await.ok().flatten()
+            } else {
+                state.db.get_user_stats(target_id, 0).await.ok().flatten()
+            };
+            let global_rank = if rx {
+                state.db.get_global_rank_rx(target_id).await.ok().flatten()
+            } else {
+                state.db.get_global_rank(target_id, 0).await.ok().flatten()
+            };
+            let country_rank = if global_rank.is_some() {
+                state
+                    .db
+                    .get_country_rank(target_id, 0, rx)
+                    .await
+                    .ok()
+                    .flatten()
+            } else {
+                None
+            };
+            let global_text = match global_rank {
+                Some(rank) => format!("#{rank}"),
+                None => "Unranked".to_string(),
+            };
+            let country_text = match country_rank {
+                Some(rank) => format!("#{rank} {country}"),
+                None => "Unranked".to_string(),
+            };
+            format!(
+                "{target_name} stats (osu!standard{}): Global Rank {global_text} | Country Rank {country_text} | {:.0}pp | {:.2}% | {} plays",
+                if rx { " RX" } else { "" },
+                stats.as_ref().map(|s| s.pp).unwrap_or(0.0),
+                stats.as_ref().map(|s| s.accuracy).unwrap_or(100.0),
+                stats.as_ref().map(|s| s.playcount).unwrap_or(0)
+            )
+        }
+        "!with" => {
+            let Some(mods_arg) = args.first() else {
+                return "Usage: !with <mods> (e.g. !with HDDT, !with +HRRX, !with NM)".to_string();
+            };
+            let mods = parse_mods_str(mods_arg);
+            let cleaned = mods_arg.trim().trim_start_matches('+').to_ascii_uppercase();
+            if mods == 0 && cleaned != "NM" && cleaned != "NOMOD" {
+                return "Usage: !with <mods> (e.g. !with HDDT, !with +HRRX, !with NM)".to_string();
+            }
+            let (last_np, action_id, action_md5) = state
+                .sessions
+                .get(token)
+                .map(|s| {
+                    (
+                        s.last_np_beatmap_id,
+                        s.action.beatmap_id,
+                        s.action.beatmap_md5.clone(),
+                    )
+                })
+                .unwrap_or_default();
+            if let Some(beatmap_id) = last_np.filter(|id| *id > 0) {
+                build_np_reply(state, token, Some(beatmap_id), Some(mods)).await
+            } else if action_id > 0 {
+                build_np_reply(state, token, Some(action_id as i64), Some(mods)).await
+            } else if !action_md5.is_empty() {
+                build_np_reply(state, token, None, Some(mods)).await
+            } else {
+                "Select a beatmap in osu! or send /np first, then use !with <mods>.".to_string()
+            }
+        }
+        _ => "Unknown command. Type !help for the command list.".to_string(),
+    }
+}
+
+/// Bancho `FriendAdd` / `FriendRemove` packets: persist, then echo the fresh
+/// friends list back to the client.
+async fn handle_friend_change(state: &AppState, user_id: i32, target_id: i32, add: bool) {
+    if target_id <= 1 || target_id == user_id {
+        return;
+    }
+    if add {
+        match state.db.get_user_by_id(target_id as i64).await {
+            Ok(Some(_)) => {}
+            _ => return,
+        }
+        let _ = state.db.add_friend(user_id as i64, target_id as i64).await;
+    } else {
+        let _ = state
+            .db
+            .remove_friend(user_id as i64, target_id as i64)
+            .await;
+    }
+    if let Ok(ids) = state.db.list_friend_ids(user_id as i64).await {
+        state.enqueue_friends_list(user_id, &ids);
+    }
 }
 
 async fn build_np_reply(
@@ -548,6 +791,11 @@ async fn build_np_reply(
         return "Could not find beatmap metadata. Select a beatmap or share a /np link."
             .to_string();
     };
+    if bm.id > 0 {
+        if let Some(mut session) = state.sessions.get_mut(token) {
+            session.last_np_beatmap_id = Some(bm.id);
+        }
+    }
 
     let Some(path) = osu_path else {
         return format!(

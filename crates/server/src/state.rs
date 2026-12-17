@@ -43,6 +43,8 @@ pub struct BanchoSession {
     pub global_rank: i32,
     pub pp: u16,
     pub channels: HashSet<String>,
+    /// Beatmap from the player's latest `/np` / `!np`, for `!with`.
+    pub last_np_beatmap_id: Option<i64>,
     pub queue: Vec<u8>,
     pub last_ping: DateTime<Utc>,
 }
@@ -333,6 +335,23 @@ impl AppState {
         }
     }
 
+    /// Pushes a fresh `FriendsList` packet to an online user (web friend sync).
+    pub fn enqueue_friends_list(&self, user_id: i32, friend_ids: &[i32]) {
+        let mut writer = PacketWriter::new();
+        writer.write_friends_list(friend_ids);
+        self.enqueue_for_user(user_id, &writer.finish());
+    }
+
+    /// Updates the country shown for an online session (profile country edit).
+    pub fn update_session_country(&self, user_id: i32, country: &str) {
+        if let Some(token_ref) = self.user_tokens.get(&user_id) {
+            if let Some(mut session) = self.sessions.get_mut(token_ref.value()) {
+                session.country = country.to_string();
+                session.country_code = country_code_to_id(country);
+            }
+        }
+    }
+
     /// Finds an online user's ID by username (case-insensitive).
     pub fn find_online_user_id(&self, username: &str) -> Option<i32> {
         self.sessions
@@ -404,6 +423,7 @@ impl AppState {
             global_rank,
             pp,
             channels: HashSet::new(),
+            last_np_beatmap_id: None,
             queue: Vec::new(),
             last_ping: Utc::now(),
         }

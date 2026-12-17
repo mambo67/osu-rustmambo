@@ -19,6 +19,7 @@ export interface AuthUser {
   username: string;
   email?: string;
   country: string;
+  bio?: string;
   privileges: number;
   role: RoleName;
   created_at?: string;
@@ -123,6 +124,7 @@ export interface UserProfile {
     username: string;
     safe_name: string;
     country: string;
+    bio?: string;
     privileges: number;
     role: RoleName;
     created_at: string;
@@ -133,6 +135,7 @@ export interface UserProfile {
   country_rank?: number | null;
   grade_counts?: GradeCounts;
   has_banner?: boolean;
+  rank_history?: RankHistoryPoint[];
   ranking_eligible?: boolean;
   online: boolean;
   stats: {
@@ -146,6 +149,53 @@ export interface UserProfile {
   } | null;
   top_scores: UserScoreEntry[];
   recent_scores: UserScoreEntry[];
+}
+
+export interface RankHistoryPoint {
+  day: string;
+  global_rank: number | null;
+  pp: number;
+  accuracy: number;
+}
+
+export interface FriendEntry {
+  id: number;
+  username: string;
+  country: string;
+  role: RoleName;
+  online: boolean;
+  mutual: boolean;
+}
+
+export interface ScoreDetail {
+  id: number;
+  user_id: number;
+  username: string;
+  country: string;
+  beatmap_md5: string;
+  beatmap_set_id: number | null;
+  beatmap_title: string;
+  beatmap_artist: string | null;
+  beatmap_version: string;
+  beatmap_stars: number | null;
+  beatmap_max_combo: number | null;
+  beatmap_status: number | null;
+  mode: number;
+  rx: boolean;
+  score: number;
+  max_combo: number;
+  count_300: number;
+  count_100: number;
+  count_50: number;
+  count_miss: number;
+  mods: number;
+  grade: string;
+  accuracy: number;
+  pp: number;
+  verification_status: VerificationStatus;
+  ranking_eligible: boolean;
+  has_replay: boolean;
+  created_at: string;
 }
 
 export interface BeatmapRow {

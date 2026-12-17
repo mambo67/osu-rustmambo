@@ -9,10 +9,10 @@ use crate::auth::{
 };
 use crate::models::{
     is_relax_mod, is_score_ranking_eligible, is_score_rx_ranking_eligible, BeatmapDifficulty,
-    BeatmapRecord, BeatmapScoreEntry, BeatmapSearchRow, ChannelRecord, GradeCounts,
-    LeaderboardEntry, NewScoreInput, RecentScoreActivity, ReplayScoreMetadata,
-    ScoreSubmissionOutcome, ServerOverviewStats, UserRecord, UserScoreEntry, UserStatsRecord,
-    PRIV_FULL_OWNER, PRIV_PLAYER,
+    BeatmapRecord, BeatmapScoreEntry, BeatmapSearchRow, ChannelRecord, FriendEntry, GradeCounts,
+    LeaderboardEntry, NewScoreInput, RankHistoryPoint, RecentScoreActivity, ReplayScoreMetadata,
+    ScoreDetail, ScoreSubmissionOutcome, ServerOverviewStats, UserRecord, UserScoreEntry,
+    UserStatsRecord, PRIV_FULL_OWNER, PRIV_PLAYER,
 };
 use crate::CoreError;
 
@@ -139,6 +139,9 @@ impl Database {
         .execute(&mut *conn)
         .await?;
 
+        Self::snapshot_rank_history_on_conn(conn, user_id, mode, false, weighted_pp, new_accuracy)
+            .await?;
+
         Ok((weighted_pp, ranked_score_sum, new_accuracy))
     }
 
@@ -185,7 +188,56 @@ impl Database {
         .execute(&mut *conn)
         .await?;
 
+        Self::snapshot_rank_history_on_conn(conn, user_id, 0, true, weighted_pp, new_accuracy)
+            .await?;
+
         Ok((weighted_pp, ranked_score_sum, new_accuracy))
+    }
+
+    /// Upserts today's (UTC) rank/PP snapshot when the player is ranked and
+    /// prunes points older than 90 days for that `(mode, rx)`.
+    async fn snapshot_rank_history_on_conn(
+        conn: &mut sqlx::SqliteConnection,
+        user_id: i64,
+        mode: i64,
+        rx: bool,
+        pp: f64,
+        accuracy: f64,
+    ) -> Result<(), CoreError> {
+        if user_id == 1 {
+            return Ok(());
+        }
+        let rank = Self::compute_global_rank_for_ruleset_on_conn(conn, user_id, mode, rx).await?;
+        let Some(rank) = rank else {
+            return Ok(());
+        };
+        sqlx::query(
+            "INSERT INTO user_rank_history (user_id, mode, rx, day, global_rank, pp, accuracy)
+             VALUES (?1, ?2, ?3, date('now'), ?4, ?5, ?6)
+             ON CONFLICT(user_id, mode, rx, day) DO UPDATE SET
+               global_rank = excluded.global_rank,
+               pp = excluded.pp,
+               accuracy = excluded.accuracy",
+        )
+        .bind(user_id)
+        .bind(mode)
+        .bind(i64::from(rx))
+        .bind(i64::from(rank))
+        .bind(pp)
+        .bind(accuracy)
+        .execute(&mut *conn)
+        .await?;
+        sqlx::query(
+            "DELETE FROM user_rank_history
+             WHERE user_id = ?1 AND mode = ?2 AND rx = ?3
+               AND day < date('now', '-90 days')",
+        )
+        .bind(user_id)
+        .bind(mode)
+        .bind(i64::from(rx))
+        .execute(&mut *conn)
+        .await?;
+        Ok(())
     }
 
     /// Recalculates `pp`, `ranked_score`, and `accuracy` for all players strictly from ranking-eligible scores.
@@ -596,6 +648,185 @@ impl Database {
             }
         }
         Ok(counts)
+    }
+
+    /// Daily rank/PP history for `(mode, rx)`, oldest first, last 90 days.
+    pub async fn get_rank_history(
+        &self,
+        user_id: i64,
+        mode: i64,
+        rx: bool,
+    ) -> Result<Vec<RankHistoryPoint>, CoreError> {
+        let rows = sqlx::query_as::<_, RankHistoryPoint>(
+            "SELECT day, global_rank, pp, accuracy FROM user_rank_history
+             WHERE user_id = ?1 AND mode = ?2 AND rx = ?3
+               AND day >= date('now', '-90 days')
+             ORDER BY day ASC",
+        )
+        .bind(user_id)
+        .bind(if rx { 0 } else { mode })
+        .bind(i64::from(rx))
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows)
+    }
+
+    /// Updates bio and/or country (`None` leaves the column unchanged).
+    pub async fn update_user_profile(
+        &self,
+        user_id: i64,
+        bio: Option<&str>,
+        country: Option<&str>,
+    ) -> Result<Option<UserRecord>, CoreError> {
+        let user = sqlx::query_as::<_, UserRecord>(
+            "UPDATE users
+             SET bio = COALESCE(?2, bio), country = COALESCE(?3, country)
+             WHERE id = ?1
+             RETURNING *",
+        )
+        .bind(user_id)
+        .bind(bio)
+        .bind(country)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(user)
+    }
+
+    /// Replaces the stored password hash (already hashed by the caller).
+    pub async fn update_user_password_hash(
+        &self,
+        user_id: i64,
+        password_hash: &str,
+    ) -> Result<bool, CoreError> {
+        let result = sqlx::query("UPDATE users SET password_hash = ?2 WHERE id = ?1")
+            .bind(user_id)
+            .bind(password_hash)
+            .execute(&self.pool)
+            .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// Friend IDs for Bancho login / `osu-getfriends.php`, ascending.
+    pub async fn list_friend_ids(&self, user_id: i64) -> Result<Vec<i32>, CoreError> {
+        let rows: Vec<(i64,)> = sqlx::query_as(
+            "SELECT friend_id FROM user_friends WHERE user_id = ?1 ORDER BY friend_id ASC",
+        )
+        .bind(user_id)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.into_iter().map(|(id,)| id as i32).collect())
+    }
+
+    /// Friends with public identity fields and the mutual flag (no email).
+    pub async fn list_friends(&self, user_id: i64) -> Result<Vec<FriendEntry>, CoreError> {
+        let rows = sqlx::query_as::<_, FriendEntry>(
+            "SELECT u.id, u.username, u.country, u.privileges,
+                    EXISTS (SELECT 1 FROM user_friends r
+                            WHERE r.user_id = u.id AND r.friend_id = ?1) AS mutual
+             FROM user_friends f
+             JOIN users u ON u.id = f.friend_id
+             WHERE f.user_id = ?1
+             ORDER BY u.username COLLATE NOCASE ASC, u.id ASC",
+        )
+        .bind(user_id)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows)
+    }
+
+    /// Adds a friend (idempotent); returns whether it is mutual afterwards.
+    pub async fn add_friend(&self, user_id: i64, friend_id: i64) -> Result<bool, CoreError> {
+        sqlx::query("INSERT OR IGNORE INTO user_friends (user_id, friend_id) VALUES (?1, ?2)")
+            .bind(user_id)
+            .bind(friend_id)
+            .execute(&self.pool)
+            .await?;
+        let (mutual,): (i64,) = sqlx::query_as(
+            "SELECT EXISTS (SELECT 1 FROM user_friends WHERE user_id = ?2 AND friend_id = ?1)",
+        )
+        .bind(user_id)
+        .bind(friend_id)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(mutual != 0)
+    }
+
+    /// Removes a friend (idempotent).
+    pub async fn remove_friend(&self, user_id: i64, friend_id: i64) -> Result<(), CoreError> {
+        sqlx::query("DELETE FROM user_friends WHERE user_id = ?1 AND friend_id = ?2")
+            .bind(user_id)
+            .bind(friend_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Full public detail for one score; BanchoBot scores are hidden.
+    pub async fn get_score_detail(&self, score_id: i64) -> Result<Option<ScoreDetail>, CoreError> {
+        let row = sqlx::query_as::<_, ScoreDetail>(
+            "SELECT
+                s.id, s.user_id, u.username, u.country,
+                s.beatmap_md5,
+                b.set_id AS beatmap_set_id,
+                COALESCE(b.title, s.beatmap_md5) AS beatmap_title,
+                b.artist AS beatmap_artist,
+                COALESCE(b.version, 'Unknown') AS beatmap_version,
+                b.stars AS beatmap_stars,
+                b.max_combo AS beatmap_max_combo,
+                b.status AS beatmap_status,
+                s.mode, s.score, s.max_combo,
+                s.count_300, s.count_100, s.count_50, s.count_miss,
+                s.mods, s.grade, s.accuracy, s.pp, s.status,
+                s.verification_status, s.created_at
+             FROM scores s
+             JOIN users u ON u.id = s.user_id
+             LEFT JOIN beatmaps b ON b.md5 = s.beatmap_md5
+             WHERE s.id = ?1 AND s.user_id != 1",
+        )
+        .bind(score_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row)
+    }
+
+    /// Most recent score for BanchoBot `!rs`: Relax plays only when `rx`,
+    /// otherwise the latest non-Relax play (any mode).
+    pub async fn get_latest_score(
+        &self,
+        user_id: i64,
+        rx: bool,
+    ) -> Result<Option<UserScoreEntry>, CoreError> {
+        let (pred, filter) = if rx {
+            (
+                RELAX_SQL.as_str(),
+                " AND s.mode = 0 AND (s.mods & 128) != 0",
+            )
+        } else {
+            (
+                VANILLA_SQL.as_str(),
+                " AND NOT (s.mode = 0 AND (s.mods & 128) != 0)",
+            )
+        };
+        let sql = format!(
+            "SELECT
+                s.id, s.beatmap_md5, b.set_id AS beatmap_set_id,
+                COALESCE(b.artist || ' - ' || b.title, s.beatmap_md5) AS beatmap_title,
+                COALESCE(b.version, 'Unknown') AS beatmap_version,
+                s.mode, s.score, s.max_combo, s.mods, s.grade, s.accuracy, s.pp,
+                s.status, s.verification_status,
+                ({pred}) AS ranking_eligible,
+                s.created_at
+             FROM scores s
+             LEFT JOIN beatmaps b ON b.md5 = s.beatmap_md5
+             WHERE s.user_id = ?1{filter}
+             ORDER BY s.id DESC
+             LIMIT 1"
+        );
+        let row = sqlx::query_as::<_, UserScoreEntry>(&sql)
+            .bind(user_id)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(row)
     }
 
     async fn get_leaderboard_for_ruleset(

@@ -7,6 +7,7 @@ import {
   formatUtcTimestamp,
 } from "../utils";
 import { CountryChip, GradeBadge, VerificationBadge } from "./Badges";
+import { ScoreDetailModal } from "./ScoreDetailModal";
 
 type ScoreLike = UserScoreEntry | RecentScoreActivity;
 
@@ -23,6 +24,7 @@ function isActivity(score: ScoreLike): score is RecentScoreActivity {
 export function ScoreCard({ score, onOpenPlayer, onOpenMap }: ScoreCardProps) {
   const modsLabel = formatMods(score.mods);
   const [coverFailed, setCoverFailed] = useState(false);
+  const [showDetail, setShowDetail] = useState(false);
   const cover =
     score.beatmap_set_id && score.beatmap_set_id > 0 && !coverFailed
       ? beatmapCoverUrl(score.beatmap_set_id, "list")
@@ -97,6 +99,9 @@ export function ScoreCard({ score, onOpenPlayer, onOpenMap }: ScoreCardProps) {
           </strong>
           <span className="muted">{score.accuracy.toFixed(2)}%</span>
         </div>
+        <button type="button" className="btn btn-sm" onClick={() => setShowDetail(true)}>
+          Details
+        </button>
         {score.has_replay && (
           <a
             className="btn btn-sm"
@@ -108,6 +113,14 @@ export function ScoreCard({ score, onOpenPlayer, onOpenMap }: ScoreCardProps) {
           </a>
         )}
       </div>
+      {showDetail && (
+        <ScoreDetailModal
+          scoreId={score.id}
+          onClose={() => setShowDetail(false)}
+          onOpenMap={onOpenMap}
+          onOpenPlayer={onOpenPlayer}
+        />
+      )}
     </article>
   );
 }

@@ -143,6 +143,15 @@ pub fn format_mods(mods: u32) -> String {
     if (mods & 256) != 0 {
         out.push_str("HT");
     }
+    if (mods & 128) != 0 {
+        out.push_str("RX");
+    }
+    // PF (Perfect) implies SD (Sudden Death); print PF instead of SD.
+    if (mods & 16384) != 0 {
+        out.push_str("PF");
+    } else if (mods & 32) != 0 {
+        out.push_str("SD");
+    }
     if (mods & 1024) != 0 {
         out.push_str("FL");
     }
@@ -166,5 +175,11 @@ mod tests {
         assert_eq!(parse_mods_str("+HDNC"), 8 | 64 | 512);
         assert_eq!(format_mods(8 | 16), "+HDHR");
         assert_eq!(format_mods(0), "NM");
+        assert_eq!(format_mods(128), "+RX");
+        assert_eq!(format_mods(8 | 128), "+HDRX");
+        assert_eq!(format_mods(32), "+SD");
+        assert_eq!(format_mods(16384 | 32), "+PF");
+        assert_eq!(format_mods(parse_mods_str("+HDPF")), "+HDPF");
+        assert_eq!(format_mods(parse_mods_str("HRRX")), "+HRRX");
     }
 }
