@@ -16,6 +16,7 @@ import { ConnectGuideCard } from "./components/ConnectGuideCard";
 import { BeatmapBrowser } from "./components/BeatmapBrowser";
 import { BeatmapView } from "./components/BeatmapView";
 import { PlayerSearch } from "./components/PlayerSearch";
+import { FriendsPanel } from "./components/FriendsPanel";
 import { ProfileView } from "./components/ProfileView";
 import { ScoreCard } from "./components/ScoreCard";
 import { StaffPanel } from "./components/StaffPanel";
@@ -845,6 +846,17 @@ export default function App() {
               onModeChange={changeProfileMode}
               onClose={closeProfile}
               onRetry={() => void profileRequests.retry()}
+              viewerToken={currentUser ? token : ""}
+              viewerId={currentUser?.id ?? null}
+              onProfileUpdated={(user) => {
+                setCurrentUser((prev) => (prev ? { ...prev, ...user } : prev));
+                if (selectedPlayerId) {
+                  void profileRequests.load(selectedPlayerId, profileMode, {
+                    force: true,
+                    rx: profileRx,
+                  });
+                }
+              }}
             />
           ) : activeView === "beatmaps" ? (
             <BeatmapBrowser
@@ -1258,6 +1270,14 @@ export default function App() {
             )}
           </section>
 
+          {currentUser && (
+            <FriendsPanel
+              token={token}
+              avatar={avatar}
+              refreshRevision={refreshRevision}
+              onOpenPlayer={(uid) => openProfile(uid, mode, rx)}
+            />
+          )}
           {activeView !== "connect" && <CommunityPanel stats={stats} />}
         </aside>
       </div>

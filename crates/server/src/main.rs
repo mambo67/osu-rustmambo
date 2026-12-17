@@ -159,6 +159,7 @@ fn build_router(state: AppState) -> Router {
         .route("/online", get(api::online_players))
         .route("/leaderboard", get(api::leaderboard))
         .route("/scores/recent", get(api::recent_scores))
+        .route("/scores/{id}", get(api::score_detail))
         .route("/replays/{score_id}", get(api::download_replay))
         .route("/beatmaps", get(api::list_beatmaps))
         .route("/beatmaps/search", get(api::search_beatmaps))
@@ -176,6 +177,13 @@ fn build_router(state: AppState) -> Router {
             post(api::upload_banner).delete(api::reset_banner).layer(
                 axum::extract::DefaultBodyLimit::max(api::BANNER_LIMIT + 65536),
             ),
+        )
+        .route("/users/me/profile", patch(api::update_my_profile))
+        .route("/users/me/password", post(api::change_my_password))
+        .route("/users/me/friends", get(api::my_friends))
+        .route(
+            "/users/{id}/friend",
+            post(api::add_friend).delete(api::remove_friend),
         )
         .route("/users/{id}", get(api::get_user))
         .route("/auth/register", post(api::register))

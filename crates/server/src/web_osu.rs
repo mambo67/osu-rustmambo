@@ -43,8 +43,17 @@ pub async fn get_friends(
     Query(q): Query<AuthQuery>,
 ) -> impl IntoResponse {
     if let (Some(u), Some(h)) = (q.u.as_deref(), q.h.as_deref()) {
-        if state.db.authenticate_bancho(u, h).await.is_err() {
-            return (StatusCode::UNAUTHORIZED, "").into_response();
+        match state.db.authenticate_bancho(u, h).await {
+            Ok(user) => {
+                let ids = state.db.list_friend_ids(user.id).await.unwrap_or_default();
+                let body = ids
+                    .iter()
+                    .map(i32::to_string)
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                return (StatusCode::OK, body).into_response();
+            }
+            Err(_) => return (StatusCode::UNAUTHORIZED, "").into_response(),
         }
     }
     (StatusCode::OK, "").into_response()

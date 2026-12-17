@@ -195,6 +195,26 @@ jq -e '.error' "$WORK/banner-unauthorized.json" >/dev/null \
 STATUS="$(curl -sS -o "$WORK/banner-not-found.bin" -w '%{http_code}' "http://127.0.0.1:$PORT/b/2")"
 [ "$STATUS" = "404" ] || fail "missing banner returned HTTP $STATUS instead of 404"
 
+STATUS="$(curl -sS -o "$WORK/score-not-found.json" -w '%{http_code}' "http://127.0.0.1:$PORT/api/scores/999999")"
+[ "$STATUS" = "404" ] || fail "missing score detail returned HTTP $STATUS instead of 404"
+jq -e '.error' "$WORK/score-not-found.json" >/dev/null \
+  || fail "missing score detail did not return a JSON error body"
+
+STATUS="$(curl -sS -o "$WORK/friends-unauthorized.json" -w '%{http_code}' "http://127.0.0.1:$PORT/api/users/me/friends")"
+[ "$STATUS" = "401" ] || fail "friends list without a token returned HTTP $STATUS instead of 401"
+jq -e '.error' "$WORK/friends-unauthorized.json" >/dev/null \
+  || fail "unauthorized friends list did not return a JSON error body"
+
+STATUS="$(curl -sS -X PATCH -H 'Content-Type: application/json' -d '{"bio":"smoke"}' -o "$WORK/profile-unauthorized.json" -w '%{http_code}' "http://127.0.0.1:$PORT/api/users/me/profile")"
+[ "$STATUS" = "401" ] || fail "profile update without a token returned HTTP $STATUS instead of 401"
+jq -e '.error' "$WORK/profile-unauthorized.json" >/dev/null \
+  || fail "unauthorized profile update did not return a JSON error body"
+
+STATUS="$(curl -sS -X POST -H 'Content-Type: application/json' -d '{"current_password":"x","new_password":"y123456"}' -o "$WORK/password-unauthorized.json" -w '%{http_code}' "http://127.0.0.1:$PORT/api/users/me/password")"
+[ "$STATUS" = "401" ] || fail "password change without a token returned HTTP $STATUS instead of 401"
+jq -e '.error' "$WORK/password-unauthorized.json" >/dev/null \
+  || fail "unauthorized password change did not return a JSON error body"
+
 STATUS="$(curl -sS -o "$WORK/not-found.json" -w '%{http_code}' "http://127.0.0.1:$PORT/api/not-a-real-route")"
 [ "$STATUS" = "404" ] || fail "unknown API route returned HTTP $STATUS instead of 404"
 jq -e '.error' "$WORK/not-found.json" >/dev/null \

@@ -2535,3 +2535,503 @@ async fn community_banner_lifecycle() {
         .unwrap();
     assert_eq!(profile["has_banner"], false);
 }
+
+#[tokio::test]
+async fn community_social_features() {
+    let env = spawn_test_server("social").await;
+    let client = reqwest::Client::new();
+    let base = format!("{}/api", env.base_url);
+    let beatmap_md5 = seed_fixture_beatmap(&env, 990002, 880002).await;
+
+    let register = |name: &'static str, email: &'static str| {
+        let client = client.clone();
+        let base = base.clone();
+        async move {
+            let auth: Value = client
+                .post(format!("{base}/auth/register"))
+                .json(&serde_json::json!({
+                    "username": name, "password": "password123",
+                    "email": email, "country": "TH"
+                }))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            (
+                auth["user"]["id"].as_i64().unwrap(),
+                auth["token"].as_str().unwrap().to_string(),
+            )
+        }
+    };
+    let (alice_id, alice_token) = register("AliceQA", "alice@example.org").await;
+    let (bob_id, bob_token) = register("BobQA", "bob@example.org").await;
+
+    // Seed eligible Vanilla + RX scores, then recompute (snapshots history).
+    let pool = sqlx::SqlitePool::connect(&format!(
+        "sqlite://{}",
+        env.base_dir.join("data/test.db").display()
+    ))
+    .await
+    .unwrap();
+    for (uid, mods, grade, pp, tier) in [
+        (alice_id, 8, "XH", 100.0, "simulated_verified"),
+        (bob_id, 0, "S", 50.0, "simulated_verified"),
+        (alice_id, 128 | 8, "X", 80.0, "cursor_simulated"),
+    ] {
+        sqlx::query(
+            "INSERT INTO scores(user_id,beatmap_md5,mode,score,max_combo,count_300,count_100,count_50,count_miss,mods,grade,accuracy,pp,status,verification_status)
+             VALUES(?,?,0,1000000,1000,900,50,10,5,?,?,99.0,?,2,?)",
+        )
+        .bind(uid)
+        .bind(&beatmap_md5)
+        .bind(mods)
+        .bind(grade)
+        .bind(pp)
+        .bind(tier)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    let bot_score_id: i64 = sqlx::query_scalar(
+        "INSERT INTO scores(user_id,beatmap_md5,mode,score,max_combo,count_300,count_100,count_50,count_miss,mods,grade,accuracy,pp,status,verification_status)
+         VALUES(1,?,0,1,1,1,0,0,0,0,'X',100,1,2,'simulated_verified') RETURNING id",
+    )
+    .bind(&beatmap_md5)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    pool.close().await;
+    env.db.recalculate_all_ranking_stats().await.unwrap();
+
+    // --- Profile bio/country ---
+    let no_token = client
+        .patch(format!("{base}/users/me/profile"))
+        .json(&serde_json::json!({"bio": "hi"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(no_token.status(), 401);
+    assert!(no_token.json::<Value>().await.unwrap()["error"].is_string());
+
+    let patched: Value = client
+        .patch(format!("{base}/users/me/profile"))
+        .bearer_auth(&alice_token)
+        .json(&serde_json::json!({"bio": "  Hello\nworld  ", "country": "jp"}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(patched["ok"], true);
+    assert_eq!(patched["user"]["bio"], "Hello\nworld");
+    assert_eq!(patched["user"]["country"], "JP");
+
+    for bad in [
+        serde_json::json!({"bio": "x".repeat(501)}),
+        serde_json::json!({"bio": "bad\u{0007}bell"}),
+        serde_json::json!({"country": "XX"}),
+        serde_json::json!({"country": "T1"}),
+    ] {
+        let res = client
+            .patch(format!("{base}/users/me/profile"))
+            .bearer_auth(&alice_token)
+            .json(&bad)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 400, "{bad}");
+    }
+
+    let profile: Value = client
+        .get(format!("{base}/users/{alice_id}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(profile["user"]["bio"], "Hello\nworld");
+    assert!(profile["user"].get("email").is_none());
+    assert!(!profile.to_string().contains("example.org"));
+    assert!(!profile.to_string().contains("password_hash"));
+    // Rank history snapshot recorded by the recompute.
+    let history = profile["rank_history"].as_array().unwrap();
+    assert!(!history.is_empty());
+    assert_eq!(history[0]["global_rank"], 1);
+    assert!(history[0]["pp"].as_f64().unwrap() > 0.0);
+    let rx_profile: Value = client
+        .get(format!("{base}/users/{alice_id}?mode=0&rx=1"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(!rx_profile["rank_history"].as_array().unwrap().is_empty());
+
+    // --- Score detail ---
+    let score_id = profile["top_scores"][0]["id"].as_i64().unwrap();
+    let detail: Value = client
+        .get(format!("{base}/scores/{score_id}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(detail["count_300"], 900);
+    assert_eq!(detail["count_100"], 50);
+    assert_eq!(detail["count_50"], 10);
+    assert_eq!(detail["count_miss"], 5);
+    assert_eq!(detail["rx"], false);
+    assert_eq!(detail["ranking_eligible"], true);
+    assert_eq!(detail["beatmap_set_id"], 880002);
+    assert!(detail.get("email").is_none());
+    assert!(!detail.to_string().contains("password_hash"));
+    for (id, status) in [(999999, 404), (0, 400), (bot_score_id, 404)] {
+        let res = client
+            .get(format!("{base}/scores/{id}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), status, "score {id}");
+        assert!(res.json::<Value>().await.unwrap()["error"].is_string());
+    }
+    // /scores/recent still wins over /scores/{id}.
+    let recent = client
+        .get(format!("{base}/scores/recent"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(recent.status(), 200);
+
+    // --- Friends web API ---
+    let no_token = client
+        .get(format!("{base}/users/me/friends"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(no_token.status(), 401);
+
+    let added: Value = client
+        .post(format!("{base}/users/{bob_id}/friend"))
+        .bearer_auth(&alice_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        added,
+        serde_json::json!({"ok": true, "friend": true, "mutual": false})
+    );
+    let added_back: Value = client
+        .post(format!("{base}/users/{alice_id}/friend"))
+        .bearer_auth(&bob_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(added_back["mutual"], true);
+    let friends: Value = client
+        .get(format!("{base}/users/me/friends"))
+        .bearer_auth(&alice_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(friends.as_array().unwrap().len(), 1);
+    assert_eq!(friends[0]["id"], bob_id);
+    assert_eq!(friends[0]["mutual"], true);
+    assert_eq!(friends[0]["online"], false);
+    assert!(!friends.to_string().contains("example.org"));
+    for (id, status) in [(alice_id, 400), (1, 400), (999999, 404)] {
+        let res = client
+            .post(format!("{base}/users/{id}/friend"))
+            .bearer_auth(&alice_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), status, "friend {id}");
+    }
+
+    // --- Password change + session revocation ---
+    let second_login: Value = client
+        .post(format!("{base}/auth/login"))
+        .json(&serde_json::json!({"username": "AliceQA", "password": "password123"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let second_token = second_login["token"].as_str().unwrap().to_string();
+
+    let wrong = client
+        .post(format!("{base}/users/me/password"))
+        .bearer_auth(&alice_token)
+        .json(
+            &serde_json::json!({"current_password": "nope-nope", "new_password": "newpassword456"}),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(wrong.status(), 401);
+    let short = client
+        .post(format!("{base}/users/me/password"))
+        .bearer_auth(&alice_token)
+        .json(&serde_json::json!({"current_password": "password123", "new_password": "short"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(short.status(), 400);
+    let changed: Value = client
+        .post(format!("{base}/users/me/password"))
+        .bearer_auth(&alice_token)
+        .json(&serde_json::json!({"current_password": "password123", "new_password": "newpassword456"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(changed["ok"], true);
+    // Other session revoked, current session still works.
+    let revoked = client
+        .get(format!("{base}/auth/me"))
+        .bearer_auth(&second_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(revoked.status(), 401);
+    let still_ok = client
+        .get(format!("{base}/auth/me"))
+        .bearer_auth(&alice_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(still_ok.status(), 200);
+    // Web login with the new password; old password rejected.
+    let relogin = client
+        .post(format!("{base}/auth/login"))
+        .json(&serde_json::json!({"username": "AliceQA", "password": "newpassword456"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(relogin.status(), 200);
+    let old_login = client
+        .post(format!("{base}/auth/login"))
+        .json(&serde_json::json!({"username": "AliceQA", "password": "password123"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(old_login.status(), 401);
+
+    // --- osu-getfriends.php ---
+    let new_md5 = md5_hex(b"newpassword456");
+    let friends_body = client
+        .get(format!(
+            "{}/web/osu-getfriends.php?u=AliceQA&h={new_md5}",
+            env.base_url
+        ))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert_eq!(friends_body, bob_id.to_string());
+    let bad_friends = client
+        .get(format!(
+            "{}/web/osu-getfriends.php?u=AliceQA&h=deadbeef",
+            env.base_url
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_friends.status(), 401);
+
+    // --- Bancho: login friends list, commands, friend packets ---
+    fn frame(id: u16, payload: &[u8]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&id.to_le_bytes());
+        bytes.push(0);
+        bytes.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(payload);
+        bytes
+    }
+    fn pm_packet(content: &str) -> Vec<u8> {
+        let mut payload = Vec::new();
+        write_osu_string(&mut payload, "AliceQA");
+        write_osu_string(&mut payload, content);
+        write_osu_string(&mut payload, "BanchoBot");
+        payload.extend_from_slice(&0_i32.to_le_bytes());
+        frame(25, &payload)
+    }
+    fn friends_list_ids(bytes: &[u8]) -> Option<Vec<i32>> {
+        let mut offset = 0;
+        let mut found = None;
+        while offset + 7 <= bytes.len() {
+            let id = u16::from_le_bytes([bytes[offset], bytes[offset + 1]]);
+            let len = u32::from_le_bytes([
+                bytes[offset + 3],
+                bytes[offset + 4],
+                bytes[offset + 5],
+                bytes[offset + 6],
+            ]) as usize;
+            let payload = &bytes[offset + 7..offset + 7 + len];
+            if id == 72 && payload.len() >= 2 {
+                let count = u16::from_le_bytes([payload[0], payload[1]]) as usize;
+                found = Some(
+                    (0..count)
+                        .map(|i| {
+                            i32::from_le_bytes([
+                                payload[2 + i * 4],
+                                payload[3 + i * 4],
+                                payload[4 + i * 4],
+                                payload[5 + i * 4],
+                            ])
+                        })
+                        .collect(),
+                );
+            }
+            offset += 7 + len;
+        }
+        found
+    }
+
+    let bancho_login = |username: &'static str, pass_md5: String| {
+        let client = client.clone();
+        let base_url = env.base_url.clone();
+        async move {
+            let res = client
+                .post(format!("{base_url}/"))
+                .header("user-agent", "osu!")
+                .body(format!(
+                    "{username}\n{pass_md5}\nb20250101|420|0|deadbeef|\n"
+                ))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(res.status(), 200);
+            let token = res
+                .headers()
+                .get("cho-token")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or_default()
+                .to_string();
+            assert!(!token.is_empty() && token != "no", "Bancho login failed");
+            let bytes = res.bytes().await.unwrap().to_vec();
+            (token, bytes)
+        }
+    };
+    // Bancho login works with the new password and carries the friends list.
+    let (alice_cho, login_bytes) = bancho_login("AliceQA", new_md5.clone()).await;
+    assert_eq!(friends_list_ids(&login_bytes), Some(vec![bob_id as i32]));
+
+    let bancho_send = |token: String, body: Vec<u8>| {
+        let client = client.clone();
+        let base_url = env.base_url.clone();
+        async move {
+            client
+                .post(format!("{base_url}/"))
+                .header("user-agent", "osu!")
+                .header("osu-token", token)
+                .body(body)
+                .send()
+                .await
+                .unwrap()
+                .bytes()
+                .await
+                .unwrap()
+                .to_vec()
+        }
+    };
+    let pm = |content: &'static str| {
+        let send = bancho_send(alice_cho.clone(), pm_packet(content));
+        async move { String::from_utf8_lossy(&send.await).to_string() }
+    };
+
+    let help = pm("!help").await;
+    assert!(help.contains("!rs") && help.contains("!with"), "{help}");
+    let rs = pm("!rs").await;
+    assert!(rs.contains("AliceQA recent:") && rs.contains("XH"), "{rs}");
+    assert!(!rs.contains("example.org"));
+    let rs_rx = pm("!rs rx").await;
+    assert!(
+        rs_rx.contains("recent (RX)") && rs_rx.contains("+HDRX"),
+        "{rs_rx}"
+    );
+    let top = pm("!top").await;
+    assert!(top.contains("AliceQA top plays: #1"), "{top}");
+    let stats = pm("!stats").await;
+    assert!(
+        stats.contains("Global Rank #1") && stats.contains("Country Rank #1 JP"),
+        "{stats}"
+    );
+    assert!(!stats.contains("example.org"));
+    let bob_stats = pm("!stats BobQA").await;
+    assert!(bob_stats.contains("BobQA stats"), "{bob_stats}");
+
+    // /np records the map; !with recomputes PP for other mods.
+    let np = pm("is listening to [https://osu.ppy.sh/b/990002 RustMambo - QA Map 990002 [Insane]]")
+        .await;
+    assert!(np.contains("QA Map 990002") && np.contains("pp"), "{np}");
+    let with = pm("!with HDDT").await;
+    assert!(with.contains("+HDDT") && with.contains("100%:"), "{with}");
+    let with_nm = pm("!with NM").await;
+    assert!(with_nm.contains("NM"), "{with_nm}");
+
+    // Public channel command reaches other players.
+    let (bob_cho, _) = bancho_login("BobQA", md5_hex(b"password123")).await;
+    let mut public_payload = Vec::new();
+    write_osu_string(&mut public_payload, "AliceQA");
+    write_osu_string(&mut public_payload, "!top BobQA");
+    write_osu_string(&mut public_payload, "#osu");
+    public_payload.extend_from_slice(&0_i32.to_le_bytes());
+    bancho_send(alice_cho.clone(), frame(1, &public_payload)).await;
+    let bob_inbox = bancho_send(bob_cho, Vec::new()).await;
+    let bob_text = String::from_utf8_lossy(&bob_inbox);
+    assert!(bob_text.contains("BobQA top plays"), "{bob_text}");
+
+    // FriendRemove packet persists and echoes an empty friends list.
+    let remove = bancho_send(alice_cho.clone(), frame(74, &(bob_id as i32).to_le_bytes())).await;
+    assert_eq!(friends_list_ids(&remove), Some(vec![]));
+    let friends_after: Value = client
+        .get(format!("{base}/users/me/friends"))
+        .bearer_auth(&alice_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(friends_after.as_array().unwrap().len(), 0);
+    // FriendAdd packet restores it (Bancho -> web sync).
+    let add = bancho_send(alice_cho, frame(73, &(bob_id as i32).to_le_bytes())).await;
+    assert_eq!(friends_list_ids(&add), Some(vec![bob_id as i32]));
+    // Web DELETE removes and returns the documented shape.
+    let removed: Value = client
+        .delete(format!("{base}/users/{bob_id}/friend"))
+        .bearer_auth(&alice_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        removed,
+        serde_json::json!({"ok": true, "friend": false, "mutual": false})
+    );
+}

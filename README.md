@@ -2,7 +2,7 @@
 
 An all-in-one **osu!stable** private server compiled into a **single binary**:
 
-- **Bancho Protocol Server** (`crates/bancho-protocol`, `crates/server`) — Supports client login, presence (with 252-country Bancho mapping and Cloudflare GeoIP headers), player stats, public/private chat, channels, in-game chat commands (`!help`, `!np`, `!roll`, `!sync`, `!rank`, `!setrole`), and `BanchoBot` `/np` Star Rating & PP breakdown (`100% / 99% / 98% / 95%`).
+- **Bancho Protocol Server** (`crates/bancho-protocol`, `crates/server`) — Supports client login, presence (with 252-country Bancho mapping and Cloudflare GeoIP headers), player stats, public/private chat, channels, in-game chat commands (`!help`, `!np`, `!rs`, `!top`, `!stats`, `!with`, `!roll`, `!sync`, `!rank`, `!setrole`), friends (Bancho `FriendAdd`/`FriendRemove` packets, `osu-getfriends.php`, web API), and `BanchoBot` `/np` Star Rating & PP breakdown (`100% / 99% / 98% / 95%`).
 - **Score Submission, Replays & osu!direct** (`crates/core`, `crates/server`) — Decrypts Rijndael-256 CBC (`osu!-scoreburgr---------`) score payloads, automatically fetches & caches beatmap metadata and `.osu` files from Bancho mirrors (`catboy.best` / `osu.direct`) with Bancho-accurate ranked statuses, computes PP via **rosu-pp**, saves & serves `.osr` replays (`/web/osu-getreplay.php`), supports in-game **osu!direct** search (`/web/osu-search.php`, `/web/osu-search-set.php`), and recalculates weighted PP and global ranks in real time.
 - **Embedded Database & Role System** (`crates/core`) — **SQLite** (`sqlx` with WAL mode and compile-time embedded migrations, including isolated `user_stats_rx` for `osu!standard (RX)`), Argon2id + MD5 authentication, and bitflag roles (`Owner`, `Admin`, `Mod`, `BAT`, `Supporter`, `Player`).
 - **Web Server & Embedded React SPA** (`crates/server`, `frontend/`) — **Axum** backend + **React / TypeScript / Vite** frontend bundled directly into the Rust executable via `rust-embed`, featuring `osu!standard` and standalone `osu!standard (RX)` leaderboards, player profiles (`Global Rank: Unranked` when no eligible scores exist), recent verified plays, connection guide, registration/login, and an Owner/Staff control panel.
@@ -82,6 +82,10 @@ Send commands in `#osu` (public channels) or via PM to **BanchoBot**:
 |---|---|---|
 | `/np` *(PM to BanchoBot)* | All | Show Star Rating and FC PP (`100% / 99% / 98% / 95%`) for the current beatmap & mods |
 | `!np [+mods]` / `!pp [+mods]` | All | Calculate Star Rating and PP for the selected beatmap (e.g., `!np +HDHR`) |
+| `!rs [user] [rx]` / `!last [user] [rx]` | All | Most recent score (add `rx` for the latest Relax play) |
+| `!top [user] [rx]` | All | Top 3 ranking-eligible plays (Vanilla, or Relax with `rx`) |
+| `!stats [user] [rx]` | All | Global/country rank, PP, accuracy and playcount (never email) |
+| `!with <mods>` | All | Star Rating + FC PP (`100% / 99% / 98% / 95%`) for the last `/np` or selected map with other mods (e.g. `!with HDDT`, `!with NM`) |
 | `!roll [max]` | All | Roll a random number between `1` and `max` (default `100`) |
 | `!help` | All | List available commands for your role |
 | `!sync` | Admin / Owner | Re-sync the selected beatmap's metadata and status from Bancho mirrors |
@@ -126,9 +130,10 @@ All JSON error responses use the shape `{ "error": "..." }`. Public endpoints ne
 | `GET /api/online` | Players currently online on Bancho |
 | `GET /api/leaderboard?mode=0..3&limit=&rx=1&country=TH` | Global leaderboard (`rx=1` selects the isolated osu!standard Relax board). Optional `country` (2 ASCII letters, case-insensitive, otherwise `400`) filters to that country with ranks restarting at 1 |
 | `GET /api/scores/recent?limit=&rx=1` | Recent ranking-eligible score activity (each row includes `beatmap_set_id` for cover art, `null` when the map is not cached) |
+| `GET /api/scores/{id}` | Full public score detail: player, beatmap metadata, hit counts (`300/100/50/Miss`), mods, grade, accuracy, PP, `rx`, verification tier, `ranking_eligible`, `has_replay` (never `email`; BanchoBot scores and unknown ids return `404`) |
 | `GET /api/replays/{score_id}` | Download a stored `.osr` replay |
 | `GET /api/users/search?q=&limit=` | Case-insensitive player search (public fields only; BanchoBot excluded) |
-| `GET /api/users/{id}?mode=0..3&rx=1` | Public player profile (never `email`), stats, top and recent scores (with `beatmap_set_id`), plus `global_rank`, `country_rank` (same eligibility rules, `null` when Unranked), `grade_counts` (`{ssh, ss, sh, s, a}` from best ranking-eligible PBs) and `has_banner` |
+| `GET /api/users/{id}?mode=0..3&rx=1` | Public player profile (never `email`), stats, top and recent scores (with `beatmap_set_id`), plus `bio`, `global_rank`, `country_rank` (same eligibility rules, `null` when Unranked), `grade_counts` (`{ssh, ss, sh, s, a}` from best ranking-eligible PBs), `has_banner` and `rank_history` (daily `{day, global_rank, pp, accuracy}` snapshots, last 90 days) |
 | `GET /api/beatmaps` | Cached beatmap list (used by the Staff panel) |
 | `GET /api/beatmaps/search?q=&mode=&status=&min_stars=&max_stars=&sort=&has_scores=&limit=&offset=` | Beatmap browser search over locally cached metadata only (never queries a mirror). `q` matches title/artist/version/creator as a case-insensitive substring (LIKE wildcards are escaped); `mode` is `0..=3`; `status` is `2`=Ranked, `3`=Approved, `4`=Qualified, `5`=Loved, `0`=Pending; `sort` is `default` (scores first, then Ranked → Approved → Qualified → Loved → Pending, then stars), `stars_desc`, `stars_asc`, `bpm_desc`, or `title_asc`; `has_scores=1` (or `true`) keeps only maps with real player scores on this server; `limit` defaults to 24 (clamped to `1..=50`), `offset` defaults to 0. Returns `{ "items": [...], "total": n, "limit": n, "offset": n }`, where each item has the public map fields plus `score_count` (scores stored on this server, excluding BanchoBot) |
 | `GET /api/beatmaps/{md5}?mode=0..3&rx=1&limit=` | Beatmap metadata plus its local leaderboard and `difficulties` (all cached difficulties of the same `set_id`, ordered by mode then stars, for the difficulty switcher; `[]` when `set_id <= 0`). Returns `404` when the map is not cached locally (never synced or unsubmitted); this public endpoint deliberately does not fetch from a mirror on demand |
@@ -149,6 +154,11 @@ Send the web session token as `Authorization: Bearer <token>`.
 | `DELETE /api/users/me/avatar` | User | Remove the custom avatar and return to the default |
 | `POST /api/users/me/banner` | User | Upload a custom profile banner (multipart field `banner` or raw body). Accepts PNG/JPEG/WebP up to 4 MiB; decoded with allocation/dimension limits, center-cropped, resized to **1200×320**, encoded as **PNG** and stored atomically under `data/banners/` (included in backup snapshots). Returns a versioned `banner_url` |
 | `DELETE /api/users/me/banner` | User | Remove the custom profile banner |
+| `PATCH /api/users/me/profile` | User | Edit own `bio` (plain text, ≤ 500 chars, no control characters except newlines) and/or `country` (2-letter code, not `XX`); syncs the Bancho session country when online |
+| `POST /api/users/me/password` | User | Change password (`current_password` verified, `new_password` 6–128 chars, rate-limited); revokes the account's other web sessions |
+| `GET /api/users/me/friends` | User | Own friends (`id`, `username`, `country`, `role`, `online`, `mutual`; never `email`) |
+| `POST /api/users/{id}/friend` | User | Add a friend; syncs the Bancho `FriendsList` packet when online. Returns `{ok, friend: true, mutual}` |
+| `DELETE /api/users/{id}/friend` | User | Remove a friend; syncs Bancho when online. Returns `{ok, friend: false, mutual: false}` |
 | `POST /api/beatmaps/sync?md5=` | Admin/Owner | Re-sync one beatmap (with `md5`) or all cached beatmaps from the Bancho mirrors |
 | `GET /api/admin/users` | Admin/Owner | List accounts for the Staff panel |
 | `PATCH /api/admin/users/{id}/role` | Owner | Change a user's role |
