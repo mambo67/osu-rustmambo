@@ -197,6 +197,7 @@ For an actual release, keep a verified database backup and stage the tested comp
 - Use `./scripts/healthcheck.sh`, `--version`, or `GET /api/health` to verify the embedded Git commit SHA (`OSU_GIT_COMMIT`).
 - Run `cargo test` for the full E2E (`Login → Play → Submit → Replay Validation → RX Leaderboard → Replay Download`) and concurrent stress suite.
 - Run `npm test` and `npm run test:integration` inside `frontend/` (recursive privacy key checks, profile/RX ruleset switching, and API contract tests).
+- Seed beatmap metadata (never `.osu` files) from a Bancho mirror with `./scripts/seed-beatmaps.py` so the Beatmaps browser has content before players sync maps in game; existing rows and admin status overrides are preserved (`INSERT OR IGNORE`). Preview first with `./scripts/seed-beatmaps.py --dry-run --pages 1`, then run e.g. `./scripts/seed-beatmaps.py --statuses ranked,loved --pages 20` against `data/osu_aio.db`.
 
 ### systemd (optional)
 
