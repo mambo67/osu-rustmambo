@@ -194,6 +194,34 @@ class SnapshotTests(unittest.TestCase):
         (source / snapshot.DB).write_bytes(b"invalid")
         self.assert_rejected(source)
 
+    def strip_banners(self, source):
+        # Simulate a snapshot-v1 backup from before profile banners:
+        # no banners.tar.gz, and a manifest that never listed it.
+        (source / "banners.tar.gz").unlink()
+        (source / snapshot.MANIFEST).write_text(snapshot.checksums(source))
+
+    def test_old_v1_snapshot_without_banners_restores_and_preserves_banners(self):
+        source = self.backup()
+        self.assertTrue((source / "banners.tar.gz").exists())
+        self.strip_banners(source)
+        self.command("restore.sh", source, self.target)
+        # Current banners survive; everything else comes from the snapshot.
+        self.assertEqual(contents(self.target / "data/banners"), {"2": b"media"})
+        self.assertEqual(contents(self.target / "data/replays"), {"1": b"media"})
+        self.assertEqual(contents(self.target / "data/avatars"), {"1": b"media"})
+        saved = next((self.target / "rollback").iterdir())
+        self.command("restore.sh", "--rollback", saved)
+        self.assertEqual(contents(self.target / "data/banners"), {"2": b"media"})
+        self.assertEqual(contents(self.target / "data/replays"), {"2": b"media"})
+
+    def test_prune_old_v1_snapshot_without_banners(self):
+        old = self.backup().rename(self.backups / "20200101-123456")
+        self.strip_banners(old)
+        timestamp = time.time() - 16 * 86400
+        os.utime(old, (timestamp, timestamp))
+        self.command("backup.sh")  # a fresh backup triggers retention prune
+        self.assertFalse(old.exists())
+
     def test_empty_media_and_fresh_target(self):
         for name in snapshot.MEDIA:
             shutil.rmtree(self.root / "data" / name)

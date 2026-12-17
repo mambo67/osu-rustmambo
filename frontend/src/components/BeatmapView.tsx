@@ -11,17 +11,21 @@ import {
   starRatingClass,
 } from "../utils";
 import { CountryChip, GradeBadge, VerificationBadge } from "./Badges";
+import { PreviewButton } from "./PreviewButton";
+
+const MODE_LABELS = ["osu!", "Taiko", "Catch", "Mania"];
 
 interface Props {
   md5: string;
   mode: number;
   rx: boolean;
   onMode: (mode: number, rx: boolean) => void;
+  onOpenDifficulty?: (md5: string, mode: number) => void;
   onPlayer: (id: number) => void;
   onBack: () => void;
 }
 
-export function BeatmapView({ md5, mode, rx, onMode, onPlayer, onBack }: Props) {
+export function BeatmapView({ md5, mode, rx, onMode, onOpenDifficulty, onPlayer, onBack }: Props) {
   const [data, setData] = useState<BeatmapBoard | null>(null);
   const [error, setError] = useState("");
   const [notCached, setNotCached] = useState(false);
@@ -91,7 +95,32 @@ export function BeatmapView({ md5, mode, rx, onMode, onPlayer, onBack }: Props) 
           }
         >
           <h3>{map.artist} – {map.title} [{map.version}]</h3>
+          {data?.difficulties && data.difficulties.length > 1 && (
+            <div className="difficulty-switcher" aria-label="Difficulties">
+              {data.difficulties.map(diff => {
+                const mixedModes = data.difficulties!.some(d => d.mode !== data.difficulties![0].mode);
+                const active = diff.md5 === md5;
+                return (
+                  <button
+                    key={diff.md5}
+                    type="button"
+                    className={`difficulty-btn ${starRatingClass(diff.stars)}${active ? " active" : ""}`}
+                    aria-pressed={active}
+                    onClick={() => onOpenDifficulty?.(diff.md5, diff.mode)}
+                  >
+                    ★ {diff.stars.toFixed(2)} {diff.version}
+                    {mixedModes && (
+                      <span className="difficulty-mode">
+                        {MODE_LABELS[diff.mode] ?? `Mode ${diff.mode}`}
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+          )}
           <div className="map-hero-badges">
+            {map.set_id > 0 && <PreviewButton setId={map.set_id} />}
             <span className={`map-status ${beatmapStatusClass(map.status)}`}>
               {["Pending", "Pending", "Ranked", "Approved", "Qualified", "Loved"][map.status] ?? "Unranked"}
             </span>

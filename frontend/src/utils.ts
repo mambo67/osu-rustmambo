@@ -292,10 +292,29 @@ export function gradeTone(grade: string): string {
 
 export function beatmapCoverUrl(
   setId: number,
-  variant: "card" | "cover" = "card",
+  variant: "card" | "cover" | "list" = "card",
 ): string | null {
-  if (!Number.isFinite(setId) || setId <= 0) return null;
-  return `https://assets.ppy.sh/beatmaps/${Math.trunc(setId)}/covers/${variant}.jpg`;
+  if (!Number.isInteger(setId) || setId <= 0) return null;
+  return `https://assets.ppy.sh/beatmaps/${setId}/covers/${variant}.jpg`;
+}
+
+/** Official osu! audio preview for a beatmapset, or null for invalid ids. */
+export function beatmapPreviewUrl(setId: number): string | null {
+  if (!Number.isInteger(setId) || setId <= 0) return null;
+  return `https://b.ppy.sh/preview/${setId}.mp3`;
+}
+
+/**
+ * Unicode regional-indicator flag for a 2-letter country code
+ * (`TH` -> the Thai flag). Returns null for `XX` and invalid codes so
+ * callers can fall back to showing the code alone. No external CDN.
+ */
+export function countryFlag(code: string | null | undefined): string | null {
+  const clean = (code ?? "").trim().toUpperCase();
+  if (!/^[A-Z]{2}$/.test(clean) || clean === "XX") return null;
+  return String.fromCodePoint(
+    ...[...clean].map((letter) => 0x1f1e6 + letter.charCodeAt(0) - 65),
+  );
 }
 
 export function beatmapStatusClass(status: number): string {

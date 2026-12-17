@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { avatarError, changeAvatar, loadBeatmap, searchBeatmaps, searchPlayers } from "../src/api.ts";
+import { avatarError, bannerError, changeAvatar, changeBanner, loadBeatmap, searchBeatmaps, searchPlayers } from "../src/api.ts";
 import { assertNoForbiddenKeys } from "./privacy-assert.ts";
 
 test("search encodes literal wildcard characters and supports cancellation", async () => {
@@ -131,5 +131,51 @@ test("beatmap search omits default sort and sends explicit sort parameters", asy
       },
     );
     assert.ok(rSorted.ok);
+  }
+});
+
+test("beatmap search sends has_scores only when requested", async () => {
+  const empty = { items: [], total: 0, limit: 24, offset: 0 };
+  const withScores = await searchBeatmaps(
+    { hasScores: true },
+    {
+      fetcher: async (url) => {
+        assert.equal(url, "/api/beatmaps/search?has_scores=1");
+        return Response.json(empty);
+      },
+    },
+  );
+  assert.ok(withScores.ok);
+  const without = await searchBeatmaps(
+    { hasScores: false },
+    {
+      fetcher: async (url) => {
+        assert.equal(url, "/api/beatmaps/search");
+        return Response.json(empty);
+      },
+    },
+  );
+  assert.ok(without.ok);
+});
+
+test("banner validation and changes mirror the avatar flow at 4 MiB", async () => {
+  const size = 4 * 1024 * 1024;
+  for (const type of ["image/png", "image/jpeg", "image/webp"]) {
+    assert.equal(bannerError({ type, size }), null);
+    assert.ok(bannerError({ type, size: size + 1 }));
+  }
+  assert.ok(bannerError({ type: "image/svg+xml", size: 100 }));
+
+  for (const file of [new File(["mock"], "b.png", { type: "image/png" }), null]) {
+    const banner_url = file ? "/b/2?v=123" : undefined;
+    const result = await changeBanner("mock", file, async (url, init) => {
+      assert.equal(url, "/api/users/me/banner");
+      assert.equal(init?.method, file ? "POST" : "DELETE");
+      assert.equal(new Headers(init?.headers).get("Authorization"), "Bearer mock");
+      assert.equal(init?.body, file);
+      return Response.json({ ok: true, banner_url });
+    });
+    assert.ok(result.ok);
+    assert.equal(result.data.banner_url, banner_url);
   }
 });

@@ -193,6 +193,32 @@ pub struct BeatmapSearchRow {
     pub score_count: i64,
 }
 
+/// Public difficulty entry for the beatmap difficulty switcher: every cached
+/// difficulty of one beatmapset, public metadata only.
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct BeatmapDifficulty {
+    pub id: i64,
+    pub set_id: i64,
+    pub md5: String,
+    pub version: String,
+    pub mode: i64,
+    pub status: i64,
+    pub stars: f64,
+    pub bpm: f64,
+    pub max_combo: i64,
+}
+
+/// Counts of a player's best ranking-eligible grades (osu! profile style):
+/// `XH -> ssh`, `X -> ss`, `SH -> sh`, `S -> s`, `A -> a`.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+pub struct GradeCounts {
+    pub ssh: i64,
+    pub ss: i64,
+    pub sh: i64,
+    pub s: i64,
+    pub a: i64,
+}
+
 /// Beatmap leaderboard row joined with player username.
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
 pub struct BeatmapScoreEntry {
@@ -223,6 +249,7 @@ pub struct BeatmapScoreEntry {
 pub struct UserScoreEntry {
     pub id: i64,
     pub beatmap_md5: String,
+    pub beatmap_set_id: Option<i64>,
     pub beatmap_title: String,
     pub beatmap_version: String,
     pub mode: i64,
@@ -246,6 +273,7 @@ pub struct RecentScoreActivity {
     pub username: String,
     pub country: String,
     pub beatmap_md5: String,
+    pub beatmap_set_id: Option<i64>,
     pub beatmap_title: String,
     pub beatmap_version: String,
     pub mode: i64,

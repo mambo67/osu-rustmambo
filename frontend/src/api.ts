@@ -201,6 +201,7 @@ export interface DashboardLoadOptions {
   fetcher?: Fetcher;
   signal?: AbortSignal;
   rx?: boolean;
+  country?: string;
 }
 
 function settled<T>(
@@ -224,8 +225,9 @@ export async function loadDashboardResults(
   mode: number,
   options: DashboardLoadOptions = {},
 ): Promise<DashboardResults> {
-  const { baseUrl = "", fetcher, signal, rx = false } = options;
+  const { baseUrl = "", fetcher, signal, rx = false, country } = options;
   const rxParam = rx && mode === 0 ? "&rx=1" : "";
+  const countryParam = country ? `&country=${encodeURIComponent(country)}` : "";
   const request = <T>(path: string) =>
     fetchApiJson<T>(`${baseUrl}${path}`, { fetcher, signal });
 
@@ -233,7 +235,9 @@ export async function loadDashboardResults(
     await Promise.allSettled([
       request<HealthResponse>("/api/health"),
       request<ServerStats>("/api/stats"),
-      request<LeaderboardRow[]>(`/api/leaderboard?mode=${mode}&limit=50${rxParam}`),
+      request<LeaderboardRow[]>(
+        `/api/leaderboard?mode=${mode}&limit=50${rxParam}${countryParam}`,
+      ),
       request<OnlinePlayer[]>("/api/online"),
       request<RecentScoreActivity[]>(`/api/scores/recent?limit=5${rxParam}`),
     ]);
@@ -334,6 +338,7 @@ export function searchBeatmaps(params: BeatmapSearchParams = {}, options: ApiReq
   if (params.minStars !== undefined) query.set("min_stars", String(params.minStars));
   if (params.maxStars !== undefined) query.set("max_stars", String(params.maxStars));
   if (params.sort && params.sort !== "default") query.set("sort", params.sort);
+  if (params.hasScores) query.set("has_scores", "1");
   if (params.limit !== undefined) query.set("limit", String(params.limit));
   if (params.offset !== undefined) query.set("offset", String(params.offset));
   const suffix = query.toString();
@@ -356,6 +361,23 @@ export function avatarError(file: Pick<File, "size" | "type">): string | null {
 
 export function changeAvatar(token: string, file: File | null, fetcher?: Fetcher) {
   return fetchApiJson<{ ok: boolean; avatar_url?: string }>("/api/users/me/avatar", {
+    fetcher,
+    init: {
+      method: file ? "POST" : "DELETE",
+      headers: { Authorization: "Bearer " + token },
+      body: file,
+    },
+  });
+}
+
+export function bannerError(file: Pick<File, "size" | "type">): string | null {
+  if (file.size > 4 * 1024 * 1024) return "Maximum size is 4 MiB.";
+  if (!["image/png", "image/jpeg", "image/webp"].includes(file.type)) return "Choose a PNG, JPEG or WebP image.";
+  return null;
+}
+
+export function changeBanner(token: string, file: File | null, fetcher?: Fetcher) {
+  return fetchApiJson<{ ok: boolean; banner_url?: string }>("/api/users/me/banner", {
     fetcher,
     init: {
       method: file ? "POST" : "DELETE",

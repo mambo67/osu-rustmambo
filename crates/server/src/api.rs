@@ -192,6 +192,7 @@ fn serialize_user_score(data_dir: &str, s: &UserScoreEntry) -> serde_json::Value
     serde_json::json!({
         "id": s.id,
         "beatmap_md5": s.beatmap_md5,
+        "beatmap_set_id": s.beatmap_set_id,
         "beatmap_title": s.beatmap_title,
         "beatmap_version": s.beatmap_version,
         "mode": s.mode,
@@ -241,6 +242,7 @@ pub async fn recent_scores(
                         "username": s.username,
                         "country": s.country,
                         "beatmap_md5": s.beatmap_md5,
+                        "beatmap_set_id": s.beatmap_set_id,
                         "beatmap_title": s.beatmap_title,
                         "beatmap_version": s.beatmap_version,
                         "mode": s.mode,
@@ -317,6 +319,24 @@ pub struct LeaderboardQuery {
     pub mode: Option<i64>,
     pub limit: Option<i64>,
     pub rx: Option<String>,
+    pub country: Option<String>,
+}
+
+/// Validates an optional leaderboard country filter: trimmed, uppercased,
+/// exactly two ASCII letters. `Ok(None)` means no filter.
+fn parse_country_filter(raw: Option<&str>) -> Result<Option<String>, Response> {
+    let Some(raw) = raw.map(str::trim).filter(|c| !c.is_empty()) else {
+        return Ok(None);
+    };
+    let country = raw.to_ascii_uppercase();
+    if country.len() == 2 && country.bytes().all(|b| b.is_ascii_alphabetic()) {
+        Ok(Some(country))
+    } else {
+        Err(json_error(
+            StatusCode::BAD_REQUEST,
+            "invalid country (expected a 2-letter code)",
+        ))
+    }
 }
 
 /// `GET /api/leaderboard?mode=0&limit=50` (add `&rx=1` for osu!standard Relax)
@@ -327,11 +347,18 @@ pub async fn leaderboard(
     let mode = q.mode.unwrap_or(0).clamp(0, 3);
     let limit = q.limit.unwrap_or(50).clamp(1, 100);
     let rx = mode == 0 && parse_rx_flag(q.rx.as_deref());
+    let country = match parse_country_filter(q.country.as_deref()) {
+        Ok(country) => country,
+        Err(response) => return response,
+    };
 
     let rows_result = if rx {
-        state.db.get_leaderboard_rx(limit).await
+        state.db.get_leaderboard_rx(limit, country.as_deref()).await
     } else {
-        state.db.get_leaderboard(mode, limit).await
+        state
+            .db
+            .get_leaderboard(mode, limit, country.as_deref())
+            .await
     };
     match rows_result {
         Ok(rows) => {
@@ -403,6 +430,24 @@ pub async fn get_user(
             None
         }
     };
+    // Country rank uses the same eligibility rules as the global rank and
+    // is always null for Unranked players.
+    let country_rank = if global_rank.is_some() {
+        state
+            .db
+            .get_country_rank(user.id, mode, rx)
+            .await
+            .ok()
+            .flatten()
+    } else {
+        None
+    };
+    let grade_counts = state
+        .db
+        .get_grade_counts(user.id, mode, rx)
+        .await
+        .unwrap_or_default();
+    let has_banner = crate::assets::banner_path(&state, user.id).is_file();
     let top_scores: Vec<serde_json::Value> = state
         .db
         .get_user_top_scores_for_ruleset(user.id, mode, rx, 10)
@@ -426,6 +471,9 @@ pub async fn get_user(
         "rx": rx,
         "stats": stats,
         "global_rank": global_rank,
+        "country_rank": country_rank,
+        "grade_counts": grade_counts,
+        "has_banner": has_banner,
         "ranking_eligible": global_rank.is_some(),
         "online": state.user_tokens.contains_key(&(user.id as i32)),
         "top_scores": top_scores,
@@ -579,6 +627,7 @@ pub struct BeatmapSearchQuery {
     pub min_stars: Option<f64>,
     pub max_stars: Option<f64>,
     pub sort: Option<String>,
+    pub has_scores: Option<String>,
     pub limit: Option<i64>,
     pub offset: Option<i64>,
 }
@@ -648,6 +697,7 @@ pub async fn search_beatmaps(
             q.min_stars,
             q.max_stars,
             sort.as_deref(),
+            parse_rx_flag(q.has_scores.as_deref()),
             limit,
             offset,
         )
@@ -902,16 +952,33 @@ pub async fn beatmap_board(
             })
         })
         .collect::<Vec<_>>();
+    // Difficulty switcher data: cached difficulties of the same set only.
+    // Like the rest of this public endpoint, this never queries a mirror.
+    let difficulties = state
+        .db
+        .get_beatmap_difficulties(map.set_id)
+        .await
+        .unwrap_or_default();
     Json(serde_json::json!({
-        "beatmap": map, "mode": mode, "rx": rx, "scores": scores
+        "beatmap": map, "mode": mode, "rx": rx, "scores": scores,
+        "difficulties": difficulties
     }))
     .into_response()
 }
 
 pub const AVATAR_LIMIT: usize = 2 * 1024 * 1024;
-async fn avatar_bytes(req: axum::extract::Request) -> Result<axum::body::Bytes, Response> {
+pub const BANNER_LIMIT: usize = 4 * 1024 * 1024;
+
+/// Reads an uploaded image from a multipart field or a raw body, enforcing
+/// `limit` bytes either way.
+async fn image_bytes(
+    req: axum::extract::Request,
+    field_name: &'static str,
+    limit: usize,
+    too_large_msg: &'static str,
+) -> Result<axum::body::Bytes, Response> {
     use axum::extract::{FromRequest, Multipart};
-    let too_large = || json_error(StatusCode::PAYLOAD_TOO_LARGE, "Avatar exceeds 2 MiB");
+    let too_large = || json_error(StatusCode::PAYLOAD_TOO_LARGE, too_large_msg);
     if req
         .headers()
         .get(header::CONTENT_TYPE)
@@ -924,30 +991,52 @@ async fn avatar_bytes(req: axum::extract::Request) -> Result<axum::body::Bytes, 
         let invalid = |e: axum::extract::multipart::MultipartError| {
             json_error(e.status(), "Invalid or oversized multipart form")
         };
-        let mut avatar = None;
+        let mut image = None;
         while let Some(field) = form.next_field().await.map_err(invalid)? {
-            if field.name() == Some("avatar") {
+            if field.name() == Some(field_name) {
                 let bytes = field.bytes().await.map_err(invalid)?;
-                if bytes.len() > AVATAR_LIMIT {
+                if bytes.len() > limit {
                     return Err(too_large());
                 }
-                avatar = Some(bytes);
+                image = Some(bytes);
             }
         }
-        avatar.ok_or_else(|| json_error(StatusCode::BAD_REQUEST, "Missing avatar field"))
+        image.ok_or_else(|| {
+            json_error(
+                StatusCode::BAD_REQUEST,
+                format!("Missing {field_name} field"),
+            )
+        })
     } else {
-        axum::body::to_bytes(req.into_body(), AVATAR_LIMIT)
+        axum::body::to_bytes(req.into_body(), limit)
             .await
             .map_err(|_| too_large())
     }
 }
 
-pub async fn upload_avatar(State(state): State<AppState>, req: axum::extract::Request) -> Response {
+/// Shared avatar/banner upload: magic-byte check (PNG/JPEG/WebP only),
+/// bounded decode in `spawn_blocking`, center-crop + resize to
+/// `width`x`height`, encode as PNG, and store atomically (`.tmp` + rename)
+/// at an extensionless per-user path. The original upload is never stored.
+#[allow(clippy::too_many_arguments)]
+async fn upload_profile_image(
+    state: AppState,
+    req: axum::extract::Request,
+    field_name: &'static str,
+    limit: usize,
+    too_large_msg: &'static str,
+    width: u32,
+    height: u32,
+    path_for: fn(&AppState, i64) -> PathBuf,
+    url_prefix: &'static str,
+    url_key: &'static str,
+    save_error_msg: &'static str,
+) -> Response {
     let user = match require_auth_user(&state, req.headers()).await {
         Ok(u) => u,
         Err(r) => return r,
     };
-    let data = match avatar_bytes(req).await {
+    let data = match image_bytes(req, field_name, limit, too_large_msg).await {
         Ok(data) => data,
         Err(r) => return r,
     };
@@ -960,9 +1049,6 @@ pub async fn upload_avatar(State(state): State<AppState>, req: axum::extract::Re
     let Some(fmt) = crate::assets::avatar_format(&data) else {
         return invalid();
     };
-    // Normalize every accepted avatar to a center-cropped 256x256 PNG. PNG is
-    // supported by both the web UI and the osu!stable client, and it keeps
-    // transparency from PNG/WebP uploads. The original upload is never stored.
     let decoded = tokio::task::spawn_blocking(move || {
         let mut reader = image::ImageReader::with_format(std::io::Cursor::new(&data), fmt);
         let mut limits = image::Limits::default();
@@ -971,7 +1057,7 @@ pub async fn upload_avatar(State(state): State<AppState>, req: axum::extract::Re
         limits.max_image_height = Some(8192);
         reader.limits(limits);
         let image = reader.decode().ok()?;
-        let resized = image.resize_to_fill(256, 256, image::imageops::FilterType::Lanczos3);
+        let resized = image.resize_to_fill(width, height, image::imageops::FilterType::Lanczos3);
         let mut png = std::io::Cursor::new(Vec::new());
         resized.write_to(&mut png, image::ImageFormat::Png).ok()?;
         Some(png.into_inner())
@@ -981,7 +1067,7 @@ pub async fn upload_avatar(State(state): State<AppState>, req: axum::extract::Re
         return invalid();
     };
     // A single extensionless file per player makes format changes atomic too.
-    let path = crate::assets::avatar_path(&state, user.id);
+    let path = path_for(&state, user.id);
     let version = uuid::Uuid::new_v4();
     let tmp = path.with_extension(format!("{version}.tmp"));
     let save = async {
@@ -992,23 +1078,85 @@ pub async fn upload_avatar(State(state): State<AppState>, req: axum::extract::Re
     .await;
     if save.is_err() {
         let _ = tokio::fs::remove_file(tmp).await;
-        return json_error(StatusCode::INTERNAL_SERVER_ERROR, "Could not save avatar");
+        return json_error(StatusCode::INTERNAL_SERVER_ERROR, save_error_msg);
     }
-    Json(serde_json::json!({"ok":true,"avatar_url":format!("/a/{}?v={version}",user.id)}))
+    Json(serde_json::json!({"ok":true,url_key:format!("{url_prefix}/{}?v={version}",user.id)}))
         .into_response()
 }
 
-pub async fn reset_avatar(State(state): State<AppState>, headers: HeaderMap) -> Response {
+async fn reset_profile_image(
+    state: AppState,
+    headers: HeaderMap,
+    path_for: fn(&AppState, i64) -> PathBuf,
+    error_msg: &'static str,
+) -> Response {
     let user = match require_auth_user(&state, &headers).await {
         Ok(u) => u,
         Err(r) => return r,
     };
-    if let Err(e) = tokio::fs::remove_file(crate::assets::avatar_path(&state, user.id)).await {
+    if let Err(e) = tokio::fs::remove_file(path_for(&state, user.id)).await {
         if e.kind() != std::io::ErrorKind::NotFound {
-            return json_error(StatusCode::INTERNAL_SERVER_ERROR, "Could not reset avatar");
+            return json_error(StatusCode::INTERNAL_SERVER_ERROR, error_msg);
         }
     }
     Json(serde_json::json!({"ok":true})).into_response()
+}
+
+/// Avatars are normalized to a center-cropped 256x256 PNG, supported by both
+/// the web UI and the osu!stable client, keeping PNG/WebP transparency.
+pub async fn upload_avatar(State(state): State<AppState>, req: axum::extract::Request) -> Response {
+    upload_profile_image(
+        state,
+        req,
+        "avatar",
+        AVATAR_LIMIT,
+        "Avatar exceeds 2 MiB",
+        256,
+        256,
+        crate::assets::avatar_path,
+        "/a",
+        "avatar_url",
+        "Could not save avatar",
+    )
+    .await
+}
+
+pub async fn reset_avatar(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    reset_profile_image(
+        state,
+        headers,
+        crate::assets::avatar_path,
+        "Could not reset avatar",
+    )
+    .await
+}
+
+/// Profile banners are normalized to a center-cropped 1200x320 PNG.
+pub async fn upload_banner(State(state): State<AppState>, req: axum::extract::Request) -> Response {
+    upload_profile_image(
+        state,
+        req,
+        "banner",
+        BANNER_LIMIT,
+        "Banner exceeds 4 MiB",
+        1200,
+        320,
+        crate::assets::banner_path,
+        "/b",
+        "banner_url",
+        "Could not save banner",
+    )
+    .await
+}
+
+pub async fn reset_banner(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    reset_profile_image(
+        state,
+        headers,
+        crate::assets::banner_path,
+        "Could not reset banner",
+    )
+    .await
 }
 
 #[cfg(test)]

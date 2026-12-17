@@ -17,12 +17,19 @@ import time
 
 DB = "osu_aio.db"
 CONFIG = "config.toml"
-MEDIA = ("replays", "avatars")
+MEDIA = ("replays", "avatars", "banners")
+# Archives every snapshot must contain. `banners.tar.gz` is deliberately
+# optional so snapshot-v1 backups taken before profile banners existed
+# (replays + avatars only) still restore and prune exactly as before;
+# restoring one preserves the current banners directory.
+REQUIRED_MEDIA = ("replays", "avatars")
+OPTIONAL_ARCHIVES = {"banners.tar.gz"}
 SIDECARS = tuple(DB + suffix for suffix in ("-wal", "-shm", "-journal"))
 TARGETS = (DB, *SIDECARS, *MEDIA, CONFIG)
 FORMAT = "osu-rustmambo-snapshot-v1\n"
 MANIFEST = "SHA256SUMS"
-REQUIRED = {DB, "FORMAT", MANIFEST, *(name + ".tar.gz" for name in MEDIA)}
+REQUIRED = {DB, "FORMAT", MANIFEST, *(name + ".tar.gz" for name in REQUIRED_MEDIA)}
+ALLOWED = REQUIRED | {CONFIG} | OPTIONAL_ARCHIVES
 
 
 @contextlib.contextmanager
@@ -72,7 +79,7 @@ def checksums(folder):
 
 
 def pack(source, dest):
-    # Always write both archives. An empty directory is meaningful on restore.
+    # Always write every media archive. An empty directory is meaningful on restore.
     with tarfile.open(dest, "w:gz", dereference=True) as tar:
         if not source.exists():
             return
@@ -122,7 +129,7 @@ def prune(root):
         # Leave legacy snapshots, links and directories with unrelated contents alone.
         entries = list(path.iterdir())
         names = {p.name for p in entries}
-        if not REQUIRED <= names <= REQUIRED | {CONFIG}:
+        if not REQUIRED <= names <= ALLOWED:
             continue
         if any(p.is_symlink() or not p.is_file() for p in entries):
             continue
@@ -163,7 +170,7 @@ def prepare(source, stage):
             raise ValueError("Unknown snapshot format")
         if (source / MANIFEST).read_text() != checksums(source):
             raise ValueError("Snapshot checksum mismatch")
-        if not REQUIRED <= {p.name for p in source.iterdir()} <= REQUIRED | {CONFIG}:
+        if not REQUIRED <= {p.name for p in source.iterdir()} <= ALLOWED:
             raise ValueError("Unexpected snapshot contents")
     else:
         print("Legacy backup without checksums. Missing media will be preserved.", file=sys.stderr)

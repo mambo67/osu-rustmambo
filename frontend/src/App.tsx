@@ -49,33 +49,45 @@ interface InitialRoute {
   playerId: number | null;
   mode: number;
   rx: boolean;
+  country: string;
+}
+
+const POPULAR_COUNTRIES = [
+  "TH", "JP", "US", "KR", "CN", "TW", "ID", "PH", "MY", "SG",
+  "VN", "GB", "DE", "FR", "BR", "RU", "AU", "CA",
+];
+
+function parseCountryParam(raw: string | null): string {
+  const country = (raw ?? "").trim().toUpperCase();
+  return /^[A-Z]{2}$/.test(country) ? country : "";
 }
 
 function readInitialRoute(): InitialRoute {
   if (typeof window === "undefined") {
-    return { tab: "overview", playerId: null, mode: 0, rx: false };
+    return { tab: "overview", playerId: null, mode: 0, rx: false, country: "" };
   }
   const params = new URLSearchParams(window.location.search);
   const rawMode = Number(params.get("mode") ?? "0");
   const mode = Number.isInteger(rawMode) && rawMode >= 0 && rawMode <= 3 ? rawMode : 0;
   const rxParam = params.get("rx");
   const rx = mode === 0 && (rxParam === "1" || rxParam === "true");
+  const country = parseCountryParam(params.get("country"));
   const md5 = params.get("beatmap");
-  if (md5) return { tab: "beatmap", md5, mode, rx, playerId: null };
+  if (md5) return { tab: "beatmap", md5, mode, rx, playerId: null, country };
   const playerParam = params.get("player");
   if (playerParam) {
     const id = Number(playerParam);
     if (Number.isInteger(id) && id > 0) {
-      return { tab: "profile", playerId: id, mode, rx };
+      return { tab: "profile", playerId: id, mode, rx, country };
     }
   }
   if (params.get("view") === "connect") {
-    return { tab: "connect", playerId: null, mode, rx };
+    return { tab: "connect", playerId: null, mode, rx, country };
   }
   if (params.get("view") === "beatmaps") {
-    return { tab: "beatmaps", playerId: null, mode, rx };
+    return { tab: "beatmaps", playerId: null, mode, rx, country };
   }
-  return { tab: "overview", playerId: null, mode, rx };
+  return { tab: "overview", playerId: null, mode, rx, country };
 }
 
 function useProfileRequests() {
@@ -110,6 +122,7 @@ export default function App() {
   const [lastUpdated, setLastUpdated] = useState<string | null>(null);
   const [mode, setMode] = useState(initialRoute.mode);
   const [rx, setRx] = useState(initialRoute.rx);
+  const [leaderboardCountry, setLeaderboardCountry] = useState(initialRoute.country);
 
   const [leaderboard, setLeaderboard] = useState<LeaderboardRow[]>([]);
   const [online, setOnline] = useState<OnlinePlayer[]>([]);
@@ -170,6 +183,12 @@ export default function App() {
     url.searchParams.delete("view");
     url.searchParams.delete("mode");
     url.searchParams.delete("rx");
+    url.searchParams.delete("country");
+    if (tab !== "beatmaps") {
+      for (const key of ["q", "status", "min_stars", "max_stars", "sort", "has_scores", "offset"]) {
+        url.searchParams.delete(key);
+      }
+    }
     if (tab === "beatmap" || tab === "profile") {
       if (md5) url.searchParams.set("beatmap", md5);
       if (playerId) url.searchParams.set("player", String(playerId));
@@ -187,6 +206,9 @@ export default function App() {
         url.searchParams.set("mode", String(resolvedMode));
       } else if (targetRx) {
         url.searchParams.set("rx", "1");
+      }
+      if (leaderboardCountry) {
+        url.searchParams.set("country", leaderboardCountry);
       }
     }
     if (tab === "beatmap" && activeView === "beatmap") {
@@ -220,7 +242,12 @@ export default function App() {
   }, []);
 
   const refreshData = useCallback(
-    async (selectedMode: number, silent: boolean, selectedRx: boolean) => {
+    async (
+      selectedMode: number,
+      silent: boolean,
+      selectedRx: boolean,
+      selectedCountry = "",
+    ) => {
       const manualId = silent ? null : ++manualRefreshId.current;
       if (!silent) {
         setRefreshing(true);
@@ -230,6 +257,7 @@ export default function App() {
       try {
         const results = await loadDashboardResults(selectedMode, {
           rx: selectedMode === 0 && selectedRx,
+          country: selectedCountry || undefined,
         });
       if (requestId !== dashboardRequestId.current) return;
 
@@ -351,8 +379,8 @@ export default function App() {
   }
 
   useEffect(() => {
-    void refreshData(mode, false, rx);
-  }, [mode, rx, refreshData, refreshRevision]);
+    void refreshData(mode, false, rx, leaderboardCountry);
+  }, [mode, rx, leaderboardCountry, refreshData, refreshRevision]);
 
   useEffect(() => {
     if (activeView === "profile" && selectedPlayerId !== null) {
@@ -365,11 +393,11 @@ export default function App() {
   useEffect(() => {
     const id = window.setInterval(() => {
       if (document.visibilityState === "visible") {
-        refreshData(mode, true, rx);
+        refreshData(mode, true, rx, leaderboardCountry);
       }
     }, 30_000);
     return () => window.clearInterval(id);
-  }, [mode, rx, refreshData]);
+  }, [mode, rx, leaderboardCountry, refreshData]);
 
   useEffect(() => {
     const onPopState = () => {
@@ -382,6 +410,7 @@ export default function App() {
       if (r.tab === "overview") {
         setMode(r.mode);
         setRx(r.rx);
+        setLeaderboardCountry(r.country);
       }
     };
     window.addEventListener("popstate", onPopState);
@@ -796,6 +825,9 @@ export default function App() {
               mode={profileMode}
               rx={profileRx}
               onMode={(m, relax) => openMap(mapMd5, m, relax)}
+              onOpenDifficulty={(diffMd5, diffMode) =>
+                openMap(diffMd5, diffMode, diffMode === 0 && profileRx)
+              }
               onPlayer={id => openProfile(id, profileMode, profileRx)}
               onBack={() => window.history.state?.fromScore ? window.history.back() : closeProfile()}
             />
@@ -895,6 +927,60 @@ export default function App() {
                     anti-cheat verified.
                   </div>
                 )}
+
+                <div className="leaderboard-filter">
+                  <label>
+                    <span className="muted">Country</span>
+                    <select
+                      aria-label="Leaderboard country"
+                      value={leaderboardCountry}
+                      onChange={(e) => {
+                        const next = e.target.value;
+                        setLeaderboardCountry(next);
+                        if (typeof window !== "undefined") {
+                          const url = new URL(window.location.href);
+                          if (next) url.searchParams.set("country", next);
+                          else url.searchParams.delete("country");
+                          window.history.replaceState(window.history.state, "", url);
+                        }
+                      }}
+                    >
+                      <option value="">All Countries</option>
+                      {[
+                        ...new Set([
+                          ...POPULAR_COUNTRIES,
+                          ...leaderboard.map((row) => row.country?.toUpperCase()),
+                          leaderboardCountry,
+                        ]),
+                      ]
+                        .filter((code): code is string =>
+                          Boolean(code && /^[A-Z]{2}$/.test(code) && code !== "XX"),
+                        )
+                        .sort()
+                        .map((code) => (
+                          <option key={code} value={code}>
+                            {code}
+                          </option>
+                        ))}
+                    </select>
+                  </label>
+                  {leaderboardCountry && (
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      onClick={() => {
+                        setLeaderboardCountry("");
+                        if (typeof window !== "undefined") {
+                          const url = new URL(window.location.href);
+                          url.searchParams.delete("country");
+                          window.history.replaceState(window.history.state, "", url);
+                        }
+                      }}
+                    >
+                      Reset
+                    </button>
+                  )}
+                </div>
 
                 {loadingBoard ? (
                   <div className="skeleton-stack" aria-label="Loading leaderboard">

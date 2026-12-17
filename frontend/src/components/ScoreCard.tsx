@@ -1,5 +1,7 @@
+import { useState } from "react";
 import type { RecentScoreActivity, UserScoreEntry } from "../types";
 import {
+  beatmapCoverUrl,
   formatMods,
   formatScoreNumber,
   formatUtcTimestamp,
@@ -20,10 +22,28 @@ function isActivity(score: ScoreLike): score is RecentScoreActivity {
 
 export function ScoreCard({ score, onOpenPlayer, onOpenMap }: ScoreCardProps) {
   const modsLabel = formatMods(score.mods);
+  const [coverFailed, setCoverFailed] = useState(false);
+  const cover =
+    score.beatmap_set_id && score.beatmap_set_id > 0 && !coverFailed
+      ? beatmapCoverUrl(score.beatmap_set_id, "list")
+      : null;
 
   return (
     <article className="score-card">
       <div className="score-card-left">
+        {cover ? (
+          <img
+            className="score-cover"
+            src={cover}
+            alt=""
+            loading="lazy"
+            width={72}
+            height={40}
+            onError={() => setCoverFailed(true)}
+          />
+        ) : (
+          <span className="score-cover score-cover-fallback" aria-hidden="true" />
+        )}
         <GradeBadge grade={score.grade} />
         <div className="score-card-info">
           <button
