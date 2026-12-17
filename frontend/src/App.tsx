@@ -628,146 +628,143 @@ export default function App() {
   }
 
   return (
-    <div className="container">
-      <header className="topbar">
-        <div className="brand">
-          <button
-            type="button"
-            className="logo logo-btn"
-            onClick={() => {
-              closeProfile();
-            }}
-            title="Go to homepage"
-          >
-            osu!
-          </button>
-          <div>
-            <div className="brand-title-row">
-              <h1 style={{ margin: 0, fontSize: 22 }}>{stats?.server_name ?? "osu!RustMambo"}</h1>
-              <span
-                className={`health-pill ${
-                  serverOnline === null ? "pending" : serverOnline ? "online" : "offline"
-                }`}
-                title="Live HTTP API status (/api/health)"
-              >
-                <span className="health-dot" />
-                {serverOnline === null
-                  ? "Checking..."
-                  : serverOnline
-                    ? "Server Online"
-                    : "Server Offline"}
-              </span>
-            </div>
-            <div className="muted">
-              All-in-One Rust osu!stable Community Portal &bull; Replay Simulation &amp; rosu-pp
-            </div>
-          </div>
-        </div>
-
-        <PlayerSearch avatar={avatar} onSelect={id => openProfile(id, 0, false)} />
-        <nav className="nav-actions" aria-label="Primary navigation">
-          <button
-            type="button"
-            className={`btn ${activeView === "overview" ? "active" : ""}`}
-            onClick={() => {
-              closeProfile();
-            }}
-          >
-            Leaderboard
-          </button>
-          <button
-            type="button"
-            className={`btn ${activeView === "beatmaps" || activeView === "beatmap" ? "active" : ""}`}
-            onClick={() => {
-              setActiveView("beatmaps");
-              setSelectedPlayerId(null);
-              syncUrl("beatmaps", null);
-            }}
-          >
-            Beatmaps
-          </button>
-          <button
-            type="button"
-            className={`btn ${activeView === "connect" ? "active" : ""}`}
-            onClick={() => {
-              setActiveView("connect");
-              setSelectedPlayerId(null);
-              syncUrl("connect", null);
-            }}
-          >
-            How to Connect
-          </button>
-          {currentUser && (
+    <>
+      <header className="site-nav">
+        <div className="topbar">
+          <div className="brand">
             <button
               type="button"
-              className={`btn ${
-                activeView === "profile" && selectedPlayerId === currentUser.id ? "active" : ""
-              }`}
-              onClick={() => openProfile(currentUser.id, mode, rx)}
+              className="logo logo-btn"
+              onClick={() => {
+                closeProfile();
+              }}
+              title="Go to homepage"
             >
-              <img className="avatar-xs" src={avatar(currentUser.id)} alt="" />
-              {currentUser.username}
-              <RoleBadge role={currentUser.role} />
+              osu!
             </button>
-          )}
-          <button
-            type="button"
-            className="btn"
-            onClick={refreshView}
-            disabled={refreshing}
-          >
-            {refreshing ? "Refreshing..." : "Refresh"}
-          </button>
-          {currentUser && (
-            <button type="button" className="btn" onClick={handleLogout}>
-              Logout
+            <div>
+              <div className="brand-title-row">
+                <h1 className="brand-title">{stats?.server_name ?? "osu!RustMambo"}</h1>
+                <span
+                  className={`health-pill ${
+                    serverOnline === null ? "pending" : serverOnline ? "online" : "offline"
+                  }`}
+                  title="Live HTTP API status (/api/health)"
+                >
+                  <span className="health-dot" />
+                  {serverOnline === null
+                    ? "Checking..."
+                    : serverOnline
+                      ? "Online"
+                      : "Offline"}
+                </span>
+              </div>
+              <div className="muted brand-subtitle">
+                osu!stable Private Server &bull; Replay Simulation &amp; rosu-pp
+              </div>
+            </div>
+          </div>
+
+          <PlayerSearch avatar={avatar} onSelect={id => openProfile(id, 0, false)} />
+          <nav className="nav-actions" aria-label="Primary navigation">
+            <button
+              type="button"
+              className={`btn nav-btn ${activeView === "overview" ? "active" : ""}`}
+              onClick={() => {
+                closeProfile();
+              }}
+            >
+              Leaderboard
             </button>
-          )}
-        </nav>
+            <button
+              type="button"
+              className={`btn nav-btn ${activeView === "beatmaps" || activeView === "beatmap" ? "active" : ""}`}
+              onClick={() => {
+                setActiveView("beatmaps");
+                setSelectedPlayerId(null);
+                syncUrl("beatmaps", null);
+              }}
+            >
+              Beatmaps
+            </button>
+            <button
+              type="button"
+              className={`btn nav-btn ${activeView === "connect" ? "active" : ""}`}
+              onClick={() => {
+                setActiveView("connect");
+                setSelectedPlayerId(null);
+                syncUrl("connect", null);
+              }}
+            >
+              How to Connect
+            </button>
+            {currentUser && (
+              <button
+                type="button"
+                className={`btn nav-btn ${
+                  activeView === "profile" && selectedPlayerId === currentUser.id ? "active" : ""
+                }`}
+                onClick={() => openProfile(currentUser.id, mode, rx)}
+              >
+                <img className="avatar-xs" src={avatar(currentUser.id)} alt="" />
+                {currentUser.username}
+                <RoleBadge role={currentUser.role} />
+              </button>
+            )}
+            <button
+              type="button"
+              className="btn nav-btn"
+              onClick={refreshView}
+              disabled={refreshing}
+            >
+              {refreshing ? "Refreshing..." : "Refresh"}
+            </button>
+            {currentUser && (
+              <button type="button" className="btn nav-btn" onClick={handleLogout}>
+                Logout
+              </button>
+            )}
+          </nav>
+        </div>
       </header>
 
-      <section className="status-section" aria-label="Server status overview">
-        <div className="grid-stats">
-          <div className="card stat-card">
-            <div className="muted">Server Status</div>
-            <div className="stat-value stat-status">
-              <span
+      <div className="container">
+        <section className="status-section" aria-label="Server status overview">
+          <div className="server-strip">
+            <div className="strip-item">
+              <span className="strip-label">Server</span>
+              <strong
                 className={`status-indicator ${
                   serverOnline === null ? "pending" : serverOnline ? "online" : "offline"
                 }`}
               >
                 {serverOnline === null ? "..." : serverOnline ? "Online" : "Offline"}
+              </strong>
+              <span className="strip-sub muted">
+                {lastUpdated ? `Updated ${lastUpdated}` : "30s poll"}
               </span>
             </div>
-            <div className="stat-sub muted">
-              {lastUpdated ? `Updated ${lastUpdated}` : "Polling every 30s"}
+            <div className="strip-item">
+              <span className="strip-label">Online</span>
+              <strong className="num">{stats ? formatScoreNumber(stats.online_users) : "--"}</strong>
+              <span className="strip-sub muted">Bancho</span>
+            </div>
+            <div className="strip-item">
+              <span className="strip-label">Players</span>
+              <strong className="num">{stats ? formatScoreNumber(stats.registered_users) : "--"}</strong>
+              <span className="strip-sub muted">Registered</span>
+            </div>
+            <div className="strip-item">
+              <span className="strip-label">Scores</span>
+              <strong className="num">{stats ? formatScoreNumber(stats.total_scores) : "--"}</strong>
+              <span className="strip-sub muted">Submitted</span>
+            </div>
+            <div className="strip-item">
+              <span className="strip-label">Beatmaps</span>
+              <strong className="num">{stats ? formatScoreNumber(stats.total_beatmaps) : "--"}</strong>
+              <span className="strip-sub muted">Cached</span>
             </div>
           </div>
-          <div className="card stat-card">
-            <div className="muted">Online Players</div>
-            <div className="stat-value">{stats ? formatScoreNumber(stats.online_users) : "--"}</div>
-            <div className="stat-sub muted">Active on Bancho</div>
-          </div>
-          <div className="card stat-card">
-            <div className="muted">Registered Users</div>
-            <div className="stat-value">
-              {stats ? formatScoreNumber(stats.registered_users) : "--"}
-            </div>
-            <div className="stat-sub muted">Verified accounts</div>
-          </div>
-          <div className="card stat-card">
-            <div className="muted">Submitted Scores</div>
-            <div className="stat-value">{stats ? formatScoreNumber(stats.total_scores) : "--"}</div>
-            <div className="stat-sub muted">All recorded plays</div>
-          </div>
-          <div className="card stat-card">
-            <div className="muted">Cached Beatmaps</div>
-            <div className="stat-value">
-              {stats ? formatScoreNumber(stats.total_beatmaps) : "--"}
-            </div>
-            <div className="stat-sub muted">Mirrored .osu files</div>
-          </div>
-        </div>
 
         {boardError && (
           <div className="msg err error-banner" role="alert">
@@ -857,7 +854,7 @@ export default function App() {
                         role="tab"
                         aria-selected={isSelected}
                         key={t.key}
-                        className={`btn ${isSelected ? "active" : ""}`}
+                        className={`btn ${isSelected ? "active" : ""} ${t.isRelax ? "tab-rx" : ""}`}
                         onClick={() => {
                           if (isSelected) return;
                           // Invalidate the previous request before React runs the next effect.
@@ -936,10 +933,12 @@ export default function App() {
                               row.rank,
                               row.ranking_eligible,
                             );
+                            const rankClass =
+                              eligible && row.rank && row.rank <= 3 ? `rank-${row.rank}` : "";
                             return (
                               <tr key={row.user_id} className={eligible ? "" : "row-unranked"}>
                                 <td>
-                                  <span className={eligible ? "rank-num" : "unranked-pill"}>
+                                  <span className={eligible ? `rank-num ${rankClass}` : "unranked-pill"}>
                                     {formatLeaderboardRank(
                                       row.rank,
                                       row.ranked_score,
@@ -968,12 +967,12 @@ export default function App() {
                                     <RoleBadge role={row.role} />
                                   </div>
                                 </td>
-                                <td>
+                                <td className="num">
                                   {eligible
                                     ? `${row.pp.toFixed(row.pp < 10 ? 2 : 0)}pp`
                                     : "--"}
                                 </td>
-                                <td>
+                                <td className="num">
                                   {formatEligibleAccuracy(
                                     row.accuracy,
                                     row.ranked_score,
@@ -982,10 +981,10 @@ export default function App() {
                                     row.ranking_eligible,
                                   )}
                                 </td>
-                                <td className="hide-mobile">
+                                <td className="hide-mobile num">
                                   {eligible ? formatScoreNumber(row.ranked_score) : "--"}
                                 </td>
-                                <td>{formatScoreNumber(row.playcount)}</td>
+                                <td className="num">{formatScoreNumber(row.playcount)}</td>
                               </tr>
                             );
                           })
@@ -1177,5 +1176,6 @@ export default function App() {
         </aside>
       </div>
     </div>
+    </>
   );
 }

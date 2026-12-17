@@ -1,7 +1,12 @@
 import { useEffect, useState } from "react";
 import { searchBeatmaps } from "../api";
 import type { BeatmapSearchItem, BeatmapSearchSort } from "../types";
-import { formatScoreNumber } from "../utils";
+import {
+  beatmapCoverUrl,
+  beatmapStatusClass,
+  formatScoreNumber,
+  starRatingClass,
+} from "../utils";
 
 interface Props {
   onOpenMap: (md5: string, mode: number) => void;
@@ -219,29 +224,47 @@ export function BeatmapBrowser({ onOpenMap, refreshRevision }: Props) {
         </div>
       ) : (
         <div className="beatmap-list">
-          {items.map(map => (
-            <button
-              key={map.md5}
-              type="button"
-              className="beatmap-card"
-              onClick={() => onOpenMap(map.md5, map.mode)}
-            >
-              <span className="beatmap-card-main">
-                <strong>{map.artist} - {map.title} [{map.version}]</strong>
-                <span className="muted">Mapped by {map.creator}</span>
-              </span>
-              <span className="beatmap-card-meta">
-                <span className="map-status">{STATUS_LABELS[map.status] ?? "Unranked"}</span>
-                <span>{MODE_LABELS[map.mode] ?? `Mode ${map.mode}`}</span>
-                <span>★ {map.stars.toFixed(2)}</span>
-                <span>{Math.round(map.bpm)} BPM</span>
-                <span>{formatScoreNumber(map.max_combo)}× max combo</span>
-                <span>
-                  {formatScoreNumber(map.score_count)} score{map.score_count === 1 ? "" : "s"} on this server
+          {items.map(map => {
+            const cover = beatmapCoverUrl(map.set_id, "card");
+            return (
+              <button
+                key={map.md5}
+                type="button"
+                className="beatmap-card"
+                style={
+                  cover
+                    ? {
+                        backgroundImage: `linear-gradient(90deg, rgba(24, 27, 31, 0.94) 0%, rgba(24, 27, 31, 0.86) 55%, rgba(24, 27, 31, 0.72) 100%), url("${cover}")`,
+                      }
+                    : undefined
+                }
+                onClick={() => onOpenMap(map.md5, map.mode)}
+              >
+                <span className="beatmap-card-main">
+                  <span className="beatmap-card-title-row">
+                    <span className={`map-status ${beatmapStatusClass(map.status)}`}>
+                      {STATUS_LABELS[map.status] ?? "Unranked"}
+                    </span>
+                    <span className={`star-pill ${starRatingClass(map.stars)}`}>
+                      ★ {map.stars.toFixed(2)}
+                    </span>
+                    <span className="beatmap-mode-tag">
+                      {MODE_LABELS[map.mode] ?? `Mode ${map.mode}`}
+                    </span>
+                  </span>
+                  <strong>{map.artist} - {map.title} [{map.version}]</strong>
+                  <span className="muted">Mapped by {map.creator}</span>
                 </span>
-              </span>
-            </button>
-          ))}
+                <span className="beatmap-card-meta">
+                  <span>{Math.round(map.bpm)} BPM</span>
+                  <span>{formatScoreNumber(map.max_combo)}× max combo</span>
+                  <span className="beatmap-score-count">
+                    {formatScoreNumber(map.score_count)} score{map.score_count === 1 ? "" : "s"} on this server
+                  </span>
+                </span>
+              </button>
+            );
+          })}
         </div>
       )}
 

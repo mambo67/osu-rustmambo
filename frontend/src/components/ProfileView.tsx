@@ -98,36 +98,38 @@ export function ProfileView({
 
   return (
     <section className="card profile-panel">
-      <div className="profile-header">
-        <div className="profile-identity">
-          <img
-            className="avatar-lg"
-            src={avatar(profile.user.id)}
-            alt={`${profile.user.username} avatar`}
-            width={68}
-            height={68}
-          />
-          <div>
-            <div className="profile-title-row">
-              <CountryChip code={profile.user.country} />
-              <h2 className="profile-username">{profile.user.username}</h2>
-              <RoleBadge role={profile.user.role} />
-              <span className={`presence-pill ${profile.online ? "online" : "offline"}`}>
-                {profile.online ? "Online on Bancho" : "Offline"}
-              </span>
+      <div className="profile-hero">
+        <div className="profile-header">
+          <div className="profile-identity">
+            <img
+              className="avatar-lg"
+              src={avatar(profile.user.id)}
+              alt={`${profile.user.username} avatar`}
+              width={68}
+              height={68}
+            />
+            <div>
+              <div className="profile-title-row">
+                <CountryChip code={profile.user.country} />
+                <h2 className="profile-username">{profile.user.username}</h2>
+                <RoleBadge role={profile.user.role} />
+                <span className={`presence-pill ${profile.online ? "online" : "offline"}`}>
+                  {profile.online ? "Online on Bancho" : "Offline"}
+                </span>
+              </div>
+              <div className="muted">
+                Member since {formatUtcTimestamp(profile.user.created_at)}
+              </div>
+              {ownerToken && (
+                <AvatarControls key={profile.user.id} id={profile.user.id} token={ownerToken} onAvatar={onAvatar} />
+              )}
             </div>
-            <div className="muted">
-              Member since {formatUtcTimestamp(profile.user.created_at)}
-            </div>
-            {ownerToken && (
-              <AvatarControls key={profile.user.id} id={profile.user.id} token={ownerToken} onAvatar={onAvatar} />
-            )}
           </div>
-        </div>
 
-        <button type="button" className="btn" onClick={onClose}>
-          Back to Leaderboard
-        </button>
+          <button type="button" className="btn" onClick={onClose}>
+            Back to Leaderboard
+          </button>
+        </div>
       </div>
 
       <div

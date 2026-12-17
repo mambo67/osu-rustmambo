@@ -289,3 +289,36 @@ export function gradeTone(grade: string): string {
       return "d";
   }
 }
+
+export function beatmapCoverUrl(
+  setId: number,
+  variant: "card" | "cover" = "card",
+): string | null {
+  if (!Number.isFinite(setId) || setId <= 0) return null;
+  return `https://assets.ppy.sh/beatmaps/${Math.trunc(setId)}/covers/${variant}.jpg`;
+}
+
+export function beatmapStatusClass(status: number): string {
+  switch (status) {
+    case 2:
+      return "status-ranked";
+    case 3:
+      return "status-approved";
+    case 4:
+      return "status-qualified";
+    case 5:
+      return "status-loved";
+    default:
+      return "status-pending";
+  }
+}
+
+export function starRatingClass(stars: number): string {
+  if (!Number.isFinite(stars) || stars < 2.0) return "star-easy";
+  if (stars < 2.7) return "star-normal";
+  if (stars < 4.0) return "star-hard";
+  if (stars < 5.3) return "star-insane";
+  if (stars < 6.5) return "star-expert";
+  if (stars < 8.0) return "star-expert-plus";
+  return "star-ultra";
+}
