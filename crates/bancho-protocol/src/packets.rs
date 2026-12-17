@@ -11,6 +11,10 @@ pub enum ClientPacketId {
     Logout = 2,
     RequestStatusUpdate = 3,
     Pong = 4,
+    StartSpectating = 16,
+    StopSpectating = 17,
+    SpectateFrames = 18,
+    CantSpectate = 21,
     SendPrivateMessage = 25,
     ChannelJoin = 63,
     ChannelPart = 78,
@@ -30,6 +34,10 @@ impl ClientPacketId {
             2 => Some(Self::Logout),
             3 => Some(Self::RequestStatusUpdate),
             4 => Some(Self::Pong),
+            16 => Some(Self::StartSpectating),
+            17 => Some(Self::StopSpectating),
+            18 => Some(Self::SpectateFrames),
+            21 => Some(Self::CantSpectate),
             25 => Some(Self::SendPrivateMessage),
             63 => Some(Self::ChannelJoin),
             73 => Some(Self::FriendAdd),
@@ -53,6 +61,12 @@ pub enum ServerPacketId {
     Pong = 8,
     UserStats = 11,
     UserLogout = 12,
+    SpectatorJoined = 13,
+    SpectatorLeft = 14,
+    SpectateFrames = 15,
+    SpectatorCantSpectate = 22,
+    FellowSpectatorJoined = 42,
+    FellowSpectatorLeft = 43,
     Notification = 24,
     ChannelJoinSuccess = 64,
     ChannelInfo = 65,
@@ -153,6 +167,9 @@ pub struct UserStatsData {
     pub pp: u16,
 }
 
+/// Maximum accepted `SpectateFrames` payload size (64 KiB, anti-DoS).
+pub const MAX_SPECTATE_FRAMES_BYTES: usize = 64 * 1024;
+
 /// Decoded client packet sent during Bancho polling.
 #[derive(Debug, Clone)]
 pub enum ClientPacket {
@@ -163,6 +180,10 @@ pub enum ClientPacket {
     RequestStatusUpdate,
     Pong,
     ChannelJoin(String),
+    StartSpectating(i32),
+    StopSpectating,
+    SpectateFrames(Vec<u8>),
+    CantSpectate,
     FriendAdd(i32),
     FriendRemove(i32),
     ChannelPart(String),
@@ -229,6 +250,21 @@ fn decode_single_packet(id: u16, payload: &[u8]) -> Result<ClientPacket, Protoco
         Some(ClientPacketId::RequestStatusUpdate) => Ok(ClientPacket::RequestStatusUpdate),
         Some(ClientPacketId::Pong) => Ok(ClientPacket::Pong),
         Some(ClientPacketId::ChannelJoin) => Ok(ClientPacket::ChannelJoin(r.read_string()?)),
+        Some(ClientPacketId::StartSpectating) => Ok(ClientPacket::StartSpectating(r.read_i32()?)),
+        Some(ClientPacketId::StopSpectating) => Ok(ClientPacket::StopSpectating),
+        Some(ClientPacketId::SpectateFrames) => {
+            // Cap spectator frames at 64 KiB; oversized payloads are ignored
+            // (decoded as Unknown) instead of being forwarded.
+            if payload.len() > MAX_SPECTATE_FRAMES_BYTES {
+                Ok(ClientPacket::Unknown {
+                    id,
+                    len: payload.len(),
+                })
+            } else {
+                Ok(ClientPacket::SpectateFrames(payload.to_vec()))
+            }
+        }
+        Some(ClientPacketId::CantSpectate) => Ok(ClientPacket::CantSpectate),
         Some(ClientPacketId::FriendAdd) => Ok(ClientPacket::FriendAdd(r.read_i32()?)),
         Some(ClientPacketId::FriendRemove) => Ok(ClientPacket::FriendRemove(r.read_i32()?)),
         Some(ClientPacketId::ChannelPart) => Ok(ClientPacket::ChannelPart(r.read_string()?)),
@@ -353,6 +389,42 @@ impl PacketWriter {
     pub fn write_pong(&mut self) {
         self.write_packet(ServerPacketId::Pong, &[]);
     }
+
+    fn write_i32_packet(&mut self, id: ServerPacketId, value: i32) {
+        let mut p = BytesMut::with_capacity(4);
+        Self::put_i32(&mut p, value);
+        self.write_packet(id, &p);
+    }
+
+    pub fn write_spectator_joined(&mut self, user_id: i32) {
+        self.write_i32_packet(ServerPacketId::SpectatorJoined, user_id);
+    }
+
+    pub fn write_spectator_left(&mut self, user_id: i32) {
+        self.write_i32_packet(ServerPacketId::SpectatorLeft, user_id);
+    }
+
+    pub fn write_spectate_frames(&mut self, raw: &[u8]) {
+        self.write_packet(ServerPacketId::SpectateFrames, raw);
+    }
+
+    pub fn write_spectator_cant_spectate(&mut self, user_id: i32) {
+        self.write_i32_packet(ServerPacketId::SpectatorCantSpectate, user_id);
+    }
+
+    pub fn write_fellow_spectator_joined(&mut self, user_id: i32) {
+        self.write_i32_packet(ServerPacketId::FellowSpectatorJoined, user_id);
+    }
+
+    pub fn write_fellow_spectator_left(&mut self, user_id: i32) {
+        self.write_i32_packet(ServerPacketId::FellowSpectatorLeft, user_id);
+    }
+
+    pub fn write_channel_kick(&mut self, name: &str) {
+        let mut p = BytesMut::with_capacity(name.len() + 4);
+        Self::put_string(&mut p, name);
+        self.write_packet(ServerPacketId::ChannelKick, &p);
+    }
 }
 
 #[cfg(test)]
@@ -396,6 +468,61 @@ mod tests {
         let packets = decode_client_packets(&raw).unwrap();
         assert!(matches!(packets[0], ClientPacket::FriendAdd(42)));
         assert!(matches!(packets[1], ClientPacket::FriendRemove(7)));
+    }
+
+    #[test]
+    fn spectator_packets_encode_decode() {
+        fn framed(id: u16, payload: &[u8]) -> Vec<u8> {
+            let mut bytes = Vec::new();
+            bytes.extend_from_slice(&id.to_le_bytes());
+            bytes.push(0);
+            bytes.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            bytes.extend_from_slice(payload);
+            bytes
+        }
+        let mut raw = framed(
+            ClientPacketId::StartSpectating as u16,
+            &42_i32.to_le_bytes(),
+        );
+        raw.extend_from_slice(&framed(ClientPacketId::StopSpectating as u16, &[]));
+        raw.extend_from_slice(&framed(ClientPacketId::SpectateFrames as u16, &[1, 2, 3]));
+        raw.extend_from_slice(&framed(ClientPacketId::CantSpectate as u16, &[]));
+        let big = vec![0_u8; MAX_SPECTATE_FRAMES_BYTES + 1];
+        raw.extend_from_slice(&framed(ClientPacketId::SpectateFrames as u16, &big));
+        let packets = decode_client_packets(&raw).unwrap();
+        assert!(matches!(packets[0], ClientPacket::StartSpectating(42)));
+        assert!(matches!(packets[1], ClientPacket::StopSpectating));
+        assert!(matches!(&packets[2], ClientPacket::SpectateFrames(f) if f == &[1, 2, 3]));
+        assert!(matches!(packets[3], ClientPacket::CantSpectate));
+        assert!(matches!(packets[4], ClientPacket::Unknown { id: 18, .. }));
+
+        let mut w = PacketWriter::new();
+        w.write_spectator_joined(7);
+        w.write_spectator_left(7);
+        w.write_spectate_frames(&[9, 8]);
+        w.write_spectator_cant_spectate(7);
+        w.write_fellow_spectator_joined(8);
+        w.write_fellow_spectator_left(8);
+        w.write_channel_kick("#spectator");
+        let bytes = w.finish();
+        let mut reader = PacketReader::new(&bytes);
+        let mut seen = Vec::new();
+        while reader.remaining() >= 7 {
+            let id = reader.read_u16().unwrap();
+            assert_eq!(reader.read_u8().unwrap(), 0);
+            let len = reader.read_u32().unwrap() as usize;
+            let payload = reader.read_bytes(len).unwrap();
+            seen.push((id, payload));
+        }
+        assert_eq!(
+            seen.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            vec![13, 14, 15, 22, 42, 43, 66]
+        );
+        assert_eq!(seen[0].1, 7_i32.to_le_bytes());
+        assert_eq!(seen[2].1, vec![9, 8]);
+        assert_eq!(seen[4].1, 8_i32.to_le_bytes());
+        let mut pr = PacketReader::new(&seen[6].1);
+        assert_eq!(pr.read_string().unwrap(), "#spectator");
     }
 
     #[test]

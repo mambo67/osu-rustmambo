@@ -57,6 +57,7 @@ export interface LeaderboardRow {
   playcount: number;
   ranked_score: number;
   total_score: number;
+  clan_tag?: string | null;
 }
 
 export interface OnlinePlayer {
@@ -108,6 +109,42 @@ export interface RecentScoreActivity {
   ranking_eligible: boolean;
   has_replay: boolean;
   created_at: string;
+  clan_tag?: string | null;
+}
+
+export interface MedalEntry {
+  id: string;
+  name: string;
+  description: string;
+  category: string;
+  unlocked_at: string;
+}
+
+export interface ClanSummary {
+  id: number;
+  name: string;
+  tag: string;
+  description: string;
+  owner_id: number;
+  owner_username: string;
+  member_count: number;
+  total_pp: number;
+  created_at: string;
+}
+
+export interface ClanMember {
+  user_id: number;
+  username: string;
+  country: string;
+  role: RoleName;
+  clan_role: string;
+  pp: number;
+  online: boolean;
+  joined_at: string;
+}
+
+export interface ClanDetail extends ClanSummary {
+  members: ClanMember[];
 }
 
 export interface GradeCounts {
@@ -136,6 +173,8 @@ export interface UserProfile {
   grade_counts?: GradeCounts;
   has_banner?: boolean;
   rank_history?: RankHistoryPoint[];
+  medals?: MedalEntry[];
+  clan?: { id: number; tag: string; name: string } | null;
   ranking_eligible?: boolean;
   online: boolean;
   stats: {

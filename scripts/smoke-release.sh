@@ -200,6 +200,21 @@ STATUS="$(curl -sS -o "$WORK/score-not-found.json" -w '%{http_code}' "http://127
 jq -e '.error' "$WORK/score-not-found.json" >/dev/null \
   || fail "missing score detail did not return a JSON error body"
 
+STATUS="$(curl -sS -o "$WORK/clans.json" -w '%{http_code}' "http://127.0.0.1:$PORT/api/clans")"
+[ "$STATUS" = "200" ] || fail "clan list returned HTTP $STATUS instead of 200"
+jq -e 'type == "array"' "$WORK/clans.json" >/dev/null \
+  || fail "clan list did not return a JSON array"
+
+STATUS="$(curl -sS -X POST -H 'Content-Type: application/json' -d '{"name":"Smoke","tag":"SMK"}' -o "$WORK/clan-unauthorized.json" -w '%{http_code}' "http://127.0.0.1:$PORT/api/clans")"
+[ "$STATUS" = "401" ] || fail "clan creation without a token returned HTTP $STATUS instead of 401"
+jq -e '.error' "$WORK/clan-unauthorized.json" >/dev/null \
+  || fail "unauthorized clan creation did not return a JSON error body"
+
+STATUS="$(curl -sS -o "$WORK/clan-not-found.json" -w '%{http_code}' "http://127.0.0.1:$PORT/api/clans/999999")"
+[ "$STATUS" = "404" ] || fail "missing clan returned HTTP $STATUS instead of 404"
+jq -e '.error' "$WORK/clan-not-found.json" >/dev/null \
+  || fail "missing clan did not return a JSON error body"
+
 STATUS="$(curl -sS -o "$WORK/friends-unauthorized.json" -w '%{http_code}' "http://127.0.0.1:$PORT/api/users/me/friends")"
 [ "$STATUS" = "401" ] || fail "friends list without a token returned HTTP $STATUS instead of 401"
 jq -e '.error' "$WORK/friends-unauthorized.json" >/dev/null \

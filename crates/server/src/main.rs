@@ -185,6 +185,10 @@ fn build_router(state: AppState) -> Router {
             "/users/{id}/friend",
             post(api::add_friend).delete(api::remove_friend),
         )
+        .route("/clans", get(api::list_clans).post(api::create_clan))
+        .route("/clans/leave", post(api::leave_clan))
+        .route("/clans/{id}", get(api::get_clan).delete(api::delete_clan))
+        .route("/clans/{id}/join", post(api::join_clan))
         .route("/users/{id}", get(api::get_user))
         .route("/auth/register", post(api::register))
         .route("/auth/login", post(api::login))

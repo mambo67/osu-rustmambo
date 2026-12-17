@@ -3,21 +3,24 @@
 pub mod auth;
 pub mod config;
 pub mod db;
+pub mod medals;
 pub mod models;
 pub mod pp;
 pub mod replay;
 pub mod rijndael256;
 
-pub use config::ServerConfig;
-pub use db::Database;
+pub use config::{is_valid_discord_webhook_url, ServerConfig};
+pub use db::{Database, StandingsScope};
+pub use medals::{evaluate_medals, medal_by_id, MedalEntry, MedalScoreInput, MEDAL_CATALOG};
 pub use models::{
     is_admin_or_owner, is_owner, is_relax_mod, is_score_ranking_eligible,
     is_score_rx_ranking_eligible, privileges_for_role, role_from_privileges, BeatmapDifficulty,
-    BeatmapRecord, BeatmapScoreEntry, BeatmapSearchRow, ChannelRecord, FriendEntry, GradeCounts,
-    LeaderboardEntry, NewScoreInput, RankHistoryPoint, RecentScoreActivity, ReplayScoreMetadata,
-    ScoreDetail, ScoreSubmissionOutcome, ServerOverviewStats, UserRecord, UserScoreEntry,
-    UserStatsRecord, MOD_RELAX, PRIV_ADMIN, PRIV_BAT, PRIV_DEVELOPER, PRIV_FULL_OWNER, PRIV_MOD,
-    PRIV_OWNER, PRIV_PLAYER, PRIV_SUPPORTER, UNRANKED_MODS_MASK, UNRANKED_RX_MODS_MASK,
+    BeatmapRecord, BeatmapScoreEntry, BeatmapSearchRow, ChannelRecord, ClanMemberEntry,
+    ClanSummary, FriendEntry, GradeCounts, LeaderboardEntry, NewScoreInput, RankHistoryPoint,
+    RecentScoreActivity, ReplayScoreMetadata, ScoreDetail, ScoreSubmissionOutcome,
+    ServerOverviewStats, UserRecord, UserScoreEntry, UserStatsRecord, MOD_RELAX, PRIV_ADMIN,
+    PRIV_BAT, PRIV_DEVELOPER, PRIV_FULL_OWNER, PRIV_MOD, PRIV_OWNER, PRIV_PLAYER, PRIV_SUPPORTER,
+    UNRANKED_MODS_MASK, UNRANKED_RX_MODS_MASK,
 };
 pub use pp::{
     calculate_pp_breakdown, calculate_pp_from_file, format_mods, parse_mods_str, PpBreakdown,

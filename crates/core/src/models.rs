@@ -207,6 +207,8 @@ pub struct LeaderboardEntry {
     pub playcount: i64,
     pub ranked_score: i64,
     pub total_score: i64,
+    #[sqlx(default)]
+    pub clan_tag: Option<String>,
 }
 
 /// Cached beatmap metadata stored in SQLite.
@@ -338,6 +340,34 @@ pub struct RecentScoreActivity {
     pub verification_status: String,
     pub ranking_eligible: bool,
     pub created_at: String,
+    #[sqlx(default)]
+    pub clan_tag: Option<String>,
+}
+
+/// Public clan summary shown in clan leaderboards and on profiles.
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct ClanSummary {
+    pub id: i64,
+    pub name: String,
+    pub tag: String,
+    pub description: String,
+    pub owner_id: i64,
+    pub owner_username: String,
+    pub member_count: i64,
+    pub total_pp: f64,
+    pub created_at: String,
+}
+
+/// Public clan member row (never includes email).
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct ClanMemberEntry {
+    pub user_id: i64,
+    pub username: String,
+    pub country: String,
+    pub privileges: i64,
+    pub clan_role: String,
+    pub pp: f64,
+    pub joined_at: String,
 }
 
 /// Public score metadata used to package raw LZMA replay frames as a `.osr` file download.

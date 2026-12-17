@@ -22,3 +22,13 @@ auto_owner_first_user = false
 # Built-in BanchoBot identity
 bot_id = 1
 bot_name = "BanchoBot"
+
+# Optional Discord score feed: post new map #1 scores (and new PBs at or
+# above score_webhook_min_pp when > 0) as Discord embeds. The webhook URL
+# itself is read from a separate file so the secret never lives in
+# config.toml — create it with permission 600, e.g.:
+#   install -m 600 /dev/null score-webhook-url.txt  # then paste the URL
+# Only https://discord.com/api/webhooks/... (or discordapp.com) URLs are
+# accepted; anything else is skipped without logging the URL.
+# score_webhook_url_file = "score-webhook-url.txt"
+# score_webhook_min_pp = 200.0

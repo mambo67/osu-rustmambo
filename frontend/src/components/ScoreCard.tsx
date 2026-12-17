@@ -6,7 +6,7 @@ import {
   formatScoreNumber,
   formatUtcTimestamp,
 } from "../utils";
-import { CountryChip, GradeBadge, VerificationBadge } from "./Badges";
+import { ClanTag, CountryChip, GradeBadge, VerificationBadge } from "./Badges";
 import { ScoreDetailModal } from "./ScoreDetailModal";
 
 type ScoreLike = UserScoreEntry | RecentScoreActivity;
@@ -60,6 +60,7 @@ export function ScoreCard({ score, onOpenPlayer, onOpenMap }: ScoreCardProps) {
             {isActivity(score) && (
               <span className="score-player-inline">
                 <CountryChip code={score.country} />
+                <ClanTag tag={score.clan_tag} />
                 {onOpenPlayer ? (
                   <button
                     type="button"
