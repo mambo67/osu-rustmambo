@@ -1635,3 +1635,69 @@ pub async fn delete_clan(
         Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
 }
+
+/// `GET /api/multiplayer` — live multiplayer rooms (public; the room
+/// password is never returned, only `has_password`).
+pub async fn list_multiplayer_rooms(State(state): State<AppState>) -> Response {
+    let identity: std::collections::HashMap<i32, (String, String)> = state
+        .sessions
+        .iter()
+        .map(|s| (s.user_id, (s.username.clone(), s.country.clone())))
+        .collect();
+    let rooms: Vec<serde_json::Value> = state
+        .mp_list()
+        .into_iter()
+        .map(|data| {
+            let slots: Vec<serde_json::Value> = (0..16)
+                .map(|slot| {
+                    let status = data.slots_status[slot];
+                    let user_id = data.slots_user_id[slot];
+                    let has_user = status & bancho_protocol::SLOT_HAS_USER_MASK != 0 && user_id > 0;
+                    let (username, country) = if has_user {
+                        identity
+                            .get(&user_id)
+                            .cloned()
+                            .unwrap_or_else(|| (String::new(), "XX".to_string()))
+                    } else {
+                        (String::new(), "XX".to_string())
+                    };
+                    serde_json::json!({
+                        "slot": slot,
+                        "status": status,
+                        "team": data.slots_team[slot],
+                        "user_id": if has_user { Some(user_id) } else { None },
+                        "username": if has_user { Some(username) } else { None },
+                        "country": if has_user { Some(country) } else { None },
+                        "mods": data.slot_mods[slot],
+                    })
+                })
+                .collect();
+            let player_count = crate::multiplayer::members_of(&data).len();
+            let open_slots = data
+                .slots_status
+                .iter()
+                .filter(|&&s| s == bancho_protocol::SLOT_OPEN)
+                .count();
+            serde_json::json!({
+                "id": data.match_id,
+                "name": data.name,
+                "in_progress": data.in_progress,
+                "has_password": !data.password.is_empty(),
+                "mode": data.mode,
+                "mods": data.mods,
+                "win_condition": data.win_condition,
+                "team_type": data.team_type,
+                "freemods": data.freemods,
+                "beatmap_id": data.beatmap_id,
+                "beatmap_name": data.beatmap_name,
+                "beatmap_md5": data.beatmap_md5,
+                "host_id": data.host_id,
+                "host_username": identity.get(&data.host_id).map(|(u, _)| u.clone()),
+                "player_count": player_count,
+                "open_slots": open_slots,
+                "slots": slots,
+            })
+        })
+        .collect();
+    Json(rooms).into_response()
+}

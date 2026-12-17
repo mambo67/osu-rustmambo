@@ -345,3 +345,33 @@ export interface BeatmapBoard {
     count_miss: number;
   }>;
 }
+
+export interface MultiplayerSlot {
+  slot: number;
+  status: number;
+  team: number;
+  user_id: number | null;
+  username: string | null;
+  country: string | null;
+  mods: number;
+}
+
+export interface MultiplayerRoom {
+  id: number;
+  name: string;
+  in_progress: boolean;
+  has_password: boolean;
+  mode: number;
+  mods: number;
+  win_condition: number;
+  team_type: number;
+  freemods: boolean;
+  beatmap_id: number;
+  beatmap_name: string;
+  beatmap_md5: string;
+  host_id: number;
+  host_username: string | null;
+  player_count: number;
+  open_slots: number;
+  slots: MultiplayerSlot[];
+}

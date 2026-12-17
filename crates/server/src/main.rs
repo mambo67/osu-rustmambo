@@ -2,6 +2,7 @@ mod api;
 mod assets;
 mod bancho;
 mod beatmap_cache;
+mod multiplayer;
 mod state;
 mod web_osu;
 
@@ -185,6 +186,7 @@ fn build_router(state: AppState) -> Router {
             "/users/{id}/friend",
             post(api::add_friend).delete(api::remove_friend),
         )
+        .route("/multiplayer", get(api::list_multiplayer_rooms))
         .route("/clans", get(api::list_clans).post(api::create_clan))
         .route("/clans/leave", post(api::leave_clan))
         .route("/clans/{id}", get(api::get_clan).delete(api::delete_clan))

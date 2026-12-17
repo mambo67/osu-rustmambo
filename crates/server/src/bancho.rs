@@ -242,7 +242,19 @@ async fn handle_packets(state: AppState, token: &str, body: &[u8]) -> Response {
                 let mut w = PacketWriter::new();
                 w.write_send_message(&username, &content, &channel, user_id);
                 let bytes = w.finish();
-                if channel == "#spectator" {
+                if channel == "#multiplayer" {
+                    // Isolated per room: only members of the same match.
+                    if let Some(members) = state.mp_members(user_id) {
+                        for member in members {
+                            if member != user_id {
+                                state.enqueue_for_user(member, &bytes);
+                            }
+                        }
+                        if content.trim().starts_with("!mp") {
+                            handle_mp_command(&state, token, user_id, &content);
+                        }
+                    }
+                } else if channel == "#spectator" {
                     // Isolated per host: only that host + its spectators.
                     if let Some(members) = state.spectator_group(user_id) {
                         for member in members {
@@ -287,6 +299,41 @@ async fn handle_packets(state: AppState, token: &str, body: &[u8]) -> Response {
             }
             ClientPacket::CantSpectate => {
                 state.spectator_cant_spectate(user_id);
+            }
+            ClientPacket::LobbyJoin => state.mp_lobby_join(user_id),
+            ClientPacket::LobbyPart => state.mp_lobby_part(user_id),
+            ClientPacket::MatchCreate(data) => state.mp_create(user_id, *data),
+            ClientPacket::MatchJoin { match_id, password } => {
+                state.mp_join(user_id, match_id, &password)
+            }
+            ClientPacket::MatchPart => state.mp_leave(user_id),
+            ClientPacket::MatchChangeSlot(slot) => state.mp_change_slot(user_id, slot),
+            ClientPacket::MatchReady => state.mp_set_status(user_id, bancho_protocol::SLOT_READY),
+            ClientPacket::MatchLock(slot) => state.mp_lock(user_id, slot),
+            ClientPacket::MatchChangeSettings(data) => {
+                state.mp_change_settings(user_id, *data, false)
+            }
+            ClientPacket::MatchStart => state.mp_start(user_id),
+            ClientPacket::MatchScoreUpdate(raw) => state.mp_score_update(user_id, &raw),
+            ClientPacket::MatchComplete => state.mp_complete(user_id),
+            ClientPacket::MatchChangeMods(mods) => state.mp_change_mods(user_id, mods),
+            ClientPacket::MatchLoadComplete => state.mp_load_complete(user_id),
+            ClientPacket::MatchNoBeatmap => {
+                state.mp_set_status(user_id, bancho_protocol::SLOT_NO_MAP)
+            }
+            ClientPacket::MatchNotReady => {
+                state.mp_set_status(user_id, bancho_protocol::SLOT_NOT_READY)
+            }
+            ClientPacket::MatchFailed => state.mp_failed(user_id),
+            ClientPacket::MatchHasBeatmap => {
+                state.mp_set_status(user_id, bancho_protocol::SLOT_NOT_READY)
+            }
+            ClientPacket::MatchSkipRequest => state.mp_skip_request(user_id),
+            ClientPacket::MatchTransferHost(slot) => state.mp_transfer_host(user_id, slot),
+            ClientPacket::MatchChangeTeam => state.mp_change_team(user_id),
+            ClientPacket::MatchInvite(target_id) => state.mp_invite(user_id, &username, target_id),
+            ClientPacket::MatchChangePassword(data) => {
+                state.mp_change_settings(user_id, *data, true)
             }
             ClientPacket::FriendAdd(target_id) => {
                 handle_friend_change(&state, user_id, target_id, true).await;
@@ -936,6 +983,52 @@ fn bancho_error_response(code: i32, message: &str) -> Response {
     writer.write_user_id(code);
     writer.write_notification(message);
     bancho_ok_response("no", writer.finish())
+}
+
+/// `!mp` commands inside `#multiplayer` (settings / abort / host).
+fn handle_mp_command(state: &AppState, token: &str, user_id: i32, content: &str) {
+    let mut parts = content.split_whitespace();
+    let _ = parts.next(); // !mp
+    let reply = match parts.next().unwrap_or("").to_ascii_lowercase().as_str() {
+        "settings" => state.mp_settings_text(user_id),
+        "abort" => Some(if state.mp_abort(user_id) {
+            "Match aborted.".to_string()
+        } else {
+            "Only the host can abort an in-progress match.".to_string()
+        }),
+        "host" => {
+            let target = parts.collect::<Vec<_>>().join(" ");
+            let privileges = state
+                .sessions
+                .get(token)
+                .map(|s| s.privileges as i64)
+                .unwrap_or(0);
+            Some(
+                if !target.is_empty()
+                    && state.mp_host_by_name(user_id, is_admin_or_owner(privileges), &target)
+                {
+                    format!("Host transferred to {target}.")
+                } else {
+                    "Usage: !mp host <username> (host/admin only, player must be in the room)"
+                        .to_string()
+                },
+            )
+        }
+        _ => Some("Commands: !mp settings | !mp abort | !mp host <username>".to_string()),
+    };
+    if let (Some(text), Some(members)) = (reply, state.mp_members(user_id)) {
+        let mut w = PacketWriter::new();
+        w.write_send_message(
+            &state.config.bot_name,
+            &text,
+            "#multiplayer",
+            state.config.bot_id,
+        );
+        let bytes = w.finish();
+        for member in members {
+            state.enqueue_for_user(member, &bytes);
+        }
+    }
 }
 
 #[cfg(test)]

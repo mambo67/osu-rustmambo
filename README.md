@@ -92,7 +92,13 @@ Send commands in `#osu` (public channels) or via PM to **BanchoBot**:
 | `!rank <status>` | Admin / Owner | Set beatmap status (`ranked`, `approved`, `qualified`, `loved`, `unranked`) |
 | `!setrole <user> <role>` | Owner | Assign a user's role (`owner`, `admin`, `mod`, `bat`, `supporter`, `player`) |
 
+### Spectator Mode
+
 Spectator mode uses the standard Bancho packets (`StartSpectating`/`StopSpectating`/`SpectateFrames` capped at 64 KiB/`CantSpectate`); frames are forwarded to the host's spectators and `#spectator` chat is isolated per host. Medals (First Steps, Perfectionist, Flawless, 100/200/300pp Club, 4★/5★/6★ Clear, Relaxed, Modded) unlock automatically on verified passed scores and show on profiles. The optional Discord score feed (`score_webhook_url_file` + `score_webhook_min_pp` in `config.toml`, see `config.example.toml`) posts embeds for new map #1s and high-PP PBs; the webhook URL is read from a permission-600 file, only `discord.com`/`discordapp.com` webhook URLs are accepted, and the URL is never logged or exposed via the API.
+
+### Multiplayer Lobby
+
+Full osu!stable multiplayer (Bancho v19) runs in memory on the server: lobby listing with masked room passwords (`""` = open, `" "` = protected; the real password is only sent to room members), create/join/part, slot move/lock (locking an occupied slot kicks), ready/not-ready/no-map, team switching, host settings/password changes (resetting Ready), freemods with speed mods on the match, host transfer, invites via `osump://` PM links, and the full gameplay lifecycle (start → load complete → all loaded → skip → score frames with the slot byte forced to the sender's real slot → failed → complete → back to lobby). `#multiplayer` chat is isolated per room and supports `!mp settings`, `!mp abort` (host) and `!mp host <username>` (host/admin). Live rooms are also visible on the web **Multiplayer** tab.
 
 ## Ranking Policy, Anti-Cheat & osu!standard (RX)
 
@@ -138,6 +144,7 @@ All JSON error responses use the shape `{ "error": "..." }`. Public endpoints ne
 | `GET /api/users/{id}?mode=0..3&rx=1` | Public player profile (never `email`), stats, top and recent scores (with `beatmap_set_id`), plus `bio`, `global_rank`, `country_rank` (same eligibility rules, `null` when Unranked), `grade_counts` (`{ssh, ss, sh, s, a}` from best ranking-eligible PBs), `has_banner`, `rank_history` (daily `{day, global_rank, pp, accuracy}` snapshots, last 90 days), `medals` (unlocked achievements) and `clan` (`{id, tag, name}` or `null`) |
 | `GET /api/clans` | Clan leaderboard by total member PP (`total_pp DESC, member_count DESC`); `GET /api/leaderboard` and `GET /api/scores/recent` rows also carry `clan_tag` |
 | `GET /api/clans/{id}` | Clan detail + members (`clan_role`, `pp`, `online`; never `email`) |
+| `GET /api/multiplayer` | Live multiplayer rooms (`has_password` only — never the room `password` or `email`), slots with status/team/user/mods |
 | `GET /api/beatmaps` | Cached beatmap list (used by the Staff panel) |
 | `GET /api/beatmaps/search?q=&mode=&status=&min_stars=&max_stars=&sort=&has_scores=&limit=&offset=` | Beatmap browser search over locally cached metadata only (never queries a mirror). `q` matches title/artist/version/creator as a case-insensitive substring (LIKE wildcards are escaped); `mode` is `0..=3`; `status` is `2`=Ranked, `3`=Approved, `4`=Qualified, `5`=Loved, `0`=Pending; `sort` is `default` (scores first, then Ranked → Approved → Qualified → Loved → Pending, then stars), `stars_desc`, `stars_asc`, `bpm_desc`, or `title_asc`; `has_scores=1` (or `true`) keeps only maps with real player scores on this server; `limit` defaults to 24 (clamped to `1..=50`), `offset` defaults to 0. Returns `{ "items": [...], "total": n, "limit": n, "offset": n }`, where each item has the public map fields plus `score_count` (scores stored on this server, excluding BanchoBot) |
 | `GET /api/beatmaps/{md5}?mode=0..3&rx=1&limit=` | Beatmap metadata plus its local leaderboard and `difficulties` (all cached difficulties of the same `set_id`, ordered by mode then stars, for the difficulty switcher; `[]` when `set_id <= 0`). Returns `404` when the map is not cached locally (never synced or unsubmitted); this public endpoint deliberately does not fetch from a mirror on demand |

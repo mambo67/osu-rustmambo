@@ -5,8 +5,9 @@ pub mod reader;
 pub mod writer;
 
 pub use packets::{
-    ClientPacket, ClientPacketId, LoginPayload, ServerPacketId, UserAction, UserPresenceData,
-    UserStatsData,
+    ClientPacket, ClientPacketId, LoginPayload, MatchData, ServerPacketId, UserAction,
+    UserPresenceData, UserStatsData, SLOT_COMPLETE, SLOT_HAS_USER_MASK, SLOT_LOCKED,
+    SLOT_NOT_READY, SLOT_NO_MAP, SLOT_OPEN, SLOT_PLAYING, SLOT_QUIT, SLOT_READY,
 };
 pub use reader::PacketReader;
 pub use writer::PacketWriter;

@@ -34,6 +34,14 @@ impl<'a> PacketReader<'a> {
         Ok(self.buf.get_u16_le())
     }
 
+    /// Reads a signed 16-bit little-endian integer.
+    pub fn read_i16(&mut self) -> Result<i16, ProtocolError> {
+        if self.buf.remaining() < 2 {
+            return Err(ProtocolError::UnexpectedEof("i16"));
+        }
+        Ok(self.buf.get_i16_le())
+    }
+
     /// Reads a signed 32-bit little-endian integer.
     pub fn read_i32(&mut self) -> Result<i32, ProtocolError> {
         if self.buf.remaining() < 4 {
