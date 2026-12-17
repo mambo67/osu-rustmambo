@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { searchBeatmaps } from "../api";
-import type { BeatmapSearchItem } from "../types";
+import type { BeatmapSearchItem, BeatmapSearchSort } from "../types";
 import { formatScoreNumber } from "../utils";
 
 interface Props {
@@ -30,6 +30,7 @@ export function BeatmapBrowser({ onOpenMap, refreshRevision }: Props) {
   const [status, setStatus] = useState("");
   const [minStars, setMinStars] = useState("");
   const [maxStars, setMaxStars] = useState("");
+  const [sort, setSort] = useState<BeatmapSearchSort>("default");
   const [offset, setOffset] = useState(0);
   const [attempt, setAttempt] = useState(0);
   const [items, setItems] = useState<BeatmapSearchItem[]>([]);
@@ -61,6 +62,7 @@ export function BeatmapBrowser({ onOpenMap, refreshRevision }: Props) {
           status: status === "" ? undefined : Number(status),
           minStars: min,
           maxStars: max,
+          sort,
           limit: PAGE_SIZE,
           offset,
         },
@@ -82,7 +84,7 @@ export function BeatmapBrowser({ onOpenMap, refreshRevision }: Props) {
     };
     // min/max are derived from the star inputs on every render.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [text, mode, status, minStars, maxStars, offset, attempt, refreshRevision, rangeError]);
+  }, [text, mode, status, minStars, maxStars, sort, offset, attempt, refreshRevision, rangeError]);
 
   const resetPage = () => setOffset(0);
   const firstShown = total === 0 ? 0 : offset + 1;
@@ -180,6 +182,23 @@ export function BeatmapBrowser({ onOpenMap, refreshRevision }: Props) {
               resetPage();
             }}
           />
+        </label>
+        <label>
+          <span className="muted">Sort</span>
+          <select
+            aria-label="Sort beatmaps"
+            value={sort}
+            onChange={e => {
+              setSort(e.target.value as BeatmapSearchSort);
+              resetPage();
+            }}
+          >
+            <option value="default">Ranked first</option>
+            <option value="stars_desc">Highest ★</option>
+            <option value="stars_asc">Lowest ★</option>
+            <option value="bpm_desc">Highest BPM</option>
+            <option value="title_asc">Title A–Z</option>
+          </select>
         </label>
       </div>
 

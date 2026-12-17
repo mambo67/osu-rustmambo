@@ -1411,6 +1411,7 @@ impl Database {
         status: Option<i64>,
         min_stars: Option<f64>,
         max_stars: Option<f64>,
+        sort: Option<&str>,
         limit: i64,
         offset: i64,
     ) -> Result<(Vec<BeatmapSearchRow>, i64), CoreError> {
@@ -1423,6 +1424,22 @@ impl Database {
         });
         let limit = limit.clamp(1, 50);
         let offset = offset.max(0);
+        let order_by = match sort.map(str::trim).filter(|s| !s.is_empty()) {
+            None | Some("default") => {
+                "score_count DESC,
+                 CASE b.status WHEN 2 THEN 0 WHEN 3 THEN 1 WHEN 4 THEN 2 WHEN 5 THEN 3 ELSE 4 END ASC,
+                 b.stars DESC, b.title COLLATE NOCASE ASC, b.id ASC"
+            }
+            Some("stars_desc") => "b.stars DESC, score_count DESC, b.title COLLATE NOCASE ASC, b.id ASC",
+            Some("stars_asc") => "b.stars ASC, score_count DESC, b.title COLLATE NOCASE ASC, b.id ASC",
+            Some("bpm_desc") => "b.bpm DESC, score_count DESC, b.title COLLATE NOCASE ASC, b.id ASC",
+            Some("title_asc") => "b.title COLLATE NOCASE ASC, b.stars ASC, b.id ASC",
+            Some(_) => {
+                return Err(CoreError::Validation(
+                    "unsupported beatmap sort".to_string(),
+                ));
+            }
+        };
         // One fixed WHERE clause with nullable binds keeps every filter
         // optional without building SQL from user input.
         let where_clause = r"
@@ -1452,8 +1469,7 @@ impl Database {
              LEFT JOIN scores s ON s.beatmap_md5 = b.md5 AND s.user_id != 1
              {where_clause}
              GROUP BY b.md5
-             ORDER BY score_count DESC, b.stars DESC,
-                      b.title COLLATE NOCASE ASC, b.id ASC
+             ORDER BY {order_by}
              LIMIT ?6 OFFSET ?7"
         ))
         .bind(&pattern)

@@ -578,6 +578,7 @@ pub struct BeatmapSearchQuery {
     pub status: Option<i64>,
     pub min_stars: Option<f64>,
     pub max_stars: Option<f64>,
+    pub sort: Option<String>,
     pub limit: Option<i64>,
     pub offset: Option<i64>,
 }
@@ -620,6 +621,22 @@ pub async fn search_beatmaps(
             );
         }
     }
+    let sort = q
+        .sort
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    if let Some(ref sort_key) = sort {
+        if !matches!(
+            sort_key.as_str(),
+            "default" | "stars_desc" | "stars_asc" | "bpm_desc" | "title_asc"
+        ) {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                "invalid sort (allowed: default, stars_desc, stars_asc, bpm_desc, title_asc)",
+            );
+        }
+    }
     let limit = q.limit.unwrap_or(24).clamp(1, 50);
     let offset = q.offset.unwrap_or(0).max(0);
     match state
@@ -630,6 +647,7 @@ pub async fn search_beatmaps(
             q.status,
             q.min_stars,
             q.max_stars,
+            sort.as_deref(),
             limit,
             offset,
         )
