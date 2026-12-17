@@ -1,10 +1,11 @@
 use std::collections::{HashSet, VecDeque};
+use std::sync::atomic::AtomicI32;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bancho_protocol::{PacketWriter, UserAction, UserPresenceData, UserStatsData};
 use chrono::{DateTime, Utc};
-use dashmap::DashMap;
+use dashmap::{DashMap, DashSet};
 use osu_aio_core::models::{country_code_to_id, default_coords_for_country, role_from_privileges};
 use osu_aio_core::{Database, ServerConfig};
 use serde::Serialize;
@@ -186,6 +187,13 @@ pub struct AppState {
     pub spectating: Arc<DashMap<i32, i32>>,
     /// Spectator relations: host user_id -> set of spectator user_ids.
     pub spectators: Arc<DashMap<i32, HashSet<i32>>>,
+    /// Players currently in the multiplayer lobby.
+    pub lobby_users: Arc<DashSet<i32>>,
+    /// Live multiplayer rooms by match_id (in-memory only).
+    pub matches: Arc<DashMap<i32, crate::multiplayer::MultiplayerMatch>>,
+    /// user_id -> match_id for players inside a room.
+    pub user_match: Arc<DashMap<i32, i32>>,
+    pub next_match_id: Arc<AtomicI32>,
 }
 
 impl AppState {
@@ -211,6 +219,10 @@ impl AppState {
             beatmap_negative_cache: Arc::new(DashMap::new()),
             spectating: Arc::new(DashMap::new()),
             spectators: Arc::new(DashMap::new()),
+            lobby_users: Arc::new(DashSet::new()),
+            matches: Arc::new(DashMap::new()),
+            user_match: Arc::new(DashMap::new()),
+            next_match_id: Arc::new(AtomicI32::new(1)),
         }
     }
 
@@ -486,6 +498,9 @@ impl AppState {
 
     /// Disconnects any existing session for `user_id` and notifies peers.
     pub fn disconnect_user(&self, user_id: i32) {
+        // Multiplayer cleanup: leave room (host transfer / disband) + lobby.
+        self.mp_leave(user_id);
+        self.lobby_users.remove(&user_id);
         // Spectator cleanup: leave any host we watch, and if we are a host,
         // clear all spectators with a clean channel kick.
         self.stop_spectating(user_id);

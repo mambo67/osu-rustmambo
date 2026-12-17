@@ -44,6 +44,11 @@ impl PacketWriter {
         buf.put_u32_le(v);
     }
 
+    /// Writes a signed 16-bit little-endian integer.
+    pub fn put_i16(buf: &mut BytesMut, v: i16) {
+        buf.put_i16_le(v);
+    }
+
     /// Writes an unsigned 16-bit little-endian integer.
     pub fn put_u16(buf: &mut BytesMut, v: u16) {
         buf.put_u16_le(v);

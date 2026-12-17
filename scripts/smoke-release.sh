@@ -200,6 +200,11 @@ STATUS="$(curl -sS -o "$WORK/score-not-found.json" -w '%{http_code}' "http://127
 jq -e '.error' "$WORK/score-not-found.json" >/dev/null \
   || fail "missing score detail did not return a JSON error body"
 
+STATUS="$(curl -sS -o "$WORK/multiplayer.json" -w '%{http_code}' "http://127.0.0.1:$PORT/api/multiplayer")"
+[ "$STATUS" = "200" ] || fail "multiplayer room list returned HTTP $STATUS instead of 200"
+jq -e 'type == "array"' "$WORK/multiplayer.json" >/dev/null \
+  || fail "multiplayer room list did not return a JSON array"
+
 STATUS="$(curl -sS -o "$WORK/clans.json" -w '%{http_code}' "http://127.0.0.1:$PORT/api/clans")"
 [ "$STATUS" = "200" ] || fail "clan list returned HTTP $STATUS instead of 200"
 jq -e 'type == "array"' "$WORK/clans.json" >/dev/null \

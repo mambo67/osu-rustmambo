@@ -481,3 +481,7 @@ export function deleteClan(token: string, clanId: number, fetcher?: Fetcher) {
     init: authJsonInit(token, "DELETE"),
   });
 }
+
+export function fetchMultiplayerRooms(fetcher?: Fetcher) {
+  return fetchApiJson<import("./types").MultiplayerRoom[]>("/api/multiplayer", { fetcher });
+}

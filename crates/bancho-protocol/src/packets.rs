@@ -16,6 +16,29 @@ pub enum ClientPacketId {
     SpectateFrames = 18,
     CantSpectate = 21,
     SendPrivateMessage = 25,
+    LobbyPart = 29,
+    LobbyJoin = 30,
+    MatchCreate = 31,
+    MatchJoin = 32,
+    MatchPart = 33,
+    MatchChangeSlot = 38,
+    MatchReady = 39,
+    MatchLock = 40,
+    MatchChangeSettings = 41,
+    MatchStart = 44,
+    MatchScoreUpdate = 47,
+    MatchComplete = 49,
+    MatchChangeMods = 51,
+    MatchLoadComplete = 52,
+    MatchNoBeatmap = 54,
+    MatchNotReady = 55,
+    MatchFailed = 56,
+    MatchHasBeatmap = 59,
+    MatchSkipRequest = 60,
+    MatchTransferHost = 70,
+    MatchChangeTeam = 77,
+    MatchInvite = 87,
+    MatchChangePassword = 90,
     ChannelJoin = 63,
     ChannelPart = 78,
     FriendAdd = 73,
@@ -39,6 +62,29 @@ impl ClientPacketId {
             18 => Some(Self::SpectateFrames),
             21 => Some(Self::CantSpectate),
             25 => Some(Self::SendPrivateMessage),
+            29 => Some(Self::LobbyPart),
+            30 => Some(Self::LobbyJoin),
+            31 => Some(Self::MatchCreate),
+            32 => Some(Self::MatchJoin),
+            33 => Some(Self::MatchPart),
+            38 => Some(Self::MatchChangeSlot),
+            39 => Some(Self::MatchReady),
+            40 => Some(Self::MatchLock),
+            41 => Some(Self::MatchChangeSettings),
+            44 => Some(Self::MatchStart),
+            47 => Some(Self::MatchScoreUpdate),
+            49 => Some(Self::MatchComplete),
+            51 => Some(Self::MatchChangeMods),
+            52 => Some(Self::MatchLoadComplete),
+            54 => Some(Self::MatchNoBeatmap),
+            55 => Some(Self::MatchNotReady),
+            56 => Some(Self::MatchFailed),
+            59 => Some(Self::MatchHasBeatmap),
+            60 => Some(Self::MatchSkipRequest),
+            70 => Some(Self::MatchTransferHost),
+            77 => Some(Self::MatchChangeTeam),
+            87 => Some(Self::MatchInvite),
+            90 => Some(Self::MatchChangePassword),
             63 => Some(Self::ChannelJoin),
             73 => Some(Self::FriendAdd),
             74 => Some(Self::FriendRemove),
@@ -78,6 +124,20 @@ pub enum ServerPacketId {
     Restart = 86,
     ChannelInfoEnd = 89,
     SilenceEnd = 92,
+    MatchUpdate = 26,
+    MatchNew = 27,
+    MatchDisband = 28,
+    MatchJoinSuccess = 36,
+    MatchJoinFail = 37,
+    MatchStart = 46,
+    MatchScoreUpdate = 48,
+    MatchTransferHost = 50,
+    MatchAllPlayersLoaded = 53,
+    MatchPlayerFailed = 57,
+    MatchComplete = 58,
+    MatchSkip = 61,
+    MatchPlayerSkipped = 81,
+    MatchInvite = 88,
 }
 
 /// Decoded Bancho client login body (`POST /` without `osu-token`).
@@ -167,6 +227,191 @@ pub struct UserStatsData {
     pub pp: u16,
 }
 
+/// Multiplayer slot status bits (Bancho v19).
+pub const SLOT_OPEN: u8 = 1;
+pub const SLOT_LOCKED: u8 = 2;
+pub const SLOT_NOT_READY: u8 = 4;
+pub const SLOT_READY: u8 = 8;
+pub const SLOT_NO_MAP: u8 = 16;
+pub const SLOT_PLAYING: u8 = 32;
+pub const SLOT_COMPLETE: u8 = 64;
+pub const SLOT_QUIT: u8 = 128;
+/// Statuses that carry a user id on the wire.
+pub const SLOT_HAS_USER_MASK: u8 =
+    SLOT_NOT_READY | SLOT_READY | SLOT_NO_MAP | SLOT_PLAYING | SLOT_COMPLETE;
+
+/// `MatchData` wire structure (Bancho v19 multiplayer). Field order is the
+/// exact byte order on the wire; do not reorder.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MatchData {
+    pub match_id: i16,
+    pub in_progress: bool,
+    pub match_type: u8,
+    pub mods: u32,
+    pub name: String,
+    pub password: String,
+    pub beatmap_name: String,
+    pub beatmap_id: i32,
+    pub beatmap_md5: String,
+    pub slots_status: [u8; 16],
+    pub slots_team: [u8; 16],
+    pub slots_user_id: [i32; 16],
+    pub host_id: i32,
+    pub mode: u8,
+    pub win_condition: u8,
+    pub team_type: u8,
+    pub freemods: bool,
+    pub slot_mods: [u32; 16],
+    pub seed: i32,
+}
+
+impl Default for MatchData {
+    fn default() -> Self {
+        Self {
+            match_id: 0,
+            in_progress: false,
+            match_type: 0,
+            mods: 0,
+            name: String::new(),
+            password: String::new(),
+            beatmap_name: String::new(),
+            beatmap_id: 0,
+            beatmap_md5: String::new(),
+            slots_status: [SLOT_OPEN; 16],
+            slots_team: [0; 16],
+            slots_user_id: [0; 16],
+            host_id: 0,
+            mode: 0,
+            win_condition: 0,
+            team_type: 0,
+            freemods: false,
+            slot_mods: [0; 16],
+            seed: 0,
+        }
+    }
+}
+
+impl MatchData {
+    /// Password as shown to players outside the room: `""` when open,
+    /// `" "` (one space) when password-protected. The real password must
+    /// never be sent to non-members.
+    pub fn masked_password(&self) -> &'static str {
+        if self.password.is_empty() {
+            ""
+        } else {
+            " "
+        }
+    }
+
+    /// Encodes with an explicit password field (masked for lobby lists,
+    /// real only for room members / join success).
+    pub fn encode_with_password(&self, password: &str) -> Vec<u8> {
+        let mut p = BytesMut::with_capacity(256);
+        PacketWriter::put_i16(&mut p, self.match_id);
+        PacketWriter::put_u8(&mut p, u8::from(self.in_progress));
+        PacketWriter::put_u8(&mut p, self.match_type);
+        PacketWriter::put_u32(&mut p, self.mods);
+        PacketWriter::put_string(&mut p, &self.name);
+        PacketWriter::put_string(&mut p, password);
+        PacketWriter::put_string(&mut p, &self.beatmap_name);
+        PacketWriter::put_i32(&mut p, self.beatmap_id);
+        PacketWriter::put_string(&mut p, &self.beatmap_md5);
+        for status in self.slots_status {
+            PacketWriter::put_u8(&mut p, status);
+        }
+        for team in self.slots_team {
+            PacketWriter::put_u8(&mut p, team);
+        }
+        for slot in 0..16 {
+            if self.slots_status[slot] & SLOT_HAS_USER_MASK != 0 && self.slots_user_id[slot] > 0 {
+                PacketWriter::put_i32(&mut p, self.slots_user_id[slot]);
+            }
+        }
+        PacketWriter::put_i32(&mut p, self.host_id);
+        PacketWriter::put_u8(&mut p, self.mode);
+        PacketWriter::put_u8(&mut p, self.win_condition);
+        PacketWriter::put_u8(&mut p, self.team_type);
+        PacketWriter::put_u8(&mut p, u8::from(self.freemods));
+        if self.freemods {
+            for mods in self.slot_mods {
+                PacketWriter::put_u32(&mut p, mods);
+            }
+        }
+        PacketWriter::put_i32(&mut p, self.seed);
+        p.to_vec()
+    }
+
+    /// Encodes for lobby listing (password masked).
+    pub fn encode_masked(&self) -> Vec<u8> {
+        self.encode_with_password(self.masked_password())
+    }
+
+    /// Encodes for room members (real password).
+    pub fn encode_for_member(&self) -> Vec<u8> {
+        self.encode_with_password(&self.password)
+    }
+
+    /// Decodes a `MatchData` payload.
+    pub fn decode(r: &mut PacketReader<'_>) -> Result<Self, ProtocolError> {
+        let match_id = r.read_i16()?;
+        let in_progress = r.read_u8()? != 0;
+        let match_type = r.read_u8()?;
+        let mods = r.read_u32()?;
+        let name = r.read_string()?;
+        let password = r.read_string()?;
+        let beatmap_name = r.read_string()?;
+        let beatmap_id = r.read_i32()?;
+        let beatmap_md5 = r.read_string()?;
+        let mut slots_status = [0_u8; 16];
+        for status in &mut slots_status {
+            *status = r.read_u8()?;
+        }
+        let mut slots_team = [0_u8; 16];
+        for team in &mut slots_team {
+            *team = r.read_u8()?;
+        }
+        let mut slots_user_id = [0_i32; 16];
+        for slot in 0..16 {
+            if slots_status[slot] & SLOT_HAS_USER_MASK != 0 {
+                slots_user_id[slot] = r.read_i32()?;
+            }
+        }
+        let host_id = r.read_i32()?;
+        let mode = r.read_u8()?;
+        let win_condition = r.read_u8()?;
+        let team_type = r.read_u8()?;
+        let freemods = r.read_u8()? != 0;
+        let mut slot_mods = [0_u32; 16];
+        if freemods {
+            for mods in &mut slot_mods {
+                *mods = r.read_u32()?;
+            }
+        }
+        let seed = r.read_i32()?;
+        Ok(Self {
+            match_id,
+            in_progress,
+            match_type,
+            mods,
+            name,
+            password,
+            beatmap_name,
+            beatmap_id,
+            beatmap_md5,
+            slots_status,
+            slots_team,
+            slots_user_id,
+            host_id,
+            mode,
+            win_condition,
+            team_type,
+            freemods,
+            slot_mods,
+            seed,
+        })
+    }
+}
+
 /// Maximum accepted `SpectateFrames` payload size (64 KiB, anti-DoS).
 pub const MAX_SPECTATE_FRAMES_BYTES: usize = 64 * 1024;
 
@@ -184,6 +429,29 @@ pub enum ClientPacket {
     StopSpectating,
     SpectateFrames(Vec<u8>),
     CantSpectate,
+    LobbyPart,
+    LobbyJoin,
+    MatchCreate(Box<MatchData>),
+    MatchJoin { match_id: i32, password: String },
+    MatchPart,
+    MatchChangeSlot(i32),
+    MatchReady,
+    MatchLock(i32),
+    MatchChangeSettings(Box<MatchData>),
+    MatchStart,
+    MatchScoreUpdate(Vec<u8>),
+    MatchComplete,
+    MatchChangeMods(u32),
+    MatchLoadComplete,
+    MatchNoBeatmap,
+    MatchNotReady,
+    MatchFailed,
+    MatchHasBeatmap,
+    MatchSkipRequest,
+    MatchTransferHost(i32),
+    MatchChangeTeam,
+    MatchInvite(i32),
+    MatchChangePassword(Box<MatchData>),
     FriendAdd(i32),
     FriendRemove(i32),
     ChannelPart(String),
@@ -265,6 +533,42 @@ fn decode_single_packet(id: u16, payload: &[u8]) -> Result<ClientPacket, Protoco
             }
         }
         Some(ClientPacketId::CantSpectate) => Ok(ClientPacket::CantSpectate),
+        Some(ClientPacketId::LobbyPart) => Ok(ClientPacket::LobbyPart),
+        Some(ClientPacketId::LobbyJoin) => Ok(ClientPacket::LobbyJoin),
+        Some(ClientPacketId::MatchCreate) => Ok(ClientPacket::MatchCreate(Box::new(
+            MatchData::decode(&mut r)?,
+        ))),
+        Some(ClientPacketId::MatchJoin) => Ok(ClientPacket::MatchJoin {
+            match_id: r.read_i32()?,
+            password: r.read_string()?,
+        }),
+        Some(ClientPacketId::MatchPart) => Ok(ClientPacket::MatchPart),
+        Some(ClientPacketId::MatchChangeSlot) => Ok(ClientPacket::MatchChangeSlot(r.read_i32()?)),
+        Some(ClientPacketId::MatchReady) => Ok(ClientPacket::MatchReady),
+        Some(ClientPacketId::MatchLock) => Ok(ClientPacket::MatchLock(r.read_i32()?)),
+        Some(ClientPacketId::MatchChangeSettings) => Ok(ClientPacket::MatchChangeSettings(
+            Box::new(MatchData::decode(&mut r)?),
+        )),
+        Some(ClientPacketId::MatchStart) => Ok(ClientPacket::MatchStart),
+        Some(ClientPacketId::MatchScoreUpdate) => {
+            Ok(ClientPacket::MatchScoreUpdate(payload.to_vec()))
+        }
+        Some(ClientPacketId::MatchComplete) => Ok(ClientPacket::MatchComplete),
+        Some(ClientPacketId::MatchChangeMods) => Ok(ClientPacket::MatchChangeMods(r.read_u32()?)),
+        Some(ClientPacketId::MatchLoadComplete) => Ok(ClientPacket::MatchLoadComplete),
+        Some(ClientPacketId::MatchNoBeatmap) => Ok(ClientPacket::MatchNoBeatmap),
+        Some(ClientPacketId::MatchNotReady) => Ok(ClientPacket::MatchNotReady),
+        Some(ClientPacketId::MatchFailed) => Ok(ClientPacket::MatchFailed),
+        Some(ClientPacketId::MatchHasBeatmap) => Ok(ClientPacket::MatchHasBeatmap),
+        Some(ClientPacketId::MatchSkipRequest) => Ok(ClientPacket::MatchSkipRequest),
+        Some(ClientPacketId::MatchTransferHost) => {
+            Ok(ClientPacket::MatchTransferHost(r.read_i32()?))
+        }
+        Some(ClientPacketId::MatchChangeTeam) => Ok(ClientPacket::MatchChangeTeam),
+        Some(ClientPacketId::MatchInvite) => Ok(ClientPacket::MatchInvite(r.read_i32()?)),
+        Some(ClientPacketId::MatchChangePassword) => Ok(ClientPacket::MatchChangePassword(
+            Box::new(MatchData::decode(&mut r)?),
+        )),
         Some(ClientPacketId::FriendAdd) => Ok(ClientPacket::FriendAdd(r.read_i32()?)),
         Some(ClientPacketId::FriendRemove) => Ok(ClientPacket::FriendRemove(r.read_i32()?)),
         Some(ClientPacketId::ChannelPart) => Ok(ClientPacket::ChannelPart(r.read_string()?)),
@@ -425,11 +729,251 @@ impl PacketWriter {
         Self::put_string(&mut p, name);
         self.write_packet(ServerPacketId::ChannelKick, &p);
     }
+
+    /// `MatchNew` for lobby listing (password masked).
+    pub fn write_match_new(&mut self, data: &MatchData) {
+        self.write_packet(ServerPacketId::MatchNew, &data.encode_masked());
+    }
+
+    /// `MatchUpdate`; `for_member` controls password masking.
+    pub fn write_match_update(&mut self, data: &MatchData, for_member: bool) {
+        let payload = if for_member {
+            data.encode_for_member()
+        } else {
+            data.encode_masked()
+        };
+        self.write_packet(ServerPacketId::MatchUpdate, &payload);
+    }
+
+    pub fn write_match_disband(&mut self, match_id: i32) {
+        self.write_i32_packet(ServerPacketId::MatchDisband, match_id);
+    }
+
+    pub fn write_match_join_success(&mut self, data: &MatchData) {
+        self.write_packet(ServerPacketId::MatchJoinSuccess, &data.encode_for_member());
+    }
+
+    pub fn write_match_join_fail(&mut self) {
+        self.write_packet(ServerPacketId::MatchJoinFail, &[]);
+    }
+
+    pub fn write_match_start(&mut self, data: &MatchData) {
+        self.write_packet(ServerPacketId::MatchStart, &data.encode_for_member());
+    }
+
+    pub fn write_match_score_update(&mut self, raw: &[u8]) {
+        self.write_packet(ServerPacketId::MatchScoreUpdate, raw);
+    }
+
+    pub fn write_match_player_skipped(&mut self, slot_id: i32) {
+        self.write_i32_packet(ServerPacketId::MatchPlayerSkipped, slot_id);
+    }
+
+    pub fn write_match_all_players_loaded(&mut self) {
+        self.write_packet(ServerPacketId::MatchAllPlayersLoaded, &[]);
+    }
+
+    pub fn write_match_player_failed(&mut self, slot_id: i32) {
+        self.write_i32_packet(ServerPacketId::MatchPlayerFailed, slot_id);
+    }
+
+    pub fn write_match_complete(&mut self) {
+        self.write_packet(ServerPacketId::MatchComplete, &[]);
+    }
+
+    pub fn write_match_skip(&mut self) {
+        self.write_packet(ServerPacketId::MatchSkip, &[]);
+    }
+
+    pub fn write_match_transfer_host(&mut self) {
+        self.write_packet(ServerPacketId::MatchTransferHost, &[]);
+    }
+
+    /// Invite as a PM from the inviter with an `osump://` join link.
+    pub fn write_match_invite(&mut self, from: &str, from_id: i32, data: &MatchData) {
+        let content = format!(
+            "Come join my multiplayer match: [osump://{}/{} {}]",
+            data.match_id, data.password, data.name
+        );
+        self.write_send_message(from, &content, from, from_id);
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn sample_match(freemods: bool) -> MatchData {
+        let mut data = MatchData {
+            match_id: 7,
+            in_progress: true,
+            match_type: 0,
+            mods: 64,
+            name: "QA Room".to_string(),
+            password: "secretpw".to_string(),
+            beatmap_name: "Artist - Title [Insane]".to_string(),
+            beatmap_id: 990003,
+            beatmap_md5: "a".repeat(32),
+            host_id: 2,
+            mode: 0,
+            win_condition: 3,
+            team_type: 2,
+            freemods,
+            seed: 123456,
+            ..Default::default()
+        };
+        data.slots_status[0] = SLOT_NOT_READY;
+        data.slots_user_id[0] = 2;
+        data.slots_team[0] = 2;
+        data.slots_status[1] = SLOT_LOCKED;
+        data.slots_status[3] = SLOT_READY;
+        data.slots_user_id[3] = 3;
+        data.slots_team[3] = 1;
+        data.slots_status[15] = SLOT_NO_MAP;
+        data.slots_user_id[15] = 4;
+        data.slot_mods[0] = 8;
+        data.slot_mods[3] = 16 | 64;
+        data
+    }
+
+    #[test]
+    fn match_data_roundtrip_without_freemods() {
+        let data = sample_match(false);
+        let bytes = data.encode_for_member();
+        let mut reader = PacketReader::new(&bytes);
+        let decoded = MatchData::decode(&mut reader).unwrap();
+        assert_eq!(reader.remaining(), 0);
+        assert_eq!(decoded.match_id, 7);
+        assert!(decoded.in_progress);
+        assert_eq!(decoded.name, "QA Room");
+        assert_eq!(decoded.password, "secretpw");
+        assert_eq!(decoded.beatmap_id, 990003);
+        assert_eq!(decoded.slots_status[1], SLOT_LOCKED);
+        assert_eq!(decoded.slots_user_id[0], 2);
+        assert_eq!(decoded.slots_user_id[1], 0);
+        assert_eq!(decoded.slots_user_id[3], 3);
+        assert_eq!(decoded.slots_user_id[15], 4);
+        assert_eq!(decoded.slots_team[3], 1);
+        assert_eq!(decoded.host_id, 2);
+        assert_eq!(decoded.win_condition, 3);
+        assert_eq!(decoded.team_type, 2);
+        assert!(!decoded.freemods);
+        assert_eq!(decoded.slot_mods, [0; 16]);
+        assert_eq!(decoded.seed, 123456);
+        // Exact prefix bytes: match_id i16, in_progress, match_type, mods u32.
+        assert_eq!(&bytes[..8], &[7, 0, 1, 0, 64, 0, 0, 0]);
+    }
+
+    #[test]
+    fn match_data_roundtrip_with_freemods_and_masking() {
+        let data = sample_match(true);
+        let bytes = data.encode_for_member();
+        let mut reader = PacketReader::new(&bytes);
+        let decoded = MatchData::decode(&mut reader).unwrap();
+        assert_eq!(reader.remaining(), 0);
+        assert!(decoded.freemods);
+        assert_eq!(decoded.slot_mods[0], 8);
+        assert_eq!(decoded.slot_mods[3], 16 | 64);
+        assert_eq!(decoded.seed, 123456);
+
+        // Masked encoding never contains the real password.
+        let masked = data.encode_masked();
+        assert!(!String::from_utf8_lossy(&masked).contains("secretpw"));
+        let mut reader = PacketReader::new(&masked);
+        let decoded = MatchData::decode(&mut reader).unwrap();
+        assert_eq!(decoded.password, " ");
+        let mut open = sample_match(false);
+        open.password.clear();
+        let open_bytes = open.encode_masked();
+        let mut reader = PacketReader::new(&open_bytes);
+        assert_eq!(MatchData::decode(&mut reader).unwrap().password, "");
+    }
+
+    #[test]
+    fn multiplayer_packet_ids_match_bancho_v19() {
+        let client = [
+            (ClientPacketId::LobbyPart, 29),
+            (ClientPacketId::LobbyJoin, 30),
+            (ClientPacketId::MatchCreate, 31),
+            (ClientPacketId::MatchJoin, 32),
+            (ClientPacketId::MatchPart, 33),
+            (ClientPacketId::MatchChangeSlot, 38),
+            (ClientPacketId::MatchReady, 39),
+            (ClientPacketId::MatchLock, 40),
+            (ClientPacketId::MatchChangeSettings, 41),
+            (ClientPacketId::MatchStart, 44),
+            (ClientPacketId::MatchScoreUpdate, 47),
+            (ClientPacketId::MatchComplete, 49),
+            (ClientPacketId::MatchChangeMods, 51),
+            (ClientPacketId::MatchLoadComplete, 52),
+            (ClientPacketId::MatchNoBeatmap, 54),
+            (ClientPacketId::MatchNotReady, 55),
+            (ClientPacketId::MatchFailed, 56),
+            (ClientPacketId::MatchHasBeatmap, 59),
+            (ClientPacketId::MatchSkipRequest, 60),
+            (ClientPacketId::MatchTransferHost, 70),
+            (ClientPacketId::MatchChangeTeam, 77),
+            (ClientPacketId::MatchInvite, 87),
+            (ClientPacketId::MatchChangePassword, 90),
+        ];
+        for (id, value) in client {
+            assert_eq!(id as u16, value);
+        }
+        let server = [
+            (ServerPacketId::MatchUpdate, 26),
+            (ServerPacketId::MatchNew, 27),
+            (ServerPacketId::MatchDisband, 28),
+            (ServerPacketId::MatchJoinSuccess, 36),
+            (ServerPacketId::MatchJoinFail, 37),
+            (ServerPacketId::MatchStart, 46),
+            (ServerPacketId::MatchScoreUpdate, 48),
+            (ServerPacketId::MatchTransferHost, 50),
+            (ServerPacketId::MatchAllPlayersLoaded, 53),
+            (ServerPacketId::MatchPlayerFailed, 57),
+            (ServerPacketId::MatchComplete, 58),
+            (ServerPacketId::MatchSkip, 61),
+            (ServerPacketId::MatchPlayerSkipped, 81),
+            (ServerPacketId::MatchInvite, 88),
+        ];
+        for (id, value) in server {
+            assert_eq!(id as u16, value);
+        }
+    }
+
+    #[test]
+    fn multiplayer_client_packets_decode() {
+        fn framed(id: u16, payload: &[u8]) -> Vec<u8> {
+            let mut bytes = Vec::new();
+            bytes.extend_from_slice(&id.to_le_bytes());
+            bytes.push(0);
+            bytes.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            bytes.extend_from_slice(payload);
+            bytes
+        }
+        let data = sample_match(true);
+        let mut join_payload = 7_i32.to_le_bytes().to_vec();
+        let mut pw = BytesMut::new();
+        PacketWriter::put_string(&mut pw, "secretpw");
+        join_payload.extend_from_slice(&pw);
+        let mut raw = framed(30, &[]);
+        raw.extend_from_slice(&framed(31, &data.encode_for_member()));
+        raw.extend_from_slice(&framed(32, &join_payload));
+        raw.extend_from_slice(&framed(38, &5_i32.to_le_bytes()));
+        raw.extend_from_slice(&framed(51, &72_u32.to_le_bytes()));
+        raw.extend_from_slice(&framed(47, &[1, 2, 3]));
+        raw.extend_from_slice(&framed(87, &9_i32.to_le_bytes()));
+        let packets = decode_client_packets(&raw).unwrap();
+        assert!(matches!(packets[0], ClientPacket::LobbyJoin));
+        assert!(matches!(&packets[1], ClientPacket::MatchCreate(d) if d.name == "QA Room"));
+        assert!(matches!(
+            &packets[2],
+            ClientPacket::MatchJoin { match_id: 7, password } if password == "secretpw"
+        ));
+        assert!(matches!(packets[3], ClientPacket::MatchChangeSlot(5)));
+        assert!(matches!(packets[4], ClientPacket::MatchChangeMods(72)));
+        assert!(matches!(&packets[5], ClientPacket::MatchScoreUpdate(f) if f == &[1, 2, 3]));
+        assert!(matches!(packets[6], ClientPacket::MatchInvite(9)));
+    }
 
     #[test]
     fn roundtrip_send_message() {
