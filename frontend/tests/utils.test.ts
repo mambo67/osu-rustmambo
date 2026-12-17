@@ -136,3 +136,32 @@ test("RULESET_TABS exposes standalone osu!standard (RX) tab without breaking MOD
   assert.equal(resolveRulesetTab(1, true).key, "taiko");
   assert.equal(RULESET_TABS.length, 5);
 });
+
+import { beatmapCoverUrl, beatmapStatusClass, starRatingClass } from "../src/utils.ts";
+
+test("computes osu! beatmap cover URLs, status classes, and star-rating spectrum tiers", () => {
+  assert.equal(
+    beatmapCoverUrl(12345, "card"),
+    "https://assets.ppy.sh/beatmaps/12345/covers/card.jpg",
+  );
+  assert.equal(
+    beatmapCoverUrl(12345, "cover"),
+    "https://assets.ppy.sh/beatmaps/12345/covers/cover.jpg",
+  );
+  assert.equal(beatmapCoverUrl(0), null);
+  assert.equal(beatmapCoverUrl(-1), null);
+
+  assert.equal(beatmapStatusClass(2), "status-ranked");
+  assert.equal(beatmapStatusClass(3), "status-approved");
+  assert.equal(beatmapStatusClass(4), "status-qualified");
+  assert.equal(beatmapStatusClass(5), "status-loved");
+  assert.equal(beatmapStatusClass(0), "status-pending");
+
+  assert.equal(starRatingClass(1.5), "star-easy");
+  assert.equal(starRatingClass(2.3), "star-normal");
+  assert.equal(starRatingClass(3.4), "star-hard");
+  assert.equal(starRatingClass(4.8), "star-insane");
+  assert.equal(starRatingClass(5.9), "star-expert");
+  assert.equal(starRatingClass(7.2), "star-expert-plus");
+  assert.equal(starRatingClass(9.1), "star-ultra");
+});

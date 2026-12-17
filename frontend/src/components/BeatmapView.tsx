@@ -1,7 +1,15 @@
 import { useEffect, useState } from "react";
 import { loadBeatmap } from "../api";
 import type { BeatmapBoard } from "../types";
-import { RULESET_TABS, resolveRulesetTab, formatMods, formatScoreNumber } from "../utils";
+import {
+  RULESET_TABS,
+  beatmapCoverUrl,
+  beatmapStatusClass,
+  formatMods,
+  formatScoreNumber,
+  resolveRulesetTab,
+  starRatingClass,
+} from "../utils";
 import { CountryChip, GradeBadge, VerificationBadge } from "./Badges";
 
 interface Props {
@@ -39,6 +47,7 @@ export function BeatmapView({ md5, mode, rx, onMode, onPlayer, onBack }: Props) 
   }, [md5, mode, rx, attempt]);
 
   const map = data?.beatmap;
+  const heroCover = map ? beatmapCoverUrl(map.set_id, "cover") : null;
   if (notCached) {
     return (
       <section className="card map-board">
@@ -70,12 +79,34 @@ export function BeatmapView({ md5, mode, rx, onMode, onPlayer, onBack }: Props) 
         <h2>Beatmap Leaderboard</h2>
         <button className="btn" onClick={onBack}>← Back</button>
       </div>
-      {map && <div className="map-details">
-        <h3>{map.artist} – {map.title} [{map.version}]</h3>
-        <span className="map-status">{["Pending", "Pending", "Ranked", "Approved", "Qualified", "Loved"][map.status] ?? "Unranked"}</span>
-        <span>Mapped by {map.creator}</span><span>★ {map.stars.toFixed(2)}</span>
-        <span>{map.bpm} BPM</span><span>{map.max_combo}× max combo</span>
-      </div>}
+      {map && (
+        <div
+          className="map-details map-hero"
+          style={
+            heroCover
+              ? {
+                  backgroundImage: `linear-gradient(180deg, rgba(23, 26, 28, 0.45) 0%, rgba(23, 26, 28, 0.94) 100%), url("${heroCover}")`,
+                }
+              : undefined
+          }
+        >
+          <h3>{map.artist} – {map.title} [{map.version}]</h3>
+          <div className="map-hero-badges">
+            <span className={`map-status ${beatmapStatusClass(map.status)}`}>
+              {["Pending", "Pending", "Ranked", "Approved", "Qualified", "Loved"][map.status] ?? "Unranked"}
+            </span>
+            <span className={`star-pill ${starRatingClass(map.stars)}`}>★ {map.stars.toFixed(2)}</span>
+            <span>Mapped by {map.creator}</span>
+            <span>{Math.round(map.bpm)} BPM</span>
+            <span>{formatScoreNumber(map.max_combo)}× max combo</span>
+            {map.set_id > 0 && (
+              <a className="btn btn-sm" href={`/d/${map.set_id}`}>
+                ↓ Download .osz
+              </a>
+            )}
+          </div>
+        </div>
+      )}
       <div className="tabs" aria-label="Beatmap ruleset">
         {RULESET_TABS.map(t => <button key={t.key} aria-pressed={tab.key === t.key}
           className={"btn " + (tab.key === t.key ? "active" : "")} onClick={() => onMode(t.mode, t.rx)}>
