@@ -27,6 +27,24 @@ pub struct ServerConfig {
     pub announcements: Vec<String>,
     pub bot_id: i32,
     pub bot_name: String,
+    /// Optional path to a file (permission 600) holding the Discord score
+    /// feed webhook URL, so the secret never lives in `config.toml`.
+    #[serde(default)]
+    pub score_webhook_url_file: Option<String>,
+    /// Minimum PP for a new PB to be posted to the Discord score feed
+    /// (0 disables the PP trigger; new #1s are always posted).
+    #[serde(default)]
+    pub score_webhook_min_pp: f64,
+}
+
+/// SSRF guard: only Discord webhook URLs are accepted for the score feed.
+/// Callers must never log the URL itself.
+pub fn is_valid_discord_webhook_url(url: &str) -> bool {
+    let url = url.trim();
+    (url.starts_with("https://discord.com/api/webhooks/")
+        || url.starts_with("https://discordapp.com/api/webhooks/"))
+        && url.len() > "https://discord.com/api/webhooks/".len()
+        && !url.chars().any(|c| c.is_whitespace() || c.is_control())
 }
 
 impl Default for ServerConfig {
@@ -47,6 +65,8 @@ impl Default for ServerConfig {
             announcements: Vec::new(),
             bot_id: 1,
             bot_name: "BanchoBot".to_string(),
+            score_webhook_url_file: None,
+            score_webhook_min_pp: 0.0,
         }
     }
 }
@@ -74,6 +94,32 @@ impl ServerConfig {
             format!("http://{}:{}", self.domain, self.port)
         } else {
             format!("https://{}", self.domain)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn webhook_url_validation_rejects_ssrf() {
+        assert!(is_valid_discord_webhook_url(
+            "https://discord.com/api/webhooks/123/abc"
+        ));
+        assert!(is_valid_discord_webhook_url(
+            "https://discordapp.com/api/webhooks/123/abc"
+        ));
+        for bad in [
+            "http://discord.com/api/webhooks/123/abc",
+            "https://discord.com.evil.example/api/webhooks/123/abc",
+            "https://evil.example/api/webhooks/123/abc",
+            "https://discord.com/api/webhooks/",
+            "https://127.0.0.1/admin",
+            "file:///etc/passwd",
+            "",
+        ] {
+            assert!(!is_valid_discord_webhook_url(bad), "{bad}");
         }
     }
 }

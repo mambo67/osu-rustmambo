@@ -17,7 +17,7 @@ import {
   RULESET_TABS,
 } from "../utils";
 import { AccountSettings } from "./AccountSettings";
-import { CountryChip, RoleBadge } from "./Badges";
+import { ClanTag, CountryChip, RoleBadge } from "./Badges";
 import { RankHistoryChart } from "./RankHistoryChart";
 import { ScoreCard } from "./ScoreCard";
 
@@ -202,6 +202,7 @@ export function ProfileView({
             <div>
               <div className="profile-title-row">
                 <CountryChip code={profile.user.country} />
+                <ClanTag tag={profile.clan?.tag} />
                 <h2 className="profile-username">{profile.user.username}</h2>
                 <RoleBadge role={profile.user.role} />
                 <span className={`presence-pill ${profile.online ? "online" : "offline"}`}>
@@ -363,6 +364,33 @@ export function ProfileView({
           <p className="bio-text">{profile.user.bio}</p>
         </div>
       )}
+
+      <div className="profile-section medals-section">
+        <div className="section-head">
+          <h3>Medals</h3>
+          <span className="muted">{(profile.medals ?? []).length} unlocked</span>
+        </div>
+        {(profile.medals ?? []).length === 0 ? (
+          <div className="empty-state">No medals yet — pass a beatmap to earn your first!</div>
+        ) : (
+          <ul className="medal-grid">
+            {(profile.medals ?? []).map((medal) => (
+              <li key={medal.id} className="medal-card">
+                <span className="medal-icon" aria-hidden="true">
+                  ★
+                </span>
+                <div>
+                  <strong>{medal.name}</strong>
+                  <div className="muted">{medal.description}</div>
+                  <div className="muted medal-meta">
+                    {medal.category} &bull; {formatUtcTimestamp(medal.unlocked_at)}
+                  </div>
+                </div>
+              </li>
+            ))}
+          </ul>
+        )}
+      </div>
 
       <div className="profile-section">
         <RankHistoryChart points={profile.rank_history ?? []} />

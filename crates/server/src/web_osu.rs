@@ -8,9 +8,10 @@ use axum::{
 use bancho_protocol::PacketWriter;
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use osu_aio_core::{
-    calculate_pp_from_file, is_relax_mod, rijndael256, simulate_replay_against_beatmap,
-    verify_replay_payload, BeatmapScoreEntry, ExpectedReplayMeta, NewScoreInput,
-    ReplayVerificationTier, UNRANKED_RX_MODS_MASK,
+    calculate_pp_from_file, format_mods, is_relax_mod, is_score_ranking_eligible,
+    is_score_rx_ranking_eligible, is_valid_discord_webhook_url, rijndael256,
+    simulate_replay_against_beatmap, verify_replay_payload, BeatmapScoreEntry, ExpectedReplayMeta,
+    MedalScoreInput, NewScoreInput, ReplayVerificationTier, StandingsScope, UNRANKED_RX_MODS_MASK,
 };
 use serde::Deserialize;
 use tracing::{info, warn};
@@ -112,17 +113,39 @@ pub async fn get_scores(
     let mods = i64::from(q.mods.unwrap_or_default());
     let rx = mode == 0 && is_relax_mod(mods);
     let exact_mods = (q.v == Some(2)).then_some(mods);
-    let requester = user.map(|u| u.id);
-    let rows = match state
-        .db
-        .get_beatmap_standings(&beatmap_md5, mode, rx, exact_mods, requester, PAGE_SIZE)
-        .await
-    {
-        Ok(rows) => rows,
-        Err(e) => {
-            warn!("failed to load beatmap leaderboard: {e}");
-            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-        }
+    let requester = user.as_ref().map(|u| u.id);
+    // v=3 Friends Ranking, v=4 Country Ranking; both need auth, and country
+    // ranking additionally needs a real country (not XX). Without them the
+    // tab is empty rather than leaking the global board.
+    let scope = match q.v {
+        Some(3) => user.as_ref().map(|u| StandingsScope::Friends(u.id)),
+        Some(4) => user.as_ref().and_then(|u| {
+            let country = u.country.trim().to_ascii_uppercase();
+            (country.len() == 2 && country != "XX").then_some(StandingsScope::Country(country))
+        }),
+        _ => Some(StandingsScope::Global),
+    };
+    let rows = match scope {
+        None => Vec::new(),
+        Some(scope) => match state
+            .db
+            .get_beatmap_standings(
+                &beatmap_md5,
+                mode,
+                rx,
+                exact_mods,
+                requester,
+                PAGE_SIZE,
+                &scope,
+            )
+            .await
+        {
+            Ok(rows) => rows,
+            Err(e) => {
+                warn!("failed to load beatmap leaderboard: {e}");
+                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+            }
+        },
     };
     let personal_best = rows
         .iter()
@@ -346,6 +369,9 @@ pub async fn submit_score(
         mut leaderboard_ranked,
         mut awards_pp,
         osu_path,
+        beatmap_status,
+        beatmap_display,
+        beatmap_stars,
     ) = match cached_map {
         Some((b, path)) => (
             b.id,
@@ -355,10 +381,13 @@ pub async fn submit_score(
             matches!(b.status, 2..=5),
             matches!(b.status, 2 | 3),
             path,
+            b.status,
+            format!("{} - {} [{}]", b.artist, b.title, b.version),
+            Some(b.stars),
         ),
         // Unknown beatmap (mode 0 = "unknown/convertible" here): the score is
         // already ineligible because `leaderboard_ranked` stays false.
-        None => (0, 0, 0, 0, false, false, None),
+        None => (0, 0, 0, 0, false, false, None, 0, String::new(), None),
     };
 
     if !beatmap_mode_permits_submission(beatmap_mode, mode) {
@@ -542,12 +571,12 @@ pub async fn submit_score(
             count_geki,
             perfect,
             mods,
-            grade,
+            grade: grade.clone(),
             accuracy,
             pp,
             passed,
             beatmap_ranked: leaderboard_ranked,
-            verification_status,
+            verification_status: verification_status.clone(),
         })
         .await
     {
@@ -557,6 +586,58 @@ pub async fn submit_score(
             return (StatusCode::INTERNAL_SERVER_ERROR, "error: no").into_response();
         }
     };
+
+    // Medals: evaluate on every successful submit (fail/unverified earn none).
+    let ranking_eligible = passed
+        && matches!(beatmap_status, 2 | 3)
+        && if is_std_rx {
+            is_score_rx_ranking_eligible(mode, 2, mods, &verification_status)
+        } else {
+            is_score_ranking_eligible(mode, 2, mods, &verification_status)
+        };
+    if let Err(e) = state
+        .db
+        .award_medals_for_score(
+            user.id,
+            &MedalScoreInput {
+                passed,
+                count_miss,
+                grade: grade.clone(),
+                pp,
+                stars: beatmap_stars,
+                mods,
+                ranking_eligible,
+                verification_status: verification_status.clone(),
+            },
+        )
+        .await
+    {
+        warn!("medal evaluation failed: {e}");
+    }
+
+    // Discord score feed (non-blocking; never delays or fails the submit).
+    if outcome.is_new_best && ranking_eligible {
+        maybe_send_score_webhook(
+            &state,
+            ScoreFeedEvent {
+                user_id: user.id,
+                username: user.username.clone(),
+                country: user.country.clone(),
+                beatmap_md5: beatmap_md5.clone(),
+                beatmap_display: beatmap_display.clone(),
+                set_id,
+                stars: beatmap_stars.unwrap_or(0.0),
+                grade: grade.clone(),
+                mods,
+                pp,
+                accuracy,
+                max_combo,
+                mode,
+                rx: is_std_rx,
+            },
+        )
+        .await;
+    }
 
     if passed {
         if let Some(bytes) = verified_replay_bytes {
@@ -622,6 +703,140 @@ pub async fn submit_score(
     );
 
     (StatusCode::OK, response_body).into_response()
+}
+
+/// One ranking-eligible new PB considered for the Discord score feed.
+struct ScoreFeedEvent {
+    user_id: i64,
+    username: String,
+    country: String,
+    beatmap_md5: String,
+    beatmap_display: String,
+    set_id: i64,
+    stars: f64,
+    grade: String,
+    mods: i64,
+    pp: f64,
+    accuracy: f64,
+    max_combo: i64,
+    mode: i64,
+    rx: bool,
+}
+
+/// Builds the Discord embed payload. Pure function for unit testing; the
+/// webhook URL itself is never part of the payload or any log line.
+fn build_score_feed_payload(
+    event: &ScoreFeedEvent,
+    clan_tag: Option<&str>,
+    map_rank: i64,
+    public_base_url: &str,
+) -> serde_json::Value {
+    let player = match clan_tag {
+        Some(tag) => format!("[{tag}] {} ({})", event.username, event.country),
+        None => format!("{} ({})", event.username, event.country),
+    };
+    let mods = format_mods(event.mods as u32);
+    let mods = if mods.is_empty() {
+        "NM".to_string()
+    } else {
+        mods
+    };
+    let mut embed = serde_json::json!({
+        "title": format!("{player} set a new #{} score!", map_rank.max(1)),
+        "description": format!(
+            "{} ({:.2}\u{2605})",
+            event.beatmap_display, event.stars
+        ),
+        "url": format!("{}/?beatmap={}", public_base_url.trim_end_matches('/'), event.beatmap_md5),
+        "color": if event.rx { 0x8e44ad } else { 0xed8ea6 },
+        "fields": [
+            { "name": "Grade", "value": event.grade, "inline": true },
+            { "name": "Mods", "value": mods, "inline": true },
+            { "name": "PP", "value": format!("{:.0}pp", event.pp), "inline": true },
+            { "name": "Accuracy", "value": format!("{:.2}%", event.accuracy), "inline": true },
+            { "name": "Combo", "value": format!("{}x", event.max_combo), "inline": true },
+            { "name": "Ruleset", "value": if event.rx { "RX" } else { "Vanilla" }, "inline": true },
+        ],
+    });
+    if event.set_id > 0 {
+        embed["thumbnail"] = serde_json::json!({
+            "url": format!(
+                "https://assets.ppy.sh/beatmaps/{}/covers/list.jpg",
+                event.set_id
+            )
+        });
+    }
+    serde_json::json!({ "embeds": [embed] })
+}
+
+/// Posts to the Discord score feed when the PB is a new map #1, or reaches
+/// the configured PP threshold. Fire-and-forget with a 5s timeout.
+async fn maybe_send_score_webhook(state: &AppState, event: ScoreFeedEvent) {
+    let Some(url_file) = state.config.score_webhook_url_file.clone() else {
+        return;
+    };
+    let min_pp = state.config.score_webhook_min_pp;
+    let map_rank = state
+        .db
+        .get_beatmap_standings(
+            &event.beatmap_md5,
+            event.mode,
+            event.rx,
+            None,
+            Some(event.user_id),
+            50,
+            &StandingsScope::Global,
+        )
+        .await
+        .ok()
+        .and_then(|rows| {
+            rows.into_iter()
+                .find(|r| r.user_id == event.user_id)
+                .map(|r| r.map_rank)
+        })
+        .unwrap_or(0);
+    let is_number_one = map_rank == 1;
+    if !is_number_one && !(min_pp > 0.0 && event.pp >= min_pp) {
+        return;
+    }
+    let clan_tag = state
+        .db
+        .get_user_clan(event.user_id)
+        .await
+        .ok()
+        .flatten()
+        .map(|c| c.tag);
+    let payload = build_score_feed_payload(
+        &event,
+        clan_tag.as_deref(),
+        if is_number_one { 1 } else { map_rank },
+        &state.config.public_base_url(),
+    );
+    let http = state.http.clone();
+    tokio::spawn(async move {
+        let raw = match tokio::fs::read_to_string(&url_file).await {
+            Ok(raw) => raw,
+            Err(_) => {
+                warn!("score webhook url file unreadable; skipping score feed");
+                return;
+            }
+        };
+        let url = raw.trim();
+        if !is_valid_discord_webhook_url(url) {
+            // Never log the URL itself.
+            warn!("score webhook url rejected by validation; skipping score feed");
+            return;
+        }
+        let result = http
+            .post(url)
+            .timeout(std::time::Duration::from_secs(5))
+            .json(&payload)
+            .send()
+            .await;
+        if result.is_err() {
+            warn!("score webhook delivery failed");
+        }
+    });
 }
 
 fn build_score_key(osuver: &str) -> [u8; 32] {
@@ -1026,6 +1241,42 @@ mod tests {
         assert!(has_unranked_mods(MOD_RELAX));
         assert!(has_unranked_mods(MOD_SCOREV2));
         assert!(!has_unranked_mods(8 | 16));
+    }
+
+    #[test]
+    fn score_feed_payload_has_embed_without_secrets() {
+        let event = ScoreFeedEvent {
+            user_id: 2,
+            username: "Player".to_string(),
+            country: "TH".to_string(),
+            beatmap_md5: "0123456789abcdef0123456789abcdef".to_string(),
+            beatmap_display: "Artist - Title [Insane]".to_string(),
+            set_id: 123,
+            stars: 5.25,
+            grade: "S".to_string(),
+            mods: 8 | 128,
+            pp: 210.4,
+            accuracy: 98.76,
+            max_combo: 1234,
+            mode: 0,
+            rx: true,
+        };
+        let payload = build_score_feed_payload(&event, Some("ALP"), 1, "https://example.invalid");
+        let text = payload.to_string();
+        assert!(text.contains("[ALP] Player (TH)"), "{text}");
+        assert!(text.contains("new #1"), "{text}");
+        assert!(text.contains("Artist - Title [Insane]"), "{text}");
+        assert!(text.contains("210pp") && text.contains("98.76%"), "{text}");
+        assert!(text.contains("RX"), "{text}");
+        assert!(
+            text.contains("assets.ppy.sh/beatmaps/123/covers/list.jpg"),
+            "{text}"
+        );
+        assert!(
+            text.contains("https://example.invalid/?beatmap=0123456789abcdef0123456789abcdef"),
+            "{text}"
+        );
+        assert!(!text.contains("webhooks"), "{text}");
     }
 
     #[test]

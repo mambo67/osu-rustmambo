@@ -241,11 +241,22 @@ async fn handle_packets(state: AppState, token: &str, body: &[u8]) -> Response {
                 debug!(%username, %channel, %content, "public chat message");
                 let mut w = PacketWriter::new();
                 w.write_send_message(&username, &content, &channel, user_id);
-                state.broadcast_channel(&channel, user_id, &w.finish());
-
-                if content.trim().starts_with('!') {
-                    handle_chat_command(&state, token, user_id, &username, &channel, &content)
-                        .await;
+                let bytes = w.finish();
+                if channel == "#spectator" {
+                    // Isolated per host: only that host + its spectators.
+                    if let Some(members) = state.spectator_group(user_id) {
+                        for member in members {
+                            if member != user_id {
+                                state.enqueue_for_user(member, &bytes);
+                            }
+                        }
+                    }
+                } else {
+                    state.broadcast_channel(&channel, user_id, &bytes);
+                    if content.trim().starts_with('!') {
+                        handle_chat_command(&state, token, user_id, &username, &channel, &content)
+                            .await;
+                    }
                 }
             }
             ClientPacket::SendPrivateMessage { target, content } => {
@@ -264,6 +275,18 @@ async fn handle_packets(state: AppState, token: &str, body: &[u8]) -> Response {
                     w.write_channel_join_success(&channel);
                     session.enqueue(&w.finish());
                 }
+            }
+            ClientPacket::StartSpectating(host_id) => {
+                state.start_spectating(user_id, host_id);
+            }
+            ClientPacket::StopSpectating => {
+                state.stop_spectating(user_id);
+            }
+            ClientPacket::SpectateFrames(raw) => {
+                state.forward_spectate_frames(user_id, &raw);
+            }
+            ClientPacket::CantSpectate => {
+                state.spectator_cant_spectate(user_id);
             }
             ClientPacket::FriendAdd(target_id) => {
                 handle_friend_change(&state, user_id, target_id, true).await;

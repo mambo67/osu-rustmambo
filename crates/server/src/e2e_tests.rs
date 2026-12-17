@@ -3035,3 +3035,543 @@ async fn community_social_features() {
         serde_json::json!({"ok": true, "friend": false, "mutual": false})
     );
 }
+
+#[tokio::test]
+async fn spectator_clans_medals_and_standings_scopes() {
+    let env = spawn_test_server("clans").await;
+    let client = reqwest::Client::new();
+    let base = format!("{}/api", env.base_url);
+    let beatmap_md5 = seed_fixture_beatmap(&env, 990003, 880003).await;
+
+    let register = |name: &'static str, country: &'static str| {
+        let client = client.clone();
+        let base = base.clone();
+        async move {
+            let auth: Value = client
+                .post(format!("{base}/auth/register"))
+                .json(&serde_json::json!({
+                    "username": name, "password": "password123",
+                    "email": format!("{name}@example.org"), "country": country
+                }))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            (
+                auth["user"]["id"].as_i64().unwrap(),
+                auth["token"].as_str().unwrap().to_string(),
+            )
+        }
+    };
+    let (host_id, host_token) = register("HostQA", "TH").await;
+    let (spec_id, spec_token) = register("SpecQA", "TH").await;
+    let (other_id, other_token) = register("OtherQA", "JP").await;
+    let (friend_id, friend_token) = register("FriendQA", "TH").await;
+
+    // Eligible scores for Host/Spec/Other on the fixture map.
+    let pool = sqlx::SqlitePool::connect(&format!(
+        "sqlite://{}",
+        env.base_dir.join("data/test.db").display()
+    ))
+    .await
+    .unwrap();
+    for (uid, score, pp) in [
+        (host_id, 1_000_000_i64, 120.0_f64),
+        (spec_id, 900_000, 100.0),
+        (other_id, 1_100_000, 150.0),
+    ] {
+        sqlx::query(
+            "INSERT INTO scores(user_id,beatmap_md5,mode,score,max_combo,count_300,count_100,count_50,count_miss,mods,grade,accuracy,pp,status,verification_status)
+             VALUES(?,?,0,?,1000,900,50,10,0,0,'S',99.0,?,2,'simulated_verified')",
+        )
+        .bind(uid)
+        .bind(&beatmap_md5)
+        .bind(score)
+        .bind(pp)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    pool.close().await;
+    env.db.recalculate_all_ranking_stats().await.unwrap();
+
+    // --- Friends (v=3) & Country (v=4) standings ---
+    // Host adds Spec as friend (one-way is enough for the friends tab).
+    let added = client
+        .post(format!("{base}/users/{spec_id}/friend"))
+        .bearer_auth(&host_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(added.status(), 200);
+    let pass_md5 = md5_hex(b"password123");
+    let get_scores = |v: u8, user: Option<&'static str>| {
+        let client = client.clone();
+        let url = format!(
+            "{}/web/osu-osz2-getscores.php?c={}&m=0&v={}{}",
+            env.base_url,
+            beatmap_md5,
+            v,
+            user.map(|u| format!("&us={u}&ha={pass_md5}"))
+                .unwrap_or_default()
+        );
+        async move { client.get(url).send().await.unwrap().text().await.unwrap() }
+    };
+    let friends_board = get_scores(3, Some("HostQA")).await;
+    assert!(friends_board.contains("HostQA"), "{friends_board}");
+    assert!(friends_board.contains("SpecQA"), "{friends_board}");
+    assert!(!friends_board.contains("OtherQA"), "{friends_board}");
+    let country_board = get_scores(4, Some("HostQA")).await;
+    assert!(country_board.contains("HostQA") && country_board.contains("SpecQA"));
+    assert!(!country_board.contains("OtherQA"), "{country_board}");
+    let jp_board = get_scores(4, Some("OtherQA")).await;
+    assert!(jp_board.contains("OtherQA"), "{jp_board}");
+    assert!(!jp_board.contains("HostQA"), "{jp_board}");
+    let anon_friends = get_scores(3, None).await;
+    assert!(!anon_friends.contains("HostQA"), "{anon_friends}");
+    let anon_country = get_scores(4, None).await;
+    assert!(!anon_country.contains("HostQA"), "{anon_country}");
+
+    // --- Clans ---
+    let no_token = client
+        .post(format!("{base}/clans"))
+        .json(&serde_json::json!({"name": "Alpha", "tag": "ALP"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(no_token.status(), 401);
+    assert!(no_token.json::<Value>().await.unwrap()["error"].is_string());
+    for bad in [
+        serde_json::json!({"name": "Al", "tag": "ALP"}),
+        serde_json::json!({"name": "Alpha", "tag": "A!"}),
+        serde_json::json!({"name": "Alpha", "tag": "TOOLONG7"}),
+        serde_json::json!({"name": "Alpha", "tag": "ALP", "description": "x".repeat(201)}),
+    ] {
+        let res = client
+            .post(format!("{base}/clans"))
+            .bearer_auth(&friend_token)
+            .json(&bad)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 400, "{bad}");
+    }
+    let alpha: Value = client
+        .post(format!("{base}/clans"))
+        .bearer_auth(&host_token)
+        .json(&serde_json::json!({"name": "Alpha", "tag": "ALP", "description": "first clan"}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let alpha_id = alpha["id"].as_i64().unwrap();
+    assert_eq!(alpha["owner_id"], host_id);
+    assert_eq!(alpha["member_count"], 1);
+
+    // Duplicate name (case-insensitive) conflicts.
+    let dup = client
+        .post(format!("{base}/clans"))
+        .bearer_auth(&friend_token)
+        .json(&serde_json::json!({"name": "alpha", "tag": "ZZZ"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dup.status(), 409);
+
+    let beta: Value = client
+        .post(format!("{base}/clans"))
+        .bearer_auth(&other_token)
+        .json(&serde_json::json!({"name": "Beta", "tag": "BET"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let beta_id = beta["id"].as_i64().unwrap();
+
+    for token in [&spec_token, &friend_token] {
+        let res = client
+            .post(format!("{base}/clans/{alpha_id}/join"))
+            .bearer_auth(token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 200);
+    }
+    // Already in a clan: join and create both conflict.
+    let join_again = client
+        .post(format!("{base}/clans/{beta_id}/join"))
+        .bearer_auth(&spec_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(join_again.status(), 409);
+    let create_again = client
+        .post(format!("{base}/clans"))
+        .bearer_auth(&spec_token)
+        .json(&serde_json::json!({"name": "Gamma", "tag": "GAM"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(create_again.status(), 409);
+    let join_missing = client
+        .post(format!("{base}/clans/999999/join"))
+        .bearer_auth(&friend_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(join_missing.status(), 404);
+
+    let clans: Value = client
+        .get(format!("{base}/clans"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let clan_rows = clans.as_array().unwrap();
+    assert_eq!(clan_rows.len(), 2);
+    // Alpha (Host+Spec PP) outranks Beta (Other PP).
+    assert_eq!(clan_rows[0]["id"], alpha_id);
+    assert_eq!(clan_rows[0]["member_count"], 3);
+    assert!(clan_rows[0]["total_pp"].as_f64().unwrap() > 0.0);
+    assert!(!clans.to_string().contains("example.org"));
+
+    let detail: Value = client
+        .get(format!("{base}/clans/{alpha_id}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(detail["members"].as_array().unwrap().len(), 3);
+    assert_eq!(detail["members"][0]["clan_role"], "owner");
+    assert!(!detail.to_string().contains("example.org"));
+    assert!(!detail.to_string().contains("password_hash"));
+    let missing = client
+        .get(format!("{base}/clans/999999"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), 404);
+    assert!(missing.json::<Value>().await.unwrap()["error"].is_string());
+
+    // [TAG] on leaderboard, recent scores and profile.
+    let leaderboard: Value = client
+        .get(format!("{base}/leaderboard?mode=0"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let host_row = leaderboard
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["user_id"] == host_id)
+        .unwrap();
+    assert_eq!(host_row["clan_tag"], "ALP");
+    let recent: Value = client
+        .get(format!("{base}/scores/recent"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(recent
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r["user_id"] == host_id && r["clan_tag"] == "ALP"));
+
+    // --- Medals ---
+    let earned = env
+        .db
+        .award_medals_for_score(
+            host_id,
+            &osu_aio_core::MedalScoreInput {
+                passed: true,
+                count_miss: 0,
+                grade: "XH".to_string(),
+                pp: 250.0,
+                stars: Some(5.5),
+                mods: 8 | 64,
+                ranking_eligible: true,
+                verification_status: "simulated_verified".to_string(),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(earned.contains(&"pp_200") && earned.contains(&"ss_rank"));
+    let profile: Value = client
+        .get(format!("{base}/users/{host_id}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(profile["clan"]["tag"], "ALP");
+    assert_eq!(profile["clan"]["name"], "Alpha");
+    let medal_ids: Vec<&str> = profile["medals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["id"].as_str().unwrap())
+        .collect();
+    for id in [
+        "first_pass",
+        "full_combo",
+        "ss_rank",
+        "pp_100",
+        "pp_200",
+        "star_5",
+        "mod_master",
+    ] {
+        assert!(medal_ids.contains(&id), "{id} in {medal_ids:?}");
+    }
+    assert!(!profile.to_string().contains("example.org"));
+
+    // Disband is owner-only.
+    let forbidden = client
+        .delete(format!("{base}/clans/{alpha_id}"))
+        .bearer_auth(&spec_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(forbidden.status(), 403);
+
+    // Owner leaves -> earliest member (Spec) becomes owner.
+    let left = client
+        .post(format!("{base}/clans/leave"))
+        .bearer_auth(&host_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(left.status(), 200);
+    let detail: Value = client
+        .get(format!("{base}/clans/{alpha_id}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(detail["owner_id"], spec_id);
+    assert_eq!(detail["member_count"], 2);
+    // Remaining members leave; last one deletes the clan.
+    for token in [&spec_token, &friend_token] {
+        let res = client
+            .post(format!("{base}/clans/leave"))
+            .bearer_auth(token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 200);
+    }
+    let gone = client
+        .get(format!("{base}/clans/{alpha_id}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(gone.status(), 404);
+    // Owner disbands Beta.
+    let disbanded = client
+        .delete(format!("{base}/clans/{beta_id}"))
+        .bearer_auth(&other_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(disbanded.status(), 200);
+    let clans: Value = client
+        .get(format!("{base}/clans"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(clans.as_array().unwrap().len(), 0);
+    let _ = friend_id;
+
+    // --- Spectator mode over Bancho ---
+    fn frame(id: u16, payload: &[u8]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&id.to_le_bytes());
+        bytes.push(0);
+        bytes.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(payload);
+        bytes
+    }
+    fn packets(bytes: &[u8]) -> Vec<(u16, Vec<u8>)> {
+        let mut out = Vec::new();
+        let mut offset = 0;
+        while offset + 7 <= bytes.len() {
+            let id = u16::from_le_bytes([bytes[offset], bytes[offset + 1]]);
+            let len = u32::from_le_bytes([
+                bytes[offset + 3],
+                bytes[offset + 4],
+                bytes[offset + 5],
+                bytes[offset + 6],
+            ]) as usize;
+            out.push((id, bytes[offset + 7..offset + 7 + len].to_vec()));
+            offset += 7 + len;
+        }
+        out
+    }
+    fn has_i32_packet(bytes: &[u8], id: u16, value: i32) -> bool {
+        packets(bytes)
+            .iter()
+            .any(|(pid, payload)| *pid == id && payload == &value.to_le_bytes())
+    }
+    fn has_channel_packet(bytes: &[u8], id: u16, channel: &str) -> bool {
+        packets(bytes)
+            .iter()
+            .any(|(pid, payload)| *pid == id && String::from_utf8_lossy(payload).contains(channel))
+    }
+    let bancho_login = |username: &'static str| {
+        let client = client.clone();
+        let base_url = env.base_url.clone();
+        let pass_md5 = pass_md5.clone();
+        async move {
+            let res = client
+                .post(format!("{base_url}/"))
+                .header("user-agent", "osu!")
+                .body(format!(
+                    "{username}\n{pass_md5}\nb20250101|420|0|deadbeef|\n"
+                ))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(res.status(), 200);
+            res.headers()
+                .get("cho-token")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or_default()
+                .to_string()
+        }
+    };
+    let send = |token: String, body: Vec<u8>| {
+        let client = client.clone();
+        let base_url = env.base_url.clone();
+        async move {
+            client
+                .post(format!("{base_url}/"))
+                .header("user-agent", "osu!")
+                .header("osu-token", token)
+                .body(body)
+                .send()
+                .await
+                .unwrap()
+                .bytes()
+                .await
+                .unwrap()
+                .to_vec()
+        }
+    };
+    let host_cho = bancho_login("HostQA").await;
+    let spec_cho = bancho_login("SpecQA").await;
+    let other_cho = bancho_login("OtherQA").await;
+    let friend_cho = bancho_login("FriendQA").await;
+    // Drain login queues.
+    for token in [&host_cho, &spec_cho, &other_cho, &friend_cho] {
+        send(token.clone(), Vec::new()).await;
+    }
+
+    // Spec starts spectating Host.
+    let spec_join = send(spec_cho.clone(), frame(16, &(host_id as i32).to_le_bytes())).await;
+    assert!(has_channel_packet(&spec_join, 64, "#spectator"));
+    let host_inbox = send(host_cho.clone(), Vec::new()).await;
+    assert!(
+        has_i32_packet(&host_inbox, 13, spec_id as i32),
+        "{host_inbox:?}"
+    );
+    assert!(has_channel_packet(&host_inbox, 64, "#spectator"));
+
+    // Other joins as fellow spectator.
+    let other_join = send(
+        other_cho.clone(),
+        frame(16, &(host_id as i32).to_le_bytes()),
+    )
+    .await;
+    assert!(has_i32_packet(&other_join, 42, spec_id as i32));
+    let spec_inbox = send(spec_cho.clone(), Vec::new()).await;
+    assert!(has_i32_packet(&spec_inbox, 42, other_id as i32));
+    let host_inbox = send(host_cho.clone(), Vec::new()).await;
+    assert!(has_i32_packet(&host_inbox, 13, other_id as i32));
+
+    // Frames from host reach both spectators verbatim.
+    send(host_cho.clone(), frame(18, &[1, 2, 3, 4])).await;
+    for token in [&spec_cho, &other_cho] {
+        let inbox = send(token.clone(), Vec::new()).await;
+        assert!(
+            packets(&inbox)
+                .iter()
+                .any(|(id, payload)| *id == 15 && payload == &[1, 2, 3, 4]),
+            "{inbox:?}"
+        );
+    }
+    // CantSpectate reaches the host.
+    send(spec_cho.clone(), frame(21, &[])).await;
+    let host_inbox = send(host_cho.clone(), Vec::new()).await;
+    assert!(has_i32_packet(&host_inbox, 22, spec_id as i32));
+
+    // Friend spectates Other, forming a separate #spectator group.
+    send(
+        friend_cho.clone(),
+        frame(16, &(other_id as i32).to_le_bytes()),
+    )
+    .await;
+    send(other_cho.clone(), Vec::new()).await;
+    let public = |sender: &str, content: &str| {
+        let mut payload = Vec::new();
+        write_osu_string(&mut payload, sender);
+        write_osu_string(&mut payload, content);
+        write_osu_string(&mut payload, "#spectator");
+        payload.extend_from_slice(&0_i32.to_le_bytes());
+        frame(1, &payload)
+    };
+    send(spec_cho.clone(), public("SpecQA", "hello-host-group")).await;
+    let host_text = String::from_utf8_lossy(&send(host_cho.clone(), Vec::new()).await).to_string();
+    let other_text =
+        String::from_utf8_lossy(&send(other_cho.clone(), Vec::new()).await).to_string();
+    let friend_text =
+        String::from_utf8_lossy(&send(friend_cho.clone(), Vec::new()).await).to_string();
+    assert!(host_text.contains("hello-host-group"), "{host_text}");
+    assert!(other_text.contains("hello-host-group"), "{other_text}");
+    assert!(!friend_text.contains("hello-host-group"), "{friend_text}");
+
+    send(friend_cho.clone(), public("FriendQA", "hello-other-group")).await;
+    let other_text =
+        String::from_utf8_lossy(&send(other_cho.clone(), Vec::new()).await).to_string();
+    let host_text = String::from_utf8_lossy(&send(host_cho.clone(), Vec::new()).await).to_string();
+    assert!(other_text.contains("hello-other-group"), "{other_text}");
+    assert!(!host_text.contains("hello-other-group"), "{host_text}");
+
+    // Spec stops: host + fellow notified, spec kicked from channel.
+    let spec_leave = send(spec_cho.clone(), frame(17, &[])).await;
+    assert!(has_channel_packet(&spec_leave, 66, "#spectator"));
+    let host_inbox = send(host_cho.clone(), Vec::new()).await;
+    assert!(has_i32_packet(&host_inbox, 14, spec_id as i32));
+    let other_inbox = send(other_cho.clone(), Vec::new()).await;
+    assert!(has_i32_packet(&other_inbox, 43, spec_id as i32));
+
+    // Host disconnects: remaining spectator (Other) is kicked cleanly.
+    send(host_cho.clone(), frame(2, &[])).await;
+    let other_inbox = send(other_cho.clone(), Vec::new()).await;
+    assert!(
+        has_channel_packet(&other_inbox, 66, "#spectator"),
+        "{other_inbox:?}"
+    );
+}

@@ -259,6 +259,7 @@ pub async fn recent_scores(
                         "ranking_eligible": s.ranking_eligible,
                         "has_replay": replay_file_exists(&state.config.data_dir, s.id),
                         "created_at": s.created_at,
+                        "clan_tag": s.clan_tag,
                     })
                 })
                 .collect();
@@ -382,6 +383,7 @@ pub async fn leaderboard(
                         "playcount": r.playcount,
                         "ranked_score": r.ranked_score,
                         "total_score": r.total_score,
+                        "clan_tag": r.clan_tag,
                     })
                 })
                 .collect();
@@ -456,6 +458,14 @@ pub async fn get_user(
         .get_rank_history(user.id, mode, rx)
         .await
         .unwrap_or_default();
+    let medals = state.db.list_user_medals(user.id).await.unwrap_or_default();
+    let clan = state
+        .db
+        .get_user_clan(user.id)
+        .await
+        .ok()
+        .flatten()
+        .map(|c| serde_json::json!({ "id": c.id, "tag": c.tag, "name": c.name }));
     let top_scores: Vec<serde_json::Value> = state
         .db
         .get_user_top_scores_for_ruleset(user.id, mode, rx, 10)
@@ -483,6 +493,8 @@ pub async fn get_user(
         "grade_counts": grade_counts,
         "has_banner": has_banner,
         "rank_history": rank_history,
+        "medals": medals,
+        "clan": clan,
         "ranking_eligible": global_rank.is_some(),
         "online": state.user_tokens.contains_key(&(user.id as i32)),
         "top_scores": top_scores,
@@ -1201,6 +1213,7 @@ pub async fn beatmap_board(
             None,
             None,
             q.limit.unwrap_or(50).clamp(1, 100),
+            &osu_aio_core::StandingsScope::Global,
         )
         .await
     else {
@@ -1458,5 +1471,167 @@ mod tests {
         // Untrusted direct peer trying to spoof CF-Connecting-IP -> ignored, uses peer IP
         let direct_spoof = extract_client_ip("192.0.2.99".parse().unwrap(), &headers, &trusted);
         assert_eq!(direct_spoof, "192.0.2.99");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Clans
+// ---------------------------------------------------------------------------
+
+fn serialize_clan(c: &osu_aio_core::ClanSummary) -> serde_json::Value {
+    serde_json::json!({
+        "id": c.id,
+        "name": c.name,
+        "tag": c.tag,
+        "description": c.description,
+        "owner_id": c.owner_id,
+        "owner_username": c.owner_username,
+        "member_count": c.member_count,
+        "total_pp": c.total_pp,
+        "created_at": c.created_at,
+    })
+}
+
+/// `GET /api/clans` — public clan leaderboard.
+pub async fn list_clans(State(state): State<AppState>) -> Response {
+    match state.db.list_clans().await {
+        Ok(rows) => Json(rows.iter().map(serialize_clan).collect::<Vec<_>>()).into_response(),
+        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+/// `GET /api/clans/{id}` — public clan detail + members (never email).
+pub async fn get_clan(State(state): State<AppState>, Path(id): Path<i64>) -> Response {
+    let clan = match state.db.get_clan(id).await {
+        Ok(Some(c)) => c,
+        Ok(None) => return json_error(StatusCode::NOT_FOUND, "clan not found"),
+        Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+    let members: Vec<serde_json::Value> = state
+        .db
+        .list_clan_members(id)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|m| {
+            serde_json::json!({
+                "user_id": m.user_id,
+                "username": m.username,
+                "country": m.country,
+                "role": role_from_privileges(m.privileges),
+                "clan_role": m.clan_role,
+                "pp": m.pp,
+                "online": state.user_tokens.contains_key(&(m.user_id as i32)),
+                "joined_at": m.joined_at,
+            })
+        })
+        .collect();
+    let mut body = serialize_clan(&clan);
+    body["members"] = serde_json::json!(members);
+    Json(body).into_response()
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CreateClanRequest {
+    pub name: String,
+    pub tag: String,
+    pub description: Option<String>,
+}
+
+/// `POST /api/clans` — create a clan (creator becomes owner).
+pub async fn create_clan(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<CreateClanRequest>,
+) -> Response {
+    let me = match require_auth_user(&state, &headers).await {
+        Ok(u) => u,
+        Err(err_res) => return err_res,
+    };
+    let name = req.name.trim().to_string();
+    let tag = req.tag.trim().to_string();
+    let description = req.description.unwrap_or_default().trim().to_string();
+    if !(3..=24).contains(&name.chars().count()) || name.chars().any(|c| c.is_control()) {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "clan name must be 3-24 characters without control characters",
+        );
+    }
+    if !(2..=6).contains(&tag.len()) || !tag.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "clan tag must be 2-6 ASCII letters or digits",
+        );
+    }
+    if description.chars().count() > 200 || description.chars().any(|c| c.is_control() && c != '\n')
+    {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "clan description must be at most 200 characters",
+        );
+    }
+    match state.db.create_clan(me.id, &name, &tag, &description).await {
+        Ok(clan) => (StatusCode::CREATED, Json(serialize_clan(&clan))).into_response(),
+        Err(CoreError::Validation(msg)) if msg == "conflict" => json_error(
+            StatusCode::CONFLICT,
+            "clan name/tag already taken or you already belong to a clan",
+        ),
+        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+/// `POST /api/clans/{id}/join`
+pub async fn join_clan(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> Response {
+    let me = match require_auth_user(&state, &headers).await {
+        Ok(u) => u,
+        Err(err_res) => return err_res,
+    };
+    match state.db.join_clan(me.id, id).await {
+        Ok(true) => Json(serde_json::json!({ "ok": true, "clan_id": id })).into_response(),
+        Ok(false) => json_error(StatusCode::NOT_FOUND, "clan not found"),
+        Err(CoreError::Validation(msg)) if msg == "conflict" => {
+            json_error(StatusCode::CONFLICT, "you already belong to a clan")
+        }
+        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+/// `POST /api/clans/leave`
+pub async fn leave_clan(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let me = match require_auth_user(&state, &headers).await {
+        Ok(u) => u,
+        Err(err_res) => return err_res,
+    };
+    match state.db.leave_clan(me.id).await {
+        Ok(Some(clan_id)) => {
+            Json(serde_json::json!({ "ok": true, "clan_id": clan_id })).into_response()
+        }
+        Ok(None) => json_error(StatusCode::BAD_REQUEST, "you do not belong to a clan"),
+        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+/// `DELETE /api/clans/{id}` — owner only.
+pub async fn delete_clan(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> Response {
+    let me = match require_auth_user(&state, &headers).await {
+        Ok(u) => u,
+        Err(err_res) => return err_res,
+    };
+    match state.db.delete_clan(me.id, id).await {
+        Ok(true) => Json(serde_json::json!({ "ok": true })).into_response(),
+        Ok(false) => json_error(StatusCode::NOT_FOUND, "clan not found"),
+        Err(CoreError::Validation(msg)) if msg == "forbidden" => json_error(
+            StatusCode::FORBIDDEN,
+            "only the clan owner can disband the clan",
+        ),
+        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
 }

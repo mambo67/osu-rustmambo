@@ -10,7 +10,8 @@ import {
   loadDashboardResults,
   readResponseJson,
 } from "./api";
-import { CountryChip, RoleBadge } from "./components/Badges";
+import { ClanTag, CountryChip, RoleBadge } from "./components/Badges";
+import { ClansView } from "./components/ClansView";
 import { CommunityPanel } from "./components/CommunityPanel";
 import { ConnectGuideCard } from "./components/ConnectGuideCard";
 import { BeatmapBrowser } from "./components/BeatmapBrowser";
@@ -42,7 +43,7 @@ import {
   RULESET_TABS,
 } from "./utils";
 
-type ViewTab = "beatmap" | "beatmaps" | "overview" | "profile" | "connect";
+type ViewTab = "beatmap" | "beatmaps" | "overview" | "profile" | "connect" | "clans";
 
 interface InitialRoute {
   tab: ViewTab;
@@ -87,6 +88,9 @@ function readInitialRoute(): InitialRoute {
   }
   if (params.get("view") === "beatmaps") {
     return { tab: "beatmaps", playerId: null, mode, rx, country };
+  }
+  if (params.get("view") === "clans") {
+    return { tab: "clans", playerId: null, mode, rx, country };
   }
   return { tab: "overview", playerId: null, mode, rx, country };
 }
@@ -199,7 +203,7 @@ export default function App() {
           url.searchParams.set("rx", "1");
         }
       }
-    } else if (tab === "connect" || tab === "beatmaps") {
+    } else if (tab === "connect" || tab === "beatmaps" || tab === "clans") {
       url.searchParams.set("view", tab);
     } else if (tab === "overview") {
       const resolvedMode = targetMode ?? 0;
@@ -719,6 +723,17 @@ export default function App() {
             </button>
             <button
               type="button"
+              className={`btn nav-btn ${activeView === "clans" ? "active" : ""}`}
+              onClick={() => {
+                setActiveView("clans");
+                setSelectedPlayerId(null);
+                syncUrl("clans", null);
+              }}
+            >
+              Clans
+            </button>
+            <button
+              type="button"
               className={`btn nav-btn ${activeView === "connect" ? "active" : ""}`}
               onClick={() => {
                 setActiveView("connect");
@@ -862,6 +877,13 @@ export default function App() {
             <BeatmapBrowser
               refreshRevision={refreshRevision}
               onOpenMap={(md5, mapMode) => openMap(md5, mapMode, false)}
+            />
+          ) : activeView === "clans" ? (
+            <ClansView
+              token={currentUser ? token : ""}
+              currentUserId={currentUser?.id ?? null}
+              refreshRevision={refreshRevision}
+              onOpenPlayer={(id) => openProfile(id, 0, false)}
             />
           ) : activeView === "connect" ? (
             <>
@@ -1055,6 +1077,7 @@ export default function App() {
                                       height={24}
                                     />
                                     <CountryChip code={row.country} />
+                                    <ClanTag tag={row.clan_tag} />
                                     <button
                                       type="button"
                                       className="link-btn"

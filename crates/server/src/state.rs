@@ -182,6 +182,10 @@ pub struct AppState {
     /// `set:<set_id>`. Prevents repeated upstream calls for maps/files that
     /// mirrors do not have (or recently failed to serve).
     pub beatmap_negative_cache: Arc<DashMap<String, NegativeCacheEntry>>,
+    /// Spectator relations: spectator user_id -> host user_id.
+    pub spectating: Arc<DashMap<i32, i32>>,
+    /// Spectator relations: host user_id -> set of spectator user_ids.
+    pub spectators: Arc<DashMap<i32, HashSet<i32>>>,
 }
 
 impl AppState {
@@ -205,6 +209,8 @@ impl AppState {
             score_rate_limits: Arc::new(DashMap::new()),
             direct_search_cache: Arc::new(DashMap::new()),
             beatmap_negative_cache: Arc::new(DashMap::new()),
+            spectating: Arc::new(DashMap::new()),
+            spectators: Arc::new(DashMap::new()),
         }
     }
 
@@ -360,8 +366,136 @@ impl AppState {
             .map(|s| s.user_id)
     }
 
+    fn enqueue_packet(&self, user_id: i32, build: impl FnOnce(&mut PacketWriter)) {
+        let mut w = PacketWriter::new();
+        build(&mut w);
+        self.enqueue_for_user(user_id, &w.finish());
+    }
+
+    fn set_spectator_channel(&self, user_id: i32, joined: bool) {
+        if let Some(token_ref) = self.user_tokens.get(&user_id) {
+            if let Some(mut session) = self.sessions.get_mut(token_ref.value()) {
+                if joined {
+                    session.channels.insert("#spectator".to_string());
+                } else {
+                    session.channels.remove("#spectator");
+                }
+            }
+        }
+    }
+
+    /// Starts spectating `host_id`. Rejects bot/self/offline hosts; switching
+    /// hosts first leaves the previous host cleanly.
+    pub fn start_spectating(&self, user_id: i32, host_id: i32) -> bool {
+        if host_id <= 1 || host_id == user_id || !self.user_tokens.contains_key(&host_id) {
+            return false;
+        }
+        if self.spectating.get(&user_id).map(|h| *h) == Some(host_id) {
+            return true;
+        }
+        self.stop_spectating(user_id);
+        let existing: Vec<i32> = self
+            .spectators
+            .get(&host_id)
+            .map(|set| set.iter().copied().collect())
+            .unwrap_or_default();
+        self.spectating.insert(user_id, host_id);
+        self.spectators.entry(host_id).or_default().insert(user_id);
+
+        if existing.is_empty() {
+            self.set_spectator_channel(host_id, true);
+            self.enqueue_packet(host_id, |w| w.write_channel_join_success("#spectator"));
+        }
+        self.enqueue_packet(host_id, |w| w.write_spectator_joined(user_id));
+        for fellow in &existing {
+            self.enqueue_packet(*fellow, |w| w.write_fellow_spectator_joined(user_id));
+        }
+        self.set_spectator_channel(user_id, true);
+        self.enqueue_packet(user_id, |w| {
+            w.write_channel_join_success("#spectator");
+            for fellow in &existing {
+                w.write_fellow_spectator_joined(*fellow);
+            }
+        });
+        true
+    }
+
+    /// Stops spectating (if any), notifying host and fellow spectators and
+    /// closing the `#spectator` channel when the last spectator leaves.
+    pub fn stop_spectating(&self, user_id: i32) -> Option<i32> {
+        let (_, host_id) = self.spectating.remove(&user_id)?;
+        let remaining: Vec<i32> = {
+            let mut entry = self.spectators.get_mut(&host_id)?;
+            entry.remove(&user_id);
+            entry.iter().copied().collect()
+        };
+        self.enqueue_packet(host_id, |w| w.write_spectator_left(user_id));
+        for fellow in &remaining {
+            self.enqueue_packet(*fellow, |w| w.write_fellow_spectator_left(user_id));
+        }
+        self.set_spectator_channel(user_id, false);
+        self.enqueue_packet(user_id, |w| w.write_channel_kick("#spectator"));
+        if remaining.is_empty() {
+            self.spectators.remove(&host_id);
+            self.set_spectator_channel(host_id, false);
+            self.enqueue_packet(host_id, |w| w.write_channel_kick("#spectator"));
+        }
+        Some(host_id)
+    }
+
+    /// Forwards raw spectator frames from a host to all of its spectators.
+    pub fn forward_spectate_frames(&self, host_id: i32, raw: &[u8]) {
+        let targets: Vec<i32> = self
+            .spectators
+            .get(&host_id)
+            .map(|set| set.iter().copied().collect())
+            .unwrap_or_default();
+        if targets.is_empty() {
+            return;
+        }
+        let mut w = PacketWriter::new();
+        w.write_spectate_frames(raw);
+        let bytes = w.finish();
+        for target in targets {
+            self.enqueue_for_user(target, &bytes);
+        }
+    }
+
+    /// Tells the host that this spectator cannot spectate right now.
+    pub fn spectator_cant_spectate(&self, user_id: i32) {
+        if let Some(host_id) = self.spectating.get(&user_id).map(|h| *h) {
+            self.enqueue_packet(host_id, |w| w.write_spectator_cant_spectate(user_id));
+        }
+    }
+
+    /// Members of the `#spectator` group `user_id` belongs to (host +
+    /// spectators of that one host), or `None` when not in any group. This
+    /// keeps spectator chat isolated per host.
+    pub fn spectator_group(&self, user_id: i32) -> Option<Vec<i32>> {
+        let host_id = if self.spectators.contains_key(&user_id) {
+            user_id
+        } else {
+            self.spectating.get(&user_id).map(|h| *h)?
+        };
+        let mut members = vec![host_id];
+        if let Some(set) = self.spectators.get(&host_id) {
+            members.extend(set.iter().copied());
+        }
+        Some(members)
+    }
+
     /// Disconnects any existing session for `user_id` and notifies peers.
     pub fn disconnect_user(&self, user_id: i32) {
+        // Spectator cleanup: leave any host we watch, and if we are a host,
+        // clear all spectators with a clean channel kick.
+        self.stop_spectating(user_id);
+        if let Some((_, watchers)) = self.spectators.remove(&user_id) {
+            for watcher in watchers {
+                self.spectating.remove(&watcher);
+                self.set_spectator_channel(watcher, false);
+                self.enqueue_packet(watcher, |w| w.write_channel_kick("#spectator"));
+            }
+        }
         if let Some((_, old_token)) = self.user_tokens.remove(&user_id) {
             self.sessions.remove(&old_token);
             let mut writer = PacketWriter::new();

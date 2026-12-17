@@ -19,6 +19,15 @@ export function GradeBadge({ grade }: { grade: string }) {
   return <span className={`grade-badge grade-${gradeTone(grade)}`}>{grade}</span>;
 }
 
+export function ClanTag({ tag }: { tag?: string | null }) {
+  if (!tag) return null;
+  return (
+    <span className="clan-tag" title={`Clan [${tag}]`}>
+      [{tag}]
+    </span>
+  );
+}
+
 export function CountryChip({ code }: { code: string }) {
   const clean = (code || "XX").trim().toUpperCase() || "XX";
   const flag = countryFlag(clean);
