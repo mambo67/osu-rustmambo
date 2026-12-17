@@ -571,6 +571,84 @@ pub async fn list_beatmaps(State(state): State<AppState>) -> Response {
     }
 }
 
+#[derive(Debug, Deserialize)]
+pub struct BeatmapSearchQuery {
+    pub q: Option<String>,
+    pub mode: Option<i64>,
+    pub status: Option<i64>,
+    pub min_stars: Option<f64>,
+    pub max_stars: Option<f64>,
+    pub limit: Option<i64>,
+    pub offset: Option<i64>,
+}
+
+/// `GET /api/beatmaps/search`
+///
+/// Public beatmap browser over locally cached metadata only; this handler
+/// never queries a mirror. Response items contain public map fields plus
+/// `score_count` (scores stored on this server, excluding BanchoBot).
+pub async fn search_beatmaps(
+    State(state): State<AppState>,
+    Query(q): Query<BeatmapSearchQuery>,
+) -> Response {
+    if let Some(mode) = q.mode {
+        if !(0..=3).contains(&mode) {
+            return json_error(StatusCode::BAD_REQUEST, "invalid mode (expected 0..=3)");
+        }
+    }
+    if let Some(status) = q.status {
+        if !matches!(status, 0 | 2 | 3 | 4 | 5) {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                "invalid status (allowed: 0=Pending, 2=Ranked, 3=Approved, 4=Qualified, 5=Loved)",
+            );
+        }
+    }
+    for stars in [q.min_stars, q.max_stars].into_iter().flatten() {
+        if !stars.is_finite() || stars < 0.0 {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                "min_stars/max_stars must be finite and >= 0",
+            );
+        }
+    }
+    if let (Some(min), Some(max)) = (q.min_stars, q.max_stars) {
+        if min > max {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                "min_stars must not exceed max_stars",
+            );
+        }
+    }
+    let limit = q.limit.unwrap_or(24).clamp(1, 50);
+    let offset = q.offset.unwrap_or(0).max(0);
+    match state
+        .db
+        .search_beatmaps(
+            q.q.as_deref(),
+            q.mode,
+            q.status,
+            q.min_stars,
+            q.max_stars,
+            limit,
+            offset,
+        )
+        .await
+    {
+        Ok((items, total)) => Json(serde_json::json!({
+            "items": items,
+            "total": total,
+            "limit": limit,
+            "offset": offset,
+        }))
+        .into_response(),
+        Err(_) => json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Beatmap search unavailable",
+        ),
+    }
+}
+
 /// `POST /api/beatmaps/sync` (Admin/Owner required; optionally `?md5=...`)
 pub async fn sync_beatmaps(
     State(state): State<AppState>,
@@ -864,12 +942,21 @@ pub async fn upload_avatar(State(state): State<AppState>, req: axum::extract::Re
     let Some(fmt) = crate::assets::avatar_format(&data) else {
         return invalid();
     };
+    // Normalize every accepted avatar to a center-cropped 256x256 PNG. PNG is
+    // supported by both the web UI and the osu!stable client, and it keeps
+    // transparency from PNG/WebP uploads. The original upload is never stored.
     let decoded = tokio::task::spawn_blocking(move || {
         let mut reader = image::ImageReader::with_format(std::io::Cursor::new(&data), fmt);
         let mut limits = image::Limits::default();
         limits.max_alloc = Some(64 * 1024 * 1024);
+        limits.max_image_width = Some(8192);
+        limits.max_image_height = Some(8192);
         reader.limits(limits);
-        reader.decode().ok().map(|_| data)
+        let image = reader.decode().ok()?;
+        let resized = image.resize_to_fill(256, 256, image::imageops::FilterType::Lanczos3);
+        let mut png = std::io::Cursor::new(Vec::new());
+        resized.write_to(&mut png, image::ImageFormat::Png).ok()?;
+        Some(png.into_inner())
     })
     .await;
     let Ok(Some(data)) = decoded else {

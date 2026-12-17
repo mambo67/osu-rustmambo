@@ -1818,6 +1818,217 @@ async fn community_search_and_map_boards() {
 }
 
 #[tokio::test]
+async fn beatmap_search_filters_pagination_and_privacy() {
+    let env = spawn_test_server("beatmap-search").await;
+    let maps = [
+        (
+            920001,
+            "a",
+            "Blue Sky",
+            "Aurora",
+            "Insane",
+            "MapperOne",
+            0,
+            2,
+            5.5,
+        ),
+        (
+            920002,
+            "b",
+            "blue moon",
+            "Luna",
+            "Hard",
+            "Someone",
+            0,
+            5,
+            3.0,
+        ),
+        (
+            920003,
+            "c",
+            "100%_Fun\\Day",
+            "Party",
+            "Extra",
+            "MapperOne",
+            1,
+            2,
+            7.25,
+        ),
+        (
+            920004,
+            "d",
+            "Quiet Rain",
+            "Aurora",
+            "Easy",
+            "Calm",
+            3,
+            0,
+            1.2,
+        ),
+    ];
+    for (id, ch, title, artist, version, creator, mode, status, stars) in maps {
+        env.db
+            .upsert_beatmap(&BeatmapRecord {
+                id,
+                set_id: id + 1,
+                md5: ch.repeat(32),
+                title: title.to_string(),
+                artist: artist.to_string(),
+                version: version.to_string(),
+                creator: creator.to_string(),
+                mode,
+                status,
+                stars,
+                bpm: 180.0,
+                max_combo: 1000,
+            })
+            .await
+            .unwrap();
+    }
+    let pool = sqlx::SqlitePool::connect(&format!(
+        "sqlite://{}",
+        env.base_dir.join("data/test.db").display()
+    ))
+    .await
+    .unwrap();
+    sqlx::raw_sql(
+        "INSERT INTO users(id,username,safe_name,email,password_hash) VALUES
+            (2,'Searcher','searcher','s@example.org','!'),
+            (3,'Other','other','o@example.org','!')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    // Map a: two real scores plus a BanchoBot score that must not be counted.
+    for (uid, ch) in [(2, "a"), (3, "a"), (1, "a"), (2, "b"), (2, "c")] {
+        sqlx::query(
+            "INSERT INTO scores(user_id,beatmap_md5,mode,score,max_combo,count_300,count_100,count_50,count_miss,mods,grade,accuracy,pp,status,verification_status)
+             VALUES(?,?,0,1000,10,10,0,0,0,0,'X',100,10,2,'simulated_verified')",
+        )
+        .bind(uid)
+        .bind(ch.repeat(32))
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    pool.close().await;
+
+    let client = reqwest::Client::new();
+    let base = format!("{}/api/beatmaps/search", env.base_url);
+    let get = |qs: &str| {
+        let client = client.clone();
+        let url = format!("{base}?{qs}");
+        async move {
+            client
+                .get(url)
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json::<Value>()
+                .await
+                .unwrap()
+        }
+    };
+
+    // Case-insensitive substring over title/artist/version/creator.
+    for (qs, total) in [
+        ("q=BLUE", 2),
+        ("q=aurora", 2),
+        ("q=insane", 1),
+        ("q=mapperone", 2),
+        ("q=nothing-matches-this", 0),
+    ] {
+        let data = get(qs).await;
+        assert_public(&data);
+        assert_eq!(data["total"], total, "{qs}");
+        assert_eq!(
+            data["items"].as_array().unwrap().len(),
+            total as usize,
+            "{qs}"
+        );
+    }
+    let blue = get("q=BLUE").await;
+    assert_eq!(blue["items"][0]["title"], "Blue Sky");
+    assert_eq!(
+        blue["items"][0]["score_count"], 2,
+        "BanchoBot must be excluded"
+    );
+    assert_eq!(blue["items"][1]["score_count"], 1);
+    assert_eq!(blue["items"][0].as_object().unwrap().len(), 13);
+
+    // LIKE wildcards in the query match literally.
+    for qs in ["q=%25", "q=_", "q=%5C"] {
+        let data = get(qs).await;
+        assert_eq!(data["total"], 1, "{qs}");
+        assert_eq!(data["items"][0]["id"], 920003, "{qs}");
+    }
+
+    // Mode/status/star filters.
+    for (qs, total) in [
+        ("mode=1", 1),
+        ("mode=0", 2),
+        ("status=5", 1),
+        ("status=0", 1),
+        ("status=2", 2),
+        ("min_stars=5", 2),
+        ("max_stars=3", 2),
+        ("min_stars=3&max_stars=6", 2),
+        ("q=aurora&max_stars=2", 1),
+    ] {
+        let data = get(qs).await;
+        assert_public(&data);
+        assert_eq!(data["total"], total, "{qs}");
+    }
+
+    // Pagination, clamping and ordering (score_count desc first).
+    let page1 = get("limit=2&offset=0").await;
+    assert_eq!(page1["total"], 4);
+    assert_eq!(page1["limit"], 2);
+    assert_eq!(page1["offset"], 0);
+    assert_eq!(page1["items"][0]["id"], 920001);
+    assert_eq!(page1["items"].as_array().unwrap().len(), 2);
+    let page2 = get("limit=2&offset=2").await;
+    assert_eq!(page2["items"].as_array().unwrap().len(), 2);
+    assert_eq!(page2["items"][1]["id"], 920004);
+    assert_eq!(page2["items"][1]["score_count"], 0);
+    let clamped = get("limit=100&offset=-5").await;
+    assert_eq!(clamped["limit"], 50);
+    assert_eq!(clamped["offset"], 0);
+    assert_eq!(clamped["items"].as_array().unwrap().len(), 4);
+    let beyond = get("offset=99").await;
+    assert_eq!(beyond["total"], 4);
+    assert!(beyond["items"].as_array().unwrap().is_empty());
+
+    // Invalid filters are rejected, not silently ignored.
+    for qs in [
+        "mode=4",
+        "mode=-1",
+        "status=1",
+        "min_stars=6&max_stars=5",
+        "min_stars=NaN",
+    ] {
+        let res = client.get(format!("{base}?{qs}")).send().await.unwrap();
+        assert_eq!(res.status(), 400, "{qs}");
+        assert!(res.json::<Value>().await.unwrap()["error"].is_string());
+    }
+
+    // The legacy staff list endpoint keeps its original shape.
+    let legacy: Value = client
+        .get(format!("{}/api/beatmaps", env.base_url))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(legacy.as_array().unwrap().len(), 4);
+}
+
+#[tokio::test]
 async fn community_avatar_lifecycle() {
     use image::ImageFormat::{Jpeg, Png, WebP};
     let env = spawn_test_server("avatars").await;
@@ -1841,10 +2052,14 @@ async fn community_avatar_lifecycle() {
     assert_eq!(client.post(&url).send().await.unwrap().status(), 401);
     assert_eq!(client.delete(&url).send().await.unwrap().status(), 401);
     for fmt in [Png, Jpeg, WebP] {
+        // Non-square input must be center-cropped and resized to 256x256 PNG,
+        // whatever supported format was uploaded.
+        let source =
+            image::DynamicImage::ImageRgba8(image::ImageBuffer::from_fn(400, 200, |x, y| {
+                image::Rgba([(x % 256) as u8, (y % 256) as u8, ((x + y) % 256) as u8, 255])
+            }));
         let mut buf = std::io::Cursor::new(Vec::new());
-        image::DynamicImage::new_rgb8(2, 2)
-            .write_to(&mut buf, fmt)
-            .unwrap();
+        source.write_to(&mut buf, fmt).unwrap();
         let bytes = buf.into_inner();
         let post = client.post(&url).bearer_auth(bearer);
         let post = if fmt == Jpeg {
@@ -1870,13 +2085,17 @@ async fn community_avatar_lifecycle() {
         ] {
             let res = req.send().await.unwrap();
             assert_eq!(res.status(), 200);
-            assert_eq!(res.headers()["content-type"], fmt.to_mime_type());
+            assert_eq!(res.headers()["content-type"], "image/png");
             assert_eq!(res.headers()["x-content-type-options"], "nosniff");
             assert_eq!(
                 res.headers()["cache-control"],
                 "public, max-age=60, must-revalidate"
             );
-            assert_eq!(res.bytes().await.unwrap(), bytes);
+            let served = res.bytes().await.unwrap();
+            assert_ne!(served, bytes);
+            assert_eq!(image::guess_format(&served).unwrap(), Png);
+            let decoded = image::load_from_memory(&served).unwrap();
+            assert_eq!((decoded.width(), decoded.height()), (256, 256));
         }
     }
     for (body, code) in [
@@ -1908,7 +2127,7 @@ async fn community_avatar_lifecycle() {
     }
     assert_eq!(
         client.get(&view).send().await.unwrap().headers()["content-type"],
-        "image/webp"
+        "image/png"
     );
     assert_eq!(
         client

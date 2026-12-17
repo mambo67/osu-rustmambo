@@ -9,9 +9,9 @@ use crate::auth::{
 };
 use crate::models::{
     is_relax_mod, is_score_ranking_eligible, is_score_rx_ranking_eligible, BeatmapRecord,
-    BeatmapScoreEntry, ChannelRecord, LeaderboardEntry, NewScoreInput, RecentScoreActivity,
-    ReplayScoreMetadata, ScoreSubmissionOutcome, ServerOverviewStats, UserRecord, UserScoreEntry,
-    UserStatsRecord, PRIV_FULL_OWNER, PRIV_PLAYER,
+    BeatmapScoreEntry, BeatmapSearchRow, ChannelRecord, LeaderboardEntry, NewScoreInput,
+    RecentScoreActivity, ReplayScoreMetadata, ScoreSubmissionOutcome, ServerOverviewStats,
+    UserRecord, UserScoreEntry, UserStatsRecord, PRIV_FULL_OWNER, PRIV_PLAYER,
 };
 use crate::CoreError;
 
@@ -1394,6 +1394,78 @@ impl Database {
                 .fetch_all(&self.pool)
                 .await?;
         Ok(rows)
+    }
+
+    /// Searches cached beatmap metadata for the public beatmap browser.
+    ///
+    /// `query` is a case-insensitive substring match over title, artist,
+    /// version (difficulty name) and creator; LIKE wildcards in the query are
+    /// escaped so `%`, `_` and `\` match literally. `score_count` counts all
+    /// scores stored on this server for the map, excluding BanchoBot
+    /// (`user_id = 1`). Returns the page plus the total number of matches.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn search_beatmaps(
+        &self,
+        query: Option<&str>,
+        mode: Option<i64>,
+        status: Option<i64>,
+        min_stars: Option<f64>,
+        max_stars: Option<f64>,
+        limit: i64,
+        offset: i64,
+    ) -> Result<(Vec<BeatmapSearchRow>, i64), CoreError> {
+        let pattern = query.map(str::trim).filter(|q| !q.is_empty()).map(|q| {
+            let escaped = q
+                .replace('\\', r"\\")
+                .replace('%', r"\%")
+                .replace('_', r"\_");
+            format!("%{escaped}%")
+        });
+        let limit = limit.clamp(1, 50);
+        let offset = offset.max(0);
+        // One fixed WHERE clause with nullable binds keeps every filter
+        // optional without building SQL from user input.
+        let where_clause = r"
+            WHERE (?1 IS NULL
+                   OR b.title LIKE ?1 ESCAPE '\'
+                   OR b.artist LIKE ?1 ESCAPE '\'
+                   OR b.version LIKE ?1 ESCAPE '\'
+                   OR b.creator LIKE ?1 ESCAPE '\')
+              AND (?2 IS NULL OR b.mode = ?2)
+              AND (?3 IS NULL OR b.status = ?3)
+              AND (?4 IS NULL OR b.stars >= ?4)
+              AND (?5 IS NULL OR b.stars <= ?5)";
+        let total: i64 =
+            sqlx::query_scalar(&format!("SELECT COUNT(*) FROM beatmaps b {where_clause}"))
+                .bind(&pattern)
+                .bind(mode)
+                .bind(status)
+                .bind(min_stars)
+                .bind(max_stars)
+                .fetch_one(&self.pool)
+                .await?;
+        let rows = sqlx::query_as::<_, BeatmapSearchRow>(&format!(
+            "SELECT b.id, b.set_id, b.md5, b.title, b.artist, b.version,
+                    b.creator, b.mode, b.status, b.stars, b.bpm, b.max_combo,
+                    COUNT(s.id) AS score_count
+             FROM beatmaps b
+             LEFT JOIN scores s ON s.beatmap_md5 = b.md5 AND s.user_id != 1
+             {where_clause}
+             GROUP BY b.md5
+             ORDER BY score_count DESC, b.stars DESC,
+                      b.title COLLATE NOCASE ASC, b.id ASC
+             LIMIT ?6 OFFSET ?7"
+        ))
+        .bind(&pattern)
+        .bind(mode)
+        .bind(status)
+        .bind(min_stars)
+        .bind(max_stars)
+        .bind(limit)
+        .bind(offset)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok((rows, total))
     }
 
     /// Lists configured public Bancho channels.

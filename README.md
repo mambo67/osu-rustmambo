@@ -6,6 +6,7 @@ An all-in-one **osu!stable** private server compiled into a **single binary**:
 - **Score Submission, Replays & osu!direct** (`crates/core`, `crates/server`) — Decrypts Rijndael-256 CBC (`osu!-scoreburgr---------`) score payloads, automatically fetches & caches beatmap metadata and `.osu` files from Bancho mirrors (`catboy.best` / `osu.direct`) with Bancho-accurate ranked statuses, computes PP via **rosu-pp**, saves & serves `.osr` replays (`/web/osu-getreplay.php`), supports in-game **osu!direct** search (`/web/osu-search.php`, `/web/osu-search-set.php`), and recalculates weighted PP and global ranks in real time.
 - **Embedded Database & Role System** (`crates/core`) — **SQLite** (`sqlx` with WAL mode and compile-time embedded migrations, including isolated `user_stats_rx` for `osu!standard (RX)`), Argon2id + MD5 authentication, and bitflag roles (`Owner`, `Admin`, `Mod`, `BAT`, `Supporter`, `Player`).
 - **Web Server & Embedded React SPA** (`crates/server`, `frontend/`) — **Axum** backend + **React / TypeScript / Vite** frontend bundled directly into the Rust executable via `rust-embed`, featuring `osu!standard` and standalone `osu!standard (RX)` leaderboards, player profiles (`Global Rank: Unranked` when no eligible scores exist), recent verified plays, connection guide, registration/login, and an Owner/Staff control panel.
+- **Community & Beatmap Browser** — Public player search (`GET /api/users/search`), a Beatmaps tab (`?view=beatmaps`) backed by `GET /api/beatmaps/search` over locally cached metadata (title/artist/difficulty/mapper search with mode, status and star-range filters, pagination, and per-map score counts), per-beatmap leaderboards (`GET /api/beatmaps/{md5}`) with a friendly "metadata not cached / unsubmitted" state for unknown maps, and custom avatars: uploads (PNG/JPEG/WebP, ≤ 2 MiB) are center-cropped and resized to **256×256 PNG** and served from `GET /a/{id}` for both the web UI and the osu!stable client.
 
 ## Project Structure
 
@@ -111,6 +112,48 @@ Send commands in `#osu` (public channels) or via PM to **BanchoBot**:
 - `Relax` only checks cursor/slider reachability (`cursor_simulated`).
 - `Taiko`, `Catch`, `Mania`, and `Autopilot` are not frame-simulated. Subsidiary-mode `structural_only` plays on Ranked/Approved maps may count toward the Beta leaderboards described above (clean mods only; `osu!standard` still requires `simulated_verified`), but they are not fully anti-cheat verified — raw LZMA frames cannot be bound to the claimed hit counts/score the way osu!standard simulation binds them.
 - Behavioral heuristics (aim-assist, timewarp, replay-stealing) are not yet implemented.
+
+## Web API
+
+All JSON error responses use the shape `{ "error": "..." }`. Public endpoints never expose private account data (such as `email`, password hashes, or session tokens).
+
+### Public endpoints
+
+| Endpoint | Description |
+| --- | --- |
+| `GET /api/health` | Server status, name, domain, port and embedded Git commit |
+| `GET /api/stats` | Online/registered users, total scores and cached beatmaps |
+| `GET /api/online` | Players currently online on Bancho |
+| `GET /api/leaderboard?mode=0..3&limit=&rx=1` | Global leaderboard (`rx=1` selects the isolated osu!standard Relax board) |
+| `GET /api/scores/recent?limit=&rx=1` | Recent ranking-eligible score activity |
+| `GET /api/replays/{score_id}` | Download a stored `.osr` replay |
+| `GET /api/users/search?q=&limit=` | Case-insensitive player search (public fields only; BanchoBot excluded) |
+| `GET /api/users/{id}?mode=0..3&rx=1` | Public player profile, stats, top and recent scores |
+| `GET /api/beatmaps` | Cached beatmap list (used by the Staff panel) |
+| `GET /api/beatmaps/search?q=&mode=&status=&min_stars=&max_stars=&limit=&offset=` | Beatmap browser search over locally cached metadata only (never queries a mirror). `q` matches title/artist/version/creator as a case-insensitive substring (LIKE wildcards are escaped); `mode` is `0..=3`; `status` is `2`=Ranked, `3`=Approved, `4`=Qualified, `5`=Loved, `0`=Pending; `limit` defaults to 24 (clamped to `1..=50`), `offset` defaults to 0. Returns `{ "items": [...], "total": n, "limit": n, "offset": n }`, where each item has the public map fields plus `score_count` (scores stored on this server, excluding BanchoBot), ordered by score count, then stars, then title |
+| `GET /api/beatmaps/{md5}?mode=0..3&rx=1&limit=` | Beatmap metadata plus its local leaderboard. Returns `404` when the map is not cached locally (never synced or unsubmitted); this public endpoint deliberately does not fetch from a mirror on demand |
+| `GET /a/{id}` | Player avatar image with `X-Content-Type-Options: nosniff` (also served on the `a.` avatar subdomain for osu!stable); falls back to a generated default avatar when none was uploaded |
+
+### Authenticated endpoints
+
+Send the web session token as `Authorization: Bearer <token>`.
+
+| Endpoint | Auth | Description |
+| --- | --- | --- |
+| `POST /api/auth/register` | — | Register an account and receive a session token |
+| `POST /api/auth/login` | — | Log in and receive a session token |
+| `GET /api/auth/me` | User | Current account (includes the account's own email) |
+| `POST /api/auth/logout` | User | Invalidate the current session token |
+| `POST /api/users/me/avatar` | User | Upload a custom avatar (multipart field `avatar` or raw body). Accepts PNG/JPEG/WebP up to 2 MiB; the image is decoded with allocation/dimension limits, center-cropped to a square, resized to **256×256**, encoded as **PNG** (preserving transparency) and stored atomically. Returns a versioned `avatar_url` |
+| `DELETE /api/users/me/avatar` | User | Remove the custom avatar and return to the default |
+| `POST /api/beatmaps/sync?md5=` | Admin/Owner | Re-sync one beatmap (with `md5`) or all cached beatmaps from the Bancho mirrors |
+| `GET /api/admin/users` | Admin/Owner | List accounts for the Staff panel |
+| `PATCH /api/admin/users/{id}/role` | Owner | Change a user's role |
+| `PATCH /api/admin/beatmaps/{md5}/status` | Admin/Owner | Override a cached beatmap's ranked status |
+
+### Mirror negative cache
+
+Beatmap lookups that do reach the Bancho mirrors (score submission, osu!direct, in-game `!np`, admin sync) use a negative cache so repeated misses do not hammer the mirrors: when every mirror explicitly answers **404/410**, the miss is cached for **15 minutes**; transient failures (timeouts, 5xx, network errors) are cached for only **30 seconds**. An explicit re-sync — the in-game `!sync` command or `POST /api/beatmaps/sync` — bypasses the negative cache and always re-queries the mirrors, and a successful fetch evicts the cached miss.
 
 ## Security, Backup & Operations
 
@@ -227,7 +270,7 @@ The `.github/workflows/release.yml` workflow:
 1. Resolves the requested tag, validates its format, and supports both annotated and lightweight tags.
 2. Checks out the tag itself, verifies `HEAD` is the tag's commit, and checks version consistency before building.
 3. Builds on **Ubuntu 22.04** with the resolved commit SHA embedded through `OSU_GIT_COMMIT`.
-4. Verifies `--version`, the embedded commit, `file`, `readelf --version-info`, the maximum required GLIBC symbol, a temporary migration, `/api/health`, SPA assets, API 404 fallback, and SPA fallback.
+4. Verifies `--version`, the embedded commit, `file`, `readelf --version-info`, the maximum required GLIBC symbol, a temporary migration, `/api/health`, SPA assets, API 404 fallback, SPA fallback, and the public community endpoints (player/beatmap search, unknown-beatmap 404, avatar `nosniff`, and unauthenticated avatar-upload 401) — all offline against the temporary loopback server.
 5. Verifies the packaged archive on **Ubuntu 24.04** before publishing.
 6. Rechecks that the tag still points to the verified commit, verifies checksums again, and only then publishes the GitHub Release.
 7. Refuses to overwrite an existing release unless a manual dispatch explicitly sets `overwrite=true`.

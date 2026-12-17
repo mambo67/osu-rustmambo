@@ -174,6 +174,25 @@ pub struct BeatmapRecord {
     pub max_combo: i64,
 }
 
+/// Public beatmap browser/search row. Contains cached map metadata only,
+/// plus the number of scores stored on this server for the map.
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct BeatmapSearchRow {
+    pub id: i64,
+    pub set_id: i64,
+    pub md5: String,
+    pub title: String,
+    pub artist: String,
+    pub version: String,
+    pub creator: String,
+    pub mode: i64,
+    pub status: i64,
+    pub stars: f64,
+    pub bpm: f64,
+    pub max_combo: i64,
+    pub score_count: i64,
+}
+
 /// Beatmap leaderboard row joined with player username.
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
 pub struct BeatmapScoreEntry {

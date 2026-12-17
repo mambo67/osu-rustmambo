@@ -73,3 +73,21 @@ test("search and map standings expose only public player and score data", () => 
     }, "/api/beatmaps/mock"));
   }
 });
+
+test("beatmap search exposes only public map metadata and score counts", () => {
+  const payload = {
+    items: [{
+      id: 75, set_id: 1, md5: "a".repeat(32), title: "Token of Love",
+      artist: "Secret Garden", version: "Insane", creator: "MapperOne",
+      mode: 0, status: 2, stars: 5.5, bpm: 180, max_combo: 1000, score_count: 2,
+    }],
+    total: 1, limit: 24, offset: 0,
+  };
+  assertNoForbiddenKeys(payload, "/api/beatmaps/search");
+  for (const key of ["email", "password_hash", "token", "secret", "database_url"]) {
+    assert.throws(() => assertNoForbiddenKeys(
+      { ...payload, items: [{ ...payload.items[0], [key]: null }] },
+      "/api/beatmaps/search",
+    ));
+  }
+});

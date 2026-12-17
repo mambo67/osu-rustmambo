@@ -998,3 +998,117 @@ code {
   .player-search input { font-size: 16px; }
   .profile-identity > div { min-width: 0; }
 }
+
+/* Beatmap browser (search + filters + pagination) */
+.beatmap-browser .section-head {
+  margin-bottom: 14px;
+}
+.beatmap-filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-bottom: 16px;
+}
+.beatmap-filters label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  flex: 1 1 120px;
+  min-width: 0;
+}
+.beatmap-filters .beatmap-filter-search {
+  flex: 2 1 220px;
+}
+.beatmap-filters input,
+.beatmap-filters select {
+  width: 100%;
+}
+.beatmap-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.beatmap-card {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px 16px;
+  width: 100%;
+  text-align: left;
+  padding: 14px 16px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--panel-alt);
+  color: var(--text);
+  cursor: pointer;
+  overflow-wrap: anywhere;
+  transition: border-color 0.15s ease, background 0.15s ease, transform 0.12s ease;
+}
+.beatmap-card:hover,
+.beatmap-card:focus-visible {
+  background: var(--panel-hover);
+  border-color: rgba(255, 102, 170, 0.45);
+}
+.beatmap-card:active {
+  transform: translateY(1px);
+}
+.beatmap-card-main {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.beatmap-card-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 12px;
+  font-size: 13px;
+  color: var(--muted);
+}
+.beatmap-pagination {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-top: 16px;
+}
+
+/* Friendly uncached / unsubmitted beatmap state */
+.map-not-cached {
+  text-align: left;
+}
+.map-not-cached h3 {
+  margin: 0 0 8px;
+  color: var(--text);
+}
+.map-not-cached p {
+  margin: 0 0 10px;
+}
+.map-md5 {
+  overflow-wrap: anywhere;
+  color: var(--accent);
+}
+.map-not-cached-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 14px;
+}
+
+@media (max-width: 680px) {
+  .beatmap-filters label {
+    flex-basis: calc(50% - 5px);
+  }
+  .beatmap-filters .beatmap-filter-search {
+    flex-basis: 100%;
+  }
+  .beatmap-filters input {
+    font-size: 16px;
+  }
+  .beatmap-card {
+    flex-direction: column;
+    align-items: flex-start;
+  }
+}
