@@ -1,6 +1,8 @@
+use std::net::SocketAddr;
+
 use axum::{
     body::Bytes,
-    extract::State,
+    extract::{ConnectInfo, State},
     http::{header, HeaderMap, HeaderValue, StatusCode},
     response::{Html, IntoResponse, Response},
 };
@@ -31,6 +33,7 @@ pub async fn handle_bancho_get(State(state): State<AppState>) -> impl IntoRespon
 /// Handles all Bancho `POST /` traffic (both initial login and subsequent packet polling).
 pub async fn handle_bancho_post(
     State(state): State<AppState>,
+    ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
@@ -41,12 +44,17 @@ pub async fn handle_bancho_post(
         .filter(|s| !s.is_empty());
 
     match token {
-        None => handle_login(state, &headers, &body).await,
+        None => handle_login(state, peer_addr, &headers, &body).await,
         Some(token) => handle_packets(state, token, &body).await,
     }
 }
 
-async fn handle_login(state: AppState, headers: &HeaderMap, body: &[u8]) -> Response {
+async fn handle_login(
+    state: AppState,
+    peer_addr: SocketAddr,
+    headers: &HeaderMap,
+    body: &[u8],
+) -> Response {
     let payload = match LoginPayload::parse(body) {
         Ok(p) => p,
         Err(e) => {
@@ -55,6 +63,12 @@ async fn handle_login(state: AppState, headers: &HeaderMap, body: &[u8]) -> Resp
         }
     };
 
+    let client_ip =
+        crate::api::extract_client_ip(peer_addr.ip(), headers, &state.config.trusted_proxies);
+    if state.failed_auth_limited(&client_ip, &payload.username) {
+        return bancho_error_response(-1, "Too many failed login attempts. Please wait a minute.");
+    }
+    let _cpu = state.cpu_semaphore.clone().acquire_owned().await.ok();
     let user = match state
         .db
         .authenticate_bancho(&payload.username, &payload.password_md5)
@@ -62,6 +76,7 @@ async fn handle_login(state: AppState, headers: &HeaderMap, body: &[u8]) -> Resp
     {
         Ok(u) => u,
         Err(CoreError::InvalidCredentials) => {
+            state.record_failed_auth(&client_ip, &payload.username);
             return bancho_error_response(-1, "Invalid username or password");
         }
         Err(e) => {
@@ -874,7 +889,11 @@ async fn build_np_reply(
         );
     };
 
-    match calculate_pp_breakdown(&path, mods) {
+    let _cpu = state.cpu_semaphore.clone().acquire_owned().await.ok();
+    let pp_result = tokio::task::spawn_blocking(move || calculate_pp_breakdown(&path, mods))
+        .await
+        .unwrap_or_else(|e| Err(CoreError::Pp(e.to_string())));
+    match pp_result {
         Ok(pp) => format!(
             "[https://osu.ppy.sh/b/{} {} - {} [{}]] {} ({:.2}★) | 100%: {:.0}pp | 99%: {:.0}pp | 98%: {:.0}pp | 95%: {:.0}pp",
             bm.id,

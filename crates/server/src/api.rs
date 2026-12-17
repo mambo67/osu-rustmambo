@@ -7,7 +7,7 @@ use axum::{
     response::{IntoResponse, Response},
     Json,
 };
-use osu_aio_core::auth::{hash_plaintext_password, verify_plaintext_password};
+use osu_aio_core::auth::{hash_plaintext_password_async, verify_plaintext_password_async};
 use osu_aio_core::{
     encode_osr_file, is_admin_or_owner, is_owner, privileges_for_role, role_from_privileges,
     CoreError, UserRecord, UserScoreEntry,
@@ -64,7 +64,11 @@ fn is_trusted_proxy(peer_ip: IpAddr, trusted_proxies: &[String]) -> bool {
 
 /// Resolves the real client IP for rate limiting:
 /// trusts `CF-Connecting-IP` / `X-Forwarded-For` ONLY when the TCP peer is a configured trusted proxy.
-fn extract_client_ip(peer_ip: IpAddr, headers: &HeaderMap, trusted_proxies: &[String]) -> String {
+pub(crate) fn extract_client_ip(
+    peer_ip: IpAddr,
+    headers: &HeaderMap,
+    trusted_proxies: &[String],
+) -> String {
     if is_trusted_proxy(peer_ip, trusted_proxies) {
         if let Some(ip) = headers
             .get("cf-connecting-ip")
@@ -596,17 +600,20 @@ pub async fn change_my_password(
         Ok(u) => u,
         Err(err_res) => return err_res,
     };
-    if !verify_plaintext_password(&req.current_password, &me.password_hash) {
+    let _cpu = state.cpu_semaphore.clone().acquire_owned().await.ok();
+    if !verify_plaintext_password_async(req.current_password.clone(), me.password_hash.clone())
+        .await
+    {
         return json_error(StatusCode::UNAUTHORIZED, "current password is incorrect");
     }
     let new_len = req.new_password.chars().count();
-    if !(6..=128).contains(&new_len) {
+    if !(8..=128).contains(&new_len) {
         return json_error(
             StatusCode::BAD_REQUEST,
-            "new password must be between 6 and 128 characters",
+            "new password must be between 8 and 128 characters",
         );
     }
-    let password_hash = match hash_plaintext_password(&req.new_password) {
+    let password_hash = match hash_plaintext_password_async(req.new_password.clone()).await {
         Ok(hash) => hash,
         Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     };
@@ -807,6 +814,7 @@ pub async fn register(
         return json_error(StatusCode::FORBIDDEN, "registration is currently disabled");
     }
 
+    let _cpu = state.cpu_semaphore.clone().acquire_owned().await.ok();
     match state
         .db
         .create_user(
@@ -859,6 +867,7 @@ pub async fn login(
         );
     }
 
+    let _cpu = state.cpu_semaphore.clone().acquire_owned().await.ok();
     match state
         .db
         .authenticate_web(&req.username, &req.password)

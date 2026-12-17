@@ -5,7 +5,8 @@ use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
 use sqlx::SqlitePool;
 
 use crate::auth::{
-    hash_plaintext_password, to_safe_name, verify_osu_md5, verify_plaintext_password,
+    hash_plaintext_password_async, to_safe_name, verify_osu_md5_async,
+    verify_plaintext_password_async,
 };
 use crate::medals::{evaluate_medals, medal_by_id, MedalEntry, MedalScoreInput};
 use crate::models::{
@@ -100,14 +101,53 @@ impl Database {
 
         sqlx::migrate!("./migrations").run(&pool).await?;
         let db = Self { pool };
-        db.rebuild_stats(true).await?;
+        db.rebuild_stats_if_needed().await?;
         Ok(db)
+    }
+
+    /// Stats schema version recorded in `server_meta` after a boot rebuild.
+    pub const STATS_SCHEMA_VERSION: &'static str = "5";
+
+    /// Rebuilds stats only when `server_meta` does not yet record the
+    /// current stats schema version, so restarts are fast. Use
+    /// `--rebuild-stats` (or `rebuild_stats_now`) to force a rebuild.
+    async fn rebuild_stats_if_needed(&self) -> Result<(), CoreError> {
+        let recorded: Option<(String,)> =
+            sqlx::query_as("SELECT value FROM server_meta WHERE key = 'stats_schema_version'")
+                .fetch_optional(&self.pool)
+                .await?;
+        if recorded.as_ref().map(|(v,)| v.as_str()) == Some(Self::STATS_SCHEMA_VERSION) {
+            return Ok(());
+        }
+        self.rebuild_stats(true).await?;
+        sqlx::query(
+            "INSERT INTO server_meta (key, value) VALUES ('stats_schema_version', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        )
+        .bind(Self::STATS_SCHEMA_VERSION)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Forces a full stats rebuild and records the schema version.
+    pub async fn rebuild_stats_now(&self) -> Result<(), CoreError> {
+        self.rebuild_stats(true).await?;
+        sqlx::query(
+            "INSERT INTO server_meta (key, value) VALUES ('stats_schema_version', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        )
+        .bind(Self::STATS_SCHEMA_VERSION)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
     }
 
     async fn recompute_user_mode_stats_on_conn(
         conn: &mut sqlx::SqliteConnection,
         user_id: i64,
         mode: i64,
+        snapshot_history: bool,
     ) -> Result<(f64, i64, f64), CoreError> {
         let top_sql = format!(
             "SELECT s.pp, s.accuracy FROM scores s
@@ -150,8 +190,17 @@ impl Database {
         .execute(&mut *conn)
         .await?;
 
-        Self::snapshot_rank_history_on_conn(conn, user_id, mode, false, weighted_pp, new_accuracy)
+        if snapshot_history {
+            Self::snapshot_rank_history_on_conn(
+                conn,
+                user_id,
+                mode,
+                false,
+                weighted_pp,
+                new_accuracy,
+            )
             .await?;
+        }
 
         Ok((weighted_pp, ranked_score_sum, new_accuracy))
     }
@@ -159,6 +208,7 @@ impl Database {
     async fn recompute_user_rx_stats_on_conn(
         conn: &mut sqlx::SqliteConnection,
         user_id: i64,
+        snapshot_history: bool,
     ) -> Result<(f64, i64, f64), CoreError> {
         let top_sql = format!(
             "SELECT s.pp, s.accuracy FROM scores s
@@ -199,8 +249,10 @@ impl Database {
         .execute(&mut *conn)
         .await?;
 
-        Self::snapshot_rank_history_on_conn(conn, user_id, 0, true, weighted_pp, new_accuracy)
-            .await?;
+        if snapshot_history {
+            Self::snapshot_rank_history_on_conn(conn, user_id, 0, true, weighted_pp, new_accuracy)
+                .await?;
+        }
 
         Ok((weighted_pp, ranked_score_sum, new_accuracy))
     }
@@ -272,14 +324,14 @@ impl Database {
                     .fetch_all(&mut *conn)
                     .await?;
             for (user_id, mode) in rows {
-                Self::recompute_user_mode_stats_on_conn(&mut conn, user_id, mode).await?;
+                Self::recompute_user_mode_stats_on_conn(&mut conn, user_id, mode, true).await?;
             }
             let rx_users: Vec<(i64,)> =
                 sqlx::query_as("SELECT user_id FROM user_stats_rx WHERE user_id != 1")
                     .fetch_all(&mut *conn)
                     .await?;
             for (user_id,) in rx_users {
-                Self::recompute_user_rx_stats_on_conn(&mut conn, user_id).await?;
+                Self::recompute_user_rx_stats_on_conn(&mut conn, user_id, true).await?;
             }
             Ok(())
         }
@@ -316,14 +368,14 @@ impl Database {
         if !email.contains('@') {
             return Err(CoreError::Validation("invalid email address".to_string()));
         }
-        if password_plaintext.len() < 6 {
+        if !(8..=128).contains(&password_plaintext.chars().count()) {
             return Err(CoreError::Validation(
-                "password must be at least 6 characters".to_string(),
+                "password must be between 8 and 128 characters".to_string(),
             ));
         }
 
         let safe_name = to_safe_name(username);
-        let password_hash = hash_plaintext_password(password_plaintext)?;
+        let password_hash = hash_plaintext_password_async(password_plaintext.to_string()).await?;
         let country = if country.trim().len() == 2 {
             country.trim().to_uppercase()
         } else {
@@ -406,7 +458,9 @@ impl Database {
             .await?
             .ok_or(CoreError::InvalidCredentials)?;
 
-        if user.id == 1 || !verify_osu_md5(password_md5, &user.password_hash) {
+        if user.id == 1
+            || !verify_osu_md5_async(password_md5.to_string(), user.password_hash.clone()).await
+        {
             return Err(CoreError::InvalidCredentials);
         }
 
@@ -424,7 +478,13 @@ impl Database {
             .await?
             .ok_or(CoreError::InvalidCredentials)?;
 
-        if user.id == 1 || !verify_plaintext_password(password_plaintext, &user.password_hash) {
+        if user.id == 1
+            || !verify_plaintext_password_async(
+                password_plaintext.to_string(),
+                user.password_hash.clone(),
+            )
+            .await
+        {
             return Err(CoreError::InvalidCredentials);
         }
 
@@ -996,9 +1056,9 @@ impl Database {
         .fetch_all(&mut *conn)
         .await?;
         for (id, mode) in players {
-            Self::recompute_user_mode_stats_on_conn(conn, id, mode).await?;
+            Self::recompute_user_mode_stats_on_conn(conn, id, mode, true).await?;
             if mode == 0 {
-                Self::recompute_user_rx_stats_on_conn(conn, id).await?;
+                Self::recompute_user_rx_stats_on_conn(conn, id, true).await?;
             }
         }
         Ok(())
@@ -1189,16 +1249,21 @@ impl Database {
         &self,
         input: &NewScoreInput,
     ) -> Result<ScoreSubmissionOutcome, CoreError> {
+        let is_std_rx = input.mode == 0 && is_relax_mod(input.mods);
         let mut conn = self.pool.acquire().await?;
+        // Rank calculation happens outside the write transaction so the
+        // SQLite writer lock is held only for the score/stats writes.
+        let old_rank = Self::compute_global_rank_for_ruleset_on_conn(
+            &mut conn,
+            input.user_id,
+            input.mode,
+            is_std_rx,
+        )
+        .await?
+        .unwrap_or(0);
         sqlx::query("BEGIN IMMEDIATE").execute(&mut *conn).await?;
 
         let result: Result<ScoreSubmissionOutcome, CoreError> = async {
-            let is_std_rx = input.mode == 0 && is_relax_mod(input.mods);
-
-            let old_rank =
-                Self::compute_global_rank_for_ruleset_on_conn(&mut conn, input.user_id, input.mode, is_std_rx)
-                    .await?
-                    .unwrap_or(0);
 
             let old_stats = if is_std_rx {
                 sqlx::query_as::<_, UserStatsRecord>(
@@ -1332,9 +1397,10 @@ impl Database {
             let score_id = insert_res.last_insert_rowid();
 
             let (weighted_pp, ranked_score_sum, new_accuracy) = if is_std_rx {
-                Self::recompute_user_rx_stats_on_conn(&mut conn, input.user_id).await?
+                Self::recompute_user_rx_stats_on_conn(&mut conn, input.user_id, false).await?
             } else {
-                Self::recompute_user_mode_stats_on_conn(&mut conn, input.user_id, input.mode).await?
+                Self::recompute_user_mode_stats_on_conn(&mut conn, input.user_id, input.mode, false)
+                    .await?
             };
 
             let new_total_score = old_stats.total_score + input.score;
@@ -1367,11 +1433,6 @@ impl Database {
                 .await?;
             }
 
-            let new_rank =
-                Self::compute_global_rank_for_ruleset_on_conn(&mut conn, input.user_id, input.mode, is_std_rx)
-                    .await?
-                    .unwrap_or(0);
-
             let updated_stats = UserStatsRecord {
                 user_id: input.user_id,
                 mode: input.mode,
@@ -1386,7 +1447,7 @@ impl Database {
                 score_id,
                 is_new_best,
                 old_rank,
-                new_rank,
+                new_rank: 0, // filled in after commit, outside the write tx
                 old_pp: old_stats.pp,
                 new_pp: weighted_pp,
                 old_ranked_score: old_stats.ranked_score,
@@ -1399,8 +1460,26 @@ impl Database {
         .await;
 
         match result {
-            Ok(outcome) => {
+            Ok(mut outcome) => {
                 sqlx::query("COMMIT").execute(&mut *conn).await?;
+                // New rank + daily history snapshot after commit.
+                outcome.new_rank = Self::compute_global_rank_for_ruleset_on_conn(
+                    &mut conn,
+                    input.user_id,
+                    input.mode,
+                    is_std_rx,
+                )
+                .await?
+                .unwrap_or(0);
+                Self::snapshot_rank_history_on_conn(
+                    &mut conn,
+                    input.user_id,
+                    input.mode,
+                    is_std_rx,
+                    outcome.new_pp,
+                    outcome.new_accuracy,
+                )
+                .await?;
                 Ok(outcome)
             }
             Err(e) => {
@@ -2196,6 +2275,88 @@ mod tests {
     use crate::models::is_owner;
 
     #[tokio::test]
+    async fn perf_index_used_for_user_scores_query() {
+        let tmp_db = std::env::temp_dir().join(format!(
+            "osu_rustmambo_perf_{}.db",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let url = format!("sqlite://{}", tmp_db.display());
+        let db = Database::connect(&url).await.unwrap();
+        let user = db
+            .create_user("PerfQA", "perf@example.com", "password123", "TH", false)
+            .await
+            .unwrap();
+        // Seed enough rows that the planner prefers the index.
+        for i in 0..200 {
+            sqlx::query(
+                "INSERT INTO scores(user_id,beatmap_md5,mode,score,max_combo,count_300,count_100,count_50,count_miss,mods,grade,accuracy,pp,status,verification_status)
+                 VALUES(?1,?2,0,1000,100,90,5,5,0,0,'S',99.0,10.0,2,'simulated_verified')",
+            )
+            .bind(user.id)
+            .bind(format!("{i:032x}"))
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        }
+        sqlx::query("ANALYZE").execute(&db.pool).await.unwrap();
+        let plan: Vec<(i64, i64, i64, String)> = sqlx::query_as(
+            "EXPLAIN QUERY PLAN SELECT s.pp, s.accuracy FROM scores s
+             WHERE s.user_id = ?1 AND s.mode = ?2 AND s.status = 2
+             ORDER BY s.pp DESC LIMIT 100",
+        )
+        .bind(user.id)
+        .bind(0_i64)
+        .fetch_all(&db.pool)
+        .await
+        .unwrap();
+        let text = plan
+            .iter()
+            .map(|row| row.3.clone())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            text.contains("idx_scores_user_mode_status"),
+            "plan should use perf index:\n{text}"
+        );
+        assert!(!text.contains("SCAN scores"), "full scan:\n{text}");
+        // server_meta recorded after first connect; reconnect skips rebuild.
+        let recorded: Option<(String,)> =
+            sqlx::query_as("SELECT value FROM server_meta WHERE key = 'stats_schema_version'")
+                .fetch_optional(&db.pool)
+                .await
+                .unwrap();
+        assert_eq!(recorded.unwrap().0, Database::STATS_SCHEMA_VERSION);
+        drop(db);
+        let _ = std::fs::remove_file(&tmp_db);
+    }
+
+    #[tokio::test]
+    async fn password_minimum_length_is_eight() {
+        let tmp_db = std::env::temp_dir().join(format!(
+            "osu_rustmambo_pw_{}.db",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let url = format!("sqlite://{}", tmp_db.display());
+        let db = Database::connect(&url).await.unwrap();
+        let short = db
+            .create_user("ShortPw", "short@example.com", "1234567", "TH", false)
+            .await;
+        assert!(short.is_err(), "7-char password must be rejected");
+        let ok = db
+            .create_user("EightPw", "eight@example.com", "12345678", "TH", false)
+            .await;
+        assert!(ok.is_ok(), "8-char password must be accepted");
+        drop(db);
+        let _ = std::fs::remove_file(&tmp_db);
+    }
+
+    #[tokio::test]
     async fn concurrent_demotion_preserves_last_owner() {
         let tmp_db = std::env::temp_dir().join(format!(
             "osu_rustmambo_conc_{}.db",
@@ -2705,6 +2866,9 @@ mod tests {
         db.pool.close().await;
         for _ in 0..2 {
             let reopened = Database::connect(&url).await.unwrap();
+            // Boot skips rebuild when server_meta matches; --rebuild-stats
+            // (rebuild_stats_now) restores totals on demand.
+            reopened.rebuild_stats_now().await.unwrap();
             let stats = reopened
                 .get_user_stats_rx(rx_player.id)
                 .await
@@ -2865,7 +3029,8 @@ mod tests {
         assert_eq!(standings[1].user_id, p2.id);
         assert_eq!(standings[1].map_rank, 2);
 
-        // 4. Reopening Database::connect resets stale mode=0 totals for users with zero mode=0 scores.
+        // 4. Explicit rebuild (boot skips when server_meta matches) resets
+        // stale mode=0 totals for users with zero mode=0 scores.
         sqlx::query(
             "UPDATE user_stats SET total_score = 12345, playcount = 7 WHERE user_id = ?1 AND mode = 0",
         )
@@ -2883,6 +3048,7 @@ mod tests {
 
         db.pool.close().await;
         let reopened = Database::connect(&url).await.unwrap();
+        reopened.rebuild_stats_now().await.unwrap();
         let stale_vn = reopened
             .get_user_stats(stale_user.id, 0)
             .await

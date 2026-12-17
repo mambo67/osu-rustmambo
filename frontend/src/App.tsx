@@ -1244,7 +1244,10 @@ export default function App() {
                 )}
                 <input
                   type="password"
-                  placeholder="Password"
+                  placeholder={
+                    authTab === "register" ? "Password (at least 8 characters)" : "Password"
+                  }
+                  minLength={authTab === "register" ? 8 : undefined}
                   autoComplete={authTab === "register" ? "new-password" : "current-password"}
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
