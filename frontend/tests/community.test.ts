@@ -106,3 +106,30 @@ test("beatmap search encodes filters, supports cancellation and stays public", a
   });
   assert.ok(bare.ok && bare.data.total === 0);
 });
+
+test("beatmap search omits default sort and sends explicit sort parameters", async () => {
+  const empty = { items: [], total: 0, limit: 24, offset: 0 };
+  const rDefault = await searchBeatmaps(
+    { sort: "default" },
+    {
+      fetcher: async (url) => {
+        assert.equal(url, "/api/beatmaps/search");
+        return Response.json(empty);
+      },
+    },
+  );
+  assert.ok(rDefault.ok);
+
+  for (const sort of ["stars_desc", "bpm_desc"] as const) {
+    const rSorted = await searchBeatmaps(
+      { sort },
+      {
+        fetcher: async (url) => {
+          assert.equal(url, `/api/beatmaps/search?sort=${sort}`);
+          return Response.json(empty);
+        },
+      },
+    );
+    assert.ok(rSorted.ok);
+  }
+});

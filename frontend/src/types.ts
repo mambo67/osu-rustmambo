@@ -169,12 +169,20 @@ export interface BeatmapSearchResponse {
   offset: number;
 }
 
+export type BeatmapSearchSort =
+  | "default"
+  | "stars_desc"
+  | "stars_asc"
+  | "bpm_desc"
+  | "title_asc";
+
 export interface BeatmapSearchParams {
   q?: string;
   mode?: number;
   status?: number;
   minStars?: number;
   maxStars?: number;
+  sort?: BeatmapSearchSort;
   limit?: number;
   offset?: number;
 }

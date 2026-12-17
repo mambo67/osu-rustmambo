@@ -2008,11 +2008,74 @@ async fn beatmap_search_filters_pagination_and_privacy() {
         "status=1",
         "min_stars=6&max_stars=5",
         "min_stars=NaN",
+        "sort=invalid",
     ] {
         let res = client.get(format!("{base}?{qs}")).send().await.unwrap();
         assert_eq!(res.status(), 400, "{qs}");
         assert!(res.json::<Value>().await.unwrap()["error"].is_string());
     }
+
+    // Default sort prioritizes Ranked (status=2) over higher-star Loved/Pending
+    // when score_count ties at 0, while maps with scores still come first.
+    env.db
+        .upsert_beatmap(&BeatmapRecord {
+            id: 920005,
+            set_id: 920006,
+            md5: "e".repeat(32),
+            title: "Mega Loved".to_string(),
+            artist: "Chaos".to_string(),
+            version: "Impossible".to_string(),
+            creator: "MapperTwo".to_string(),
+            mode: 0,
+            status: 5,
+            stars: 99.0,
+            bpm: 300.0,
+            max_combo: 2000,
+        })
+        .await
+        .unwrap();
+    env.db
+        .upsert_beatmap(&BeatmapRecord {
+            id: 920006,
+            set_id: 920007,
+            md5: "f".repeat(32),
+            title: "Alpha Ranked".to_string(),
+            artist: "Order".to_string(),
+            version: "Normal".to_string(),
+            creator: "MapperThree".to_string(),
+            mode: 0,
+            status: 2,
+            stars: 2.0,
+            bpm: 120.0,
+            max_combo: 200,
+        })
+        .await
+        .unwrap();
+
+    let default_all = get("limit=10").await;
+    let default_ids: Vec<i64> = default_all["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["id"].as_i64().unwrap())
+        .collect();
+    assert_eq!(
+        default_ids,
+        vec![920001, 920003, 920002, 920006, 920005, 920004],
+        "scored maps first (2,1,1), then Ranked (920006) ahead of 99* Loved (920005) and Pending (920004)"
+    );
+
+    let by_stars_desc = get("sort=stars_desc&limit=10").await;
+    assert_eq!(by_stars_desc["items"][0]["id"], 920005);
+
+    let by_stars_asc = get("sort=stars_asc&limit=10").await;
+    assert_eq!(by_stars_asc["items"][0]["id"], 920004);
+
+    let by_bpm_desc = get("sort=bpm_desc&limit=10").await;
+    assert_eq!(by_bpm_desc["items"][0]["id"], 920005);
+
+    let by_title_asc = get("sort=title_asc&limit=10").await;
+    assert_eq!(by_title_asc["items"][0]["id"], 920003); // "100%_Fun\\Day"
 
     // The legacy staff list endpoint keeps its original shape.
     let legacy: Value = client
@@ -2025,7 +2088,7 @@ async fn beatmap_search_filters_pagination_and_privacy() {
         .json()
         .await
         .unwrap();
-    assert_eq!(legacy.as_array().unwrap().len(), 4);
+    assert_eq!(legacy.as_array().unwrap().len(), 6);
 }
 
 #[tokio::test]
