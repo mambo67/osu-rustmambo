@@ -1,8 +1,9 @@
+use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use axum::{
-    extract::{Multipart, Path, Query, State},
-    http::{header, HeaderValue, StatusCode},
+    extract::{ConnectInfo, Multipart, Path, Query, State},
+    http::{header, HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Redirect, Response},
 };
 use bancho_protocol::PacketWriter;
@@ -11,7 +12,8 @@ use osu_aio_core::{
     calculate_pp_from_file, format_mods, is_relax_mod, is_score_ranking_eligible,
     is_score_rx_ranking_eligible, is_valid_discord_webhook_url, rijndael256,
     simulate_replay_against_beatmap, verify_replay_payload, BeatmapScoreEntry, ExpectedReplayMeta,
-    MedalScoreInput, NewScoreInput, ReplayVerificationTier, StandingsScope, UNRANKED_RX_MODS_MASK,
+    MedalScoreInput, NewScoreInput, ReplayError, ReplayVerificationTier, StandingsScope,
+    UNRANKED_RX_MODS_MASK,
 };
 use serde::Deserialize;
 use tracing::{info, warn};
@@ -442,13 +444,55 @@ pub async fn submit_score(
         .as_deref()
         .filter(|b| !b.is_empty() && b.len() <= 10 * 1024 * 1024)
     {
-        Some(raw) => match verify_replay_payload(raw, &expected_meta) {
-            Ok(v) => Some(v),
-            Err(e) => {
-                warn!(username = %user.username, "rejected invalid replay payload: {e}");
-                return (StatusCode::BAD_REQUEST, "error: no").into_response();
+        Some(raw) => {
+            let raw_owned = raw.to_vec();
+            let meta_md5 = expected_meta.beatmap_md5.to_string();
+            let meta_user = expected_meta.username.to_string();
+            let (m_mode, m_score, m_combo) = (
+                expected_meta.mode,
+                expected_meta.score,
+                expected_meta.max_combo,
+            );
+            let (m300, m100, m50) = (
+                expected_meta.count_300,
+                expected_meta.count_100,
+                expected_meta.count_50,
+            );
+            let (mgeki, mkatu, mmiss) = (
+                expected_meta.count_geki,
+                expected_meta.count_katu,
+                expected_meta.count_miss,
+            );
+            let (m_mods, m_passed) = (expected_meta.mods, expected_meta.passed);
+            let _cpu = state.cpu_semaphore.clone().acquire_owned().await.ok();
+            let verify_result = tokio::task::spawn_blocking(move || {
+                let meta = ExpectedReplayMeta {
+                    beatmap_md5: &meta_md5,
+                    username: &meta_user,
+                    mode: m_mode,
+                    score: m_score,
+                    max_combo: m_combo,
+                    count_300: m300,
+                    count_100: m100,
+                    count_50: m50,
+                    count_geki: mgeki,
+                    count_katu: mkatu,
+                    count_miss: mmiss,
+                    mods: m_mods,
+                    passed: m_passed,
+                };
+                verify_replay_payload(&raw_owned, &meta)
+            })
+            .await
+            .unwrap_or(Err(ReplayError::MalformedOsr("verification task failed")));
+            match verify_result {
+                Ok(v) => Some(v),
+                Err(e) => {
+                    warn!(username = %user.username, "rejected invalid replay payload: {e}");
+                    return (StatusCode::BAD_REQUEST, "error: no").into_response();
+                }
             }
-        },
+        }
         None => {
             if passed && leaderboard_ranked && !is_std_rx {
                 warn!(username = %user.username, "rejected ranked score without replay payload");
@@ -470,13 +514,20 @@ pub async fn submit_score(
     };
 
     let pp = if let Some(ref path) = osu_path {
-        match calculate_pp_from_file(
-            path,
-            mods as u32,
-            max_combo as u32,
-            accuracy,
-            count_miss as u32,
-        ) {
+        let pp_path = path.clone();
+        let _cpu = state.cpu_semaphore.clone().acquire_owned().await.ok();
+        let pp_result = tokio::task::spawn_blocking(move || {
+            calculate_pp_from_file(
+                &pp_path,
+                mods as u32,
+                max_combo as u32,
+                accuracy,
+                count_miss as u32,
+            )
+        })
+        .await
+        .unwrap_or_else(|e| Err(osu_aio_core::CoreError::Pp(e.to_string())));
+        match pp_result {
             Ok(summary) => {
                 if summary.max_combo > 0 && max_combo > summary.max_combo as i64 + 5 {
                     warn!(
@@ -500,12 +551,58 @@ pub async fn submit_score(
                     }
                 }
                 if let Some(ref verified) = verified_replay {
-                    match simulate_replay_against_beatmap(
-                        verified,
-                        path,
-                        &expected_meta,
-                        summary.max_combo,
-                    ) {
+                    let sim_result = {
+                        let verified_owned = verified.clone();
+                        let sim_path = path.clone();
+                        let meta_md5 = expected_meta.beatmap_md5.to_string();
+                        let meta_user = expected_meta.username.to_string();
+                        let (m_mode, m_score, m_combo) = (
+                            expected_meta.mode,
+                            expected_meta.score,
+                            expected_meta.max_combo,
+                        );
+                        let (m300, m100, m50) = (
+                            expected_meta.count_300,
+                            expected_meta.count_100,
+                            expected_meta.count_50,
+                        );
+                        let (mgeki, mkatu, mmiss) = (
+                            expected_meta.count_geki,
+                            expected_meta.count_katu,
+                            expected_meta.count_miss,
+                        );
+                        let (m_mods, m_passed) = (expected_meta.mods, expected_meta.passed);
+                        let summary_combo = summary.max_combo;
+                        let _cpu = state.cpu_semaphore.clone().acquire_owned().await.ok();
+                        tokio::task::spawn_blocking(move || {
+                            let meta = ExpectedReplayMeta {
+                                beatmap_md5: &meta_md5,
+                                username: &meta_user,
+                                mode: m_mode,
+                                score: m_score,
+                                max_combo: m_combo,
+                                count_300: m300,
+                                count_100: m100,
+                                count_50: m50,
+                                count_geki: mgeki,
+                                count_katu: mkatu,
+                                count_miss: mmiss,
+                                mods: m_mods,
+                                passed: m_passed,
+                            };
+                            simulate_replay_against_beatmap(
+                                &verified_owned,
+                                &sim_path,
+                                &meta,
+                                summary_combo,
+                            )
+                        })
+                        .await
+                        .unwrap_or(Err(ReplayError::SimulationMismatch(
+                            "simulation task failed",
+                        )))
+                    };
+                    match sim_result {
                         Ok(sim) => {
                             verification_status = sim.tier.as_str().to_string();
                         }
@@ -910,9 +1007,21 @@ pub struct ReplayQuery {
 const MAX_REPLAY_BYTES: u64 = 10 * 1024 * 1024; // 10 MiB
 
 /// `/web/osu-getreplay.php` — serves saved `.osr` replay frames for a verified database score ID.
-pub async fn get_replay(State(state): State<AppState>, Query(q): Query<ReplayQuery>) -> Response {
+pub async fn get_replay(
+    State(state): State<AppState>,
+    ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Query(q): Query<ReplayQuery>,
+) -> Response {
     if let (Some(u), Some(h)) = (q.u.as_deref(), q.h.as_deref()) {
+        let client_ip =
+            crate::api::extract_client_ip(peer_addr.ip(), &headers, &state.config.trusted_proxies);
+        if state.failed_auth_limited(&client_ip, u) {
+            return (StatusCode::TOO_MANY_REQUESTS, "").into_response();
+        }
+        let _cpu = state.cpu_semaphore.clone().acquire_owned().await.ok();
         if state.db.authenticate_bancho(u, h).await.is_err() {
+            state.record_failed_auth(&client_ip, u);
             return (StatusCode::UNAUTHORIZED, "").into_response();
         }
     } else {

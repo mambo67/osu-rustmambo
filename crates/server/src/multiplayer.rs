@@ -11,6 +11,9 @@ use bancho_protocol::{
 
 use crate::state::AppState;
 
+/// Maximum simultaneous multiplayer rooms.
+pub const MAX_MULTIPLAYER_MATCHES: usize = 200;
+
 /// One live multiplayer room plus per-slot gameplay flags.
 #[derive(Debug, Clone)]
 pub struct MultiplayerMatch {
@@ -147,10 +150,36 @@ impl AppState {
         self.lobby_users.remove(&user_id);
     }
 
+    /// Allocates a match id in `1..=i16::MAX`, skipping ids in use.
+    fn allocate_match_id(&self) -> Option<i32> {
+        for _ in 0..i32::from(i16::MAX) {
+            let candidate = self.next_match_id.fetch_add(1, Ordering::SeqCst);
+            let wrapped = (candidate - 1).rem_euclid(i32::from(i16::MAX)) + 1;
+            if !self.matches.contains_key(&wrapped) {
+                return Some(wrapped);
+            }
+        }
+        None
+    }
+
     pub fn mp_create(&self, user_id: i32, requested: MatchData) {
+        if !self.allow_mp_action("create", user_id, 1, std::time::Duration::from_secs(5)) {
+            self.mp_send(user_id, |w| {
+                w.write_match_join_fail();
+                w.write_notification("Please wait a few seconds before creating another room.");
+            });
+            return;
+        }
+        if self.matches.len() >= MAX_MULTIPLAYER_MATCHES {
+            self.mp_send(user_id, |w| w.write_match_join_fail());
+            return;
+        }
         // Leaving any previous room first (disbands it if we were alone).
         self.mp_leave(user_id);
-        let match_id = self.next_match_id.fetch_add(1, Ordering::SeqCst);
+        let Some(match_id) = self.allocate_match_id() else {
+            self.mp_send(user_id, |w| w.write_match_join_fail());
+            return;
+        };
         let mut data = requested;
         data.match_id = match_id as i16;
         data.in_progress = false;
@@ -228,6 +257,17 @@ impl AppState {
             return;
         };
         self.user_match.insert(user_id, match_id);
+        // Race guard: the room may have been disbanded between releasing
+        // the room lock and recording membership.
+        let still_member = self
+            .matches
+            .get(&match_id)
+            .is_some_and(|room| room.slot_of(user_id).is_some());
+        if !still_member {
+            self.user_match.remove(&user_id);
+            self.mp_send(user_id, |w| w.write_match_join_fail());
+            return;
+        }
         self.mp_set_channel(user_id, true);
         self.mp_send(user_id, |w| {
             w.write_match_join_success(&data);
@@ -308,8 +348,15 @@ impl AppState {
         self.mp_set_channel(user_id, false);
         self.mp_send(user_id, |w| w.write_channel_kick("#multiplayer"));
         if disband {
-            self.matches.remove(&match_id);
-            self.mp_broadcast_disband(match_id);
+            // Only disband if still empty: someone may have joined between
+            // releasing the room lock and now.
+            if self
+                .matches
+                .remove_if(&match_id, |_, room| room.members().is_empty())
+                .is_some()
+            {
+                self.mp_broadcast_disband(match_id);
+            }
             return;
         }
         if let Some(host) = new_host {
@@ -460,7 +507,7 @@ impl AppState {
 
     pub fn mp_change_settings(&self, user_id: i32, settings: MatchData, password_only: bool) {
         self.mp_mutate(user_id, |room, _slot| {
-            if room.data.host_id != user_id {
+            if room.data.host_id != user_id || room.data.in_progress {
                 return false;
             }
             let data = &mut room.data;
@@ -475,6 +522,9 @@ impl AppState {
                 data.mode = settings.mode.min(3);
                 data.win_condition = settings.win_condition.min(3);
                 data.team_type = settings.team_type.min(3);
+                if data.freemods && !settings.freemods {
+                    data.slot_mods = [0; 16];
+                }
                 data.freemods = settings.freemods;
                 data.mods = settings.mods;
                 if data.team_type == 2 || data.team_type == 3 {
@@ -553,12 +603,18 @@ impl AppState {
         if !self.user_tokens.contains_key(&target_id) {
             return;
         }
+        if !self.allow_mp_action("invite", user_id, 5, std::time::Duration::from_secs(30)) {
+            return;
+        }
         let Some(match_id) = self.mp_room_of(user_id) else {
             return;
         };
         let Some(room) = self.matches.get(&match_id) else {
             return;
         };
+        if room.data.host_id != user_id {
+            return;
+        }
         let data = room.data.clone();
         drop(room);
         self.mp_send(target_id, |w| {
@@ -866,5 +922,177 @@ impl AppState {
             .collect();
         rooms.sort_by_key(|data| data.match_id);
         rooms
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use osu_aio_core::{Database, ServerConfig};
+
+    async fn test_state(label: &str) -> AppState {
+        let tmp = std::env::temp_dir().join(format!(
+            "osu_rustmambo_mp_{label}_{}.db",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let db = Database::connect(&format!("sqlite://{}", tmp.display()))
+            .await
+            .unwrap();
+        AppState::new(ServerConfig::default(), db)
+    }
+
+    fn room_data(name: &str) -> MatchData {
+        MatchData {
+            name: name.to_string(),
+            ..Default::default()
+        }
+    }
+
+    fn only_room(state: &AppState) -> MatchData {
+        let rooms = state.mp_list();
+        assert_eq!(rooms.len(), 1);
+        rooms.into_iter().next().unwrap()
+    }
+
+    #[tokio::test]
+    async fn host_leaves_mid_game_transfers_host() {
+        let state = test_state("hostleave").await;
+        state.mp_create(2, room_data("QA"));
+        state.mp_join(3, 1, "");
+        state.mp_set_status(3, SLOT_READY);
+        state.mp_start(2);
+        assert!(only_room(&state).in_progress);
+        state.mp_leave(2);
+        let room = only_room(&state);
+        assert_eq!(room.host_id, 3);
+        assert!(room.in_progress, "guest still playing");
+    }
+
+    #[tokio::test]
+    async fn last_unfinished_player_leaving_ends_game() {
+        let state = test_state("lastleave").await;
+        state.mp_create(2, room_data("QA"));
+        state.mp_join(3, 1, "");
+        state.mp_set_status(3, SLOT_READY);
+        state.mp_start(2);
+        state.mp_complete(2);
+        assert!(only_room(&state).in_progress);
+        state.mp_leave(3);
+        let room = only_room(&state);
+        assert!(!room.in_progress, "game auto-finishes");
+        assert_eq!(room.slots_status[0], SLOT_NOT_READY);
+    }
+
+    #[tokio::test]
+    async fn lock_occupied_slot_kicks_player() {
+        let state = test_state("lockkick").await;
+        state.mp_create(2, room_data("QA"));
+        state.mp_join(3, 1, "");
+        state.mp_lock(2, 1);
+        let room = only_room(&state);
+        assert_eq!(room.slots_status[1], SLOT_LOCKED);
+        assert!(!state.user_match.contains_key(&3));
+    }
+
+    #[tokio::test]
+    async fn full_room_rejects_seventeenth_player() {
+        let state = test_state("full").await;
+        state.mp_create(2, room_data("QA"));
+        for user in 3..=17 {
+            state.mp_join(user, 1, "");
+        }
+        assert_eq!(
+            only_room(&state)
+                .slots_user_id
+                .iter()
+                .filter(|&&u| u > 0)
+                .count(),
+            16
+        );
+        state.mp_join(18, 1, "");
+        assert!(!state.user_match.contains_key(&18));
+    }
+
+    #[tokio::test]
+    async fn match_id_wraps_at_i16_max_skipping_used() {
+        let state = test_state("wrap").await;
+        state
+            .next_match_id
+            .store(i32::from(i16::MAX), Ordering::SeqCst);
+        state.mp_create(2, room_data("Edge"));
+        assert_eq!(only_room(&state).match_id, i16::MAX);
+        // Next allocation wraps to 1.
+        state.mp_create(3, room_data("Wrapped"));
+        let ids: Vec<i16> = state.mp_list().iter().map(|r| r.match_id).collect();
+        assert!(ids.contains(&1), "wrapped ids: {ids:?}");
+        // Used id is skipped.
+        state.next_match_id.store(1, Ordering::SeqCst);
+        state.mp_create(4, room_data("Skip"));
+        let ids: Vec<i16> = state.mp_list().iter().map(|r| r.match_id).collect();
+        assert!(ids.contains(&2), "skip-used ids: {ids:?}");
+    }
+
+    #[tokio::test]
+    async fn settings_rejected_in_progress_and_freemods_off_clears_slot_mods() {
+        let state = test_state("settings").await;
+        state.mp_create(2, room_data("QA"));
+        state.mp_join(3, 1, "");
+        let mut settings = room_data("QA");
+        settings.freemods = true;
+        state.mp_change_settings(2, settings, false);
+        state.mp_change_mods(3, 8);
+        assert_eq!(only_room(&state).slot_mods[1], 8);
+        let mut settings = room_data("QA2");
+        settings.freemods = false;
+        state.mp_change_settings(2, settings, false);
+        let room = only_room(&state);
+        assert!(!room.freemods);
+        assert_eq!(room.slot_mods, [0; 16]);
+        // In-progress guard.
+        state.mp_set_status(3, SLOT_READY);
+        state.mp_start(2);
+        state.mp_change_settings(2, room_data("Nope"), false);
+        assert_eq!(only_room(&state).name, "QA2");
+    }
+
+    #[tokio::test]
+    async fn invite_host_only_and_rate_limited() {
+        let state = test_state("invite").await;
+        state.mp_create(2, room_data("QA"));
+        state.mp_join(3, 1, "");
+        state.user_tokens.insert(9, "token9".to_string());
+        // Non-host invite does nothing (and does not consume host quota).
+        state.mp_invite(3, "Guest", 9);
+        assert_eq!(
+            state
+                .mp_rate_limits
+                .get("invite:3")
+                .map(|d| d.len())
+                .unwrap_or(0),
+            1
+        );
+        for _ in 0..7 {
+            state.mp_invite(2, "Host", 9);
+        }
+        assert_eq!(
+            state
+                .mp_rate_limits
+                .get("invite:2")
+                .map(|d| d.len())
+                .unwrap_or(0),
+            5,
+            "invite rate limit caps at 5/30s"
+        );
+    }
+
+    #[tokio::test]
+    async fn create_rate_limited() {
+        let state = test_state("createrl").await;
+        state.mp_create(2, room_data("One"));
+        state.mp_create(2, room_data("Two"));
+        assert_eq!(state.mp_list().len(), 1, "second create within 5s rejected");
     }
 }

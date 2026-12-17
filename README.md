@@ -50,6 +50,11 @@ cd ..
 cargo run --release --bin osu-aio-server
 ```
 
+Stats are rebuilt automatically only when the stats schema version changes
+(recorded in `server_meta`), so restarts are fast. To force a full stats
+rebuild, run `./osu-aio-server --rebuild-stats` (exits after rebuilding).
+New passwords must be 8–128 characters.
+
 If using Cloudflare Tunnel, store the token in a file owned by the service user with mode `600` (default: `~/.config/cloudflared/tunnel.token`) and start both the server and tunnel together:
 
 ```bash
@@ -291,7 +296,7 @@ SANDBOX_API_BASE=http://127.0.0.1:18080 npm run test:integration
 Release tags must use `vX.Y.Z` or a prerelease form such as `vX.Y.Z-rc.1`. Before a tag is pushed, the workspace version in `Cargo.toml`, the locked workspace versions in `Cargo.lock`, `frontend/package.json`, and `frontend/package-lock.json` must all match:
 
 ```bash
-bash scripts/check-version-consistency.sh v0.1.1
+bash scripts/check-version-consistency.sh v0.3.0
 ```
 
 The `.github/workflows/release.yml` workflow:
@@ -309,7 +314,7 @@ The `.github/workflows/release.yml` workflow:
 Use an existing tag; the workflow does not create tags. Manual dispatch requires a tag that includes the release verification scripts (`v0.1.2` onward; earlier tags `v0.1.0` and `v0.1.1` predate them):
 
 ```bash
-gh workflow run release.yml -f tag=v0.1.2
+gh workflow run release.yml -f tag=v0.3.0
 ```
 
 To intentionally replace an existing release, add `-f overwrite=true`. Leave it unset for a normal release. The workflow re-checks the tag and commit immediately before publishing.
@@ -328,8 +333,8 @@ Download both the `.tar.gz` and the release `SHA256SUMS` asset, then verify the 
 
 ```bash
 sha256sum -c SHA256SUMS
-tar -xzf osu-rustmambo-v0.1.1-linux-x86_64.tar.gz
-cd osu-rustmambo-v0.1.1-linux-x86_64
+tar -xzf osu-rustmambo-v0.3.0-linux-x86_64.tar.gz
+cd osu-rustmambo-v0.3.0-linux-x86_64
 sha256sum -c SHA256SUMS
 ./osu-aio-server --version
 ```
@@ -358,8 +363,6 @@ The bundled systemd templates assume the extracted package is installed at `/opt
 
 ## Next Milestones
 
-- Multiplayer lobbies (`Match` packets) and Spectator streaming
-- Discord Webhook score notifications
 - Docker packaging and a documented container deployment path
 
 ---

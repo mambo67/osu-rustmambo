@@ -81,8 +81,14 @@ impl BanchoSession {
     }
 
     /// Appends serialized bytes into this session's outgoing packet queue.
-    pub fn enqueue(&mut self, bytes: &[u8]) {
+    /// Returns false when the queue would exceed the cap (caller should
+    /// disconnect this session instead of growing memory without bound).
+    pub fn enqueue(&mut self, bytes: &[u8]) -> bool {
+        if self.queue.len() + bytes.len() > MAX_SESSION_QUEUE_BYTES {
+            return false;
+        }
         self.queue.extend_from_slice(bytes);
+        true
     }
 
     /// Drains and returns all queued outgoing packets for the HTTP response.
@@ -136,6 +142,9 @@ pub struct NegativeCacheEntry {
 /// Hard upper bound for the beatmap negative cache so randomly sprayed MD5s /
 /// IDs cannot grow in-memory state without limit.
 pub const NEGATIVE_CACHE_CAPACITY: usize = 4096;
+
+/// Maximum outgoing Bancho queue per session (1 MiB).
+pub const MAX_SESSION_QUEUE_BYTES: usize = 1024 * 1024;
 
 fn check_sliding_window(
     deque: &mut VecDeque<std::time::Instant>,
@@ -194,13 +203,25 @@ pub struct AppState {
     /// user_id -> match_id for players inside a room.
     pub user_match: Arc<DashMap<i32, i32>>,
     pub next_match_id: Arc<AtomicI32>,
+    /// Gates CPU-heavy work (Argon2, replay simulation, PP) concurrency.
+    pub cpu_semaphore: Arc<tokio::sync::Semaphore>,
+    /// Failed Bancho/replay auth attempts per client IP (15/min).
+    pub failed_auth_ip_limits: Arc<DashMap<String, VecDeque<std::time::Instant>>>,
+    /// Failed Bancho/replay auth attempts per normalized username (10/min).
+    pub failed_auth_user_limits: Arc<DashMap<String, VecDeque<std::time::Instant>>>,
+    /// Multiplayer action rate limits keyed by `action:user_id`.
+    pub mp_rate_limits: Arc<DashMap<String, VecDeque<std::time::Instant>>>,
 }
 
 impl AppState {
     pub fn new(config: ServerConfig, db: Database) -> Self {
         let http = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(10))
-            .user_agent(format!("osu-aio-server/0.1 (https://{})", config.domain))
+            .user_agent(format!(
+                "osu-aio-server/{} (https://{})",
+                env!("CARGO_PKG_VERSION"),
+                config.domain
+            ))
             .build()
             .unwrap_or_default();
 
@@ -223,6 +244,10 @@ impl AppState {
             matches: Arc::new(DashMap::new()),
             user_match: Arc::new(DashMap::new()),
             next_match_id: Arc::new(AtomicI32::new(1)),
+            cpu_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
+            failed_auth_ip_limits: Arc::new(DashMap::new()),
+            failed_auth_user_limits: Arc::new(DashMap::new()),
+            mp_rate_limits: Arc::new(DashMap::new()),
         }
     }
 
@@ -328,28 +353,46 @@ impl AppState {
 
     /// Enqueues serialized packets for every online session except `exclude_user_id`.
     pub fn broadcast_except(&self, exclude_user_id: Option<i32>, bytes: &[u8]) {
+        let mut overflow = Vec::new();
         for mut entry in self.sessions.iter_mut() {
-            if Some(entry.user_id) != exclude_user_id {
-                entry.enqueue(bytes);
+            if Some(entry.user_id) != exclude_user_id && !entry.enqueue(bytes) {
+                overflow.push(entry.user_id);
             }
+        }
+        for user_id in overflow {
+            self.disconnect_user(user_id);
         }
     }
 
     /// Enqueues serialized packets for members joined to `channel`, excluding `sender_id`.
     pub fn broadcast_channel(&self, channel: &str, sender_id: i32, bytes: &[u8]) {
+        let mut overflow = Vec::new();
         for mut entry in self.sessions.iter_mut() {
-            if entry.user_id != sender_id && entry.channels.contains(channel) {
-                entry.enqueue(bytes);
+            if entry.user_id != sender_id
+                && entry.channels.contains(channel)
+                && !entry.enqueue(bytes)
+            {
+                overflow.push(entry.user_id);
             }
+        }
+        for user_id in overflow {
+            self.disconnect_user(user_id);
         }
     }
 
     /// Enqueues serialized packets for a specific online user ID if connected.
     pub fn enqueue_for_user(&self, user_id: i32, bytes: &[u8]) {
-        if let Some(token_ref) = self.user_tokens.get(&user_id) {
-            if let Some(mut session) = self.sessions.get_mut(token_ref.value()) {
-                session.enqueue(bytes);
-            }
+        let overflow = {
+            let Some(token_ref) = self.user_tokens.get(&user_id) else {
+                return;
+            };
+            let Some(mut session) = self.sessions.get_mut(token_ref.value()) else {
+                return;
+            };
+            !session.enqueue(bytes)
+        };
+        if overflow {
+            self.disconnect_user(user_id);
         }
     }
 
@@ -519,6 +562,113 @@ impl AppState {
         }
     }
 
+    fn window_count(
+        map: &DashMap<String, VecDeque<std::time::Instant>>,
+        key: &str,
+        window: std::time::Duration,
+    ) -> usize {
+        let now = std::time::Instant::now();
+        map.get(key)
+            .map(|deque| {
+                deque
+                    .iter()
+                    .filter(|t| now.duration_since(**t) <= window)
+                    .count()
+            })
+            .unwrap_or(0)
+    }
+
+    /// True when failed-auth attempts exceed 15/min per IP or 10/min per
+    /// normalized username. Only failures are recorded, so normal players
+    /// logging in / downloading replays repeatedly are never blocked.
+    pub fn failed_auth_limited(&self, client_ip: &str, username: &str) -> bool {
+        let window = std::time::Duration::from_secs(60);
+        Self::window_count(&self.failed_auth_ip_limits, client_ip, window) >= 15
+            || Self::window_count(
+                &self.failed_auth_user_limits,
+                &username.trim().to_lowercase(),
+                window,
+            ) >= 10
+    }
+
+    pub fn record_failed_auth(&self, client_ip: &str, username: &str) {
+        let now = std::time::Instant::now();
+        self.failed_auth_ip_limits
+            .entry(client_ip.to_string())
+            .or_default()
+            .push_back(now);
+        self.failed_auth_user_limits
+            .entry(username.trim().to_lowercase())
+            .or_default()
+            .push_back(now);
+    }
+
+    /// Sliding-window limiter for multiplayer actions (`mp_create`, invite).
+    pub fn allow_mp_action(
+        &self,
+        action: &str,
+        user_id: i32,
+        max_calls: usize,
+        window: std::time::Duration,
+    ) -> bool {
+        let mut entry = self
+            .mp_rate_limits
+            .entry(format!("{action}:{user_id}"))
+            .or_default();
+        check_sliding_window(&mut entry, max_calls, window)
+    }
+
+    /// Disconnects sessions idle longer than `timeout` (spectator and
+    /// multiplayer cleanup happens inside `disconnect_user`).
+    pub fn reap_stale_sessions(&self, timeout: chrono::Duration) -> usize {
+        let now = Utc::now();
+        let stale: Vec<i32> = self
+            .sessions
+            .iter()
+            .filter(|s| now - s.last_ping > timeout)
+            .map(|s| s.user_id)
+            .collect();
+        let count = stale.len();
+        for user_id in stale {
+            self.disconnect_user(user_id);
+        }
+        count
+    }
+
+    /// Periodic cleanup of expired web sessions, rate-limit windows and
+    /// the direct-search cache.
+    pub fn sweep_expired_state(&self) {
+        let now = std::time::Instant::now();
+        self.web_tokens.retain(|_, s| s.expires_at > now);
+        self.direct_search_cache.retain(|_, c| c.expires_at > now);
+        fn prune<K: Eq + std::hash::Hash>(
+            map: &DashMap<K, VecDeque<std::time::Instant>>,
+            now: std::time::Instant,
+            max_age: std::time::Duration,
+        ) {
+            map.retain(|_, deque| {
+                while deque
+                    .front()
+                    .is_some_and(|t| now.duration_since(*t) > max_age)
+                {
+                    deque.pop_front();
+                }
+                !deque.is_empty()
+            });
+        }
+        let minute = std::time::Duration::from_secs(60);
+        prune(&self.auth_rate_limits, now, minute);
+        prune(&self.failed_auth_ip_limits, now, minute);
+        prune(&self.failed_auth_user_limits, now, minute);
+        prune(&self.score_rate_limits, now, minute);
+        prune(&self.mirror_rate_limits, now, minute);
+        prune(
+            &self.mp_rate_limits,
+            now,
+            std::time::Duration::from_secs(300),
+        );
+    }
+
     /// Lists all currently online players for the Web API.
     pub fn online_players(&self) -> Vec<OnlinePlayerSummary> {
         self.sessions
@@ -576,5 +726,106 @@ impl AppState {
             queue: Vec::new(),
             last_ping: Utc::now(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use osu_aio_core::{Database, ServerConfig};
+
+    async fn test_state(label: &str) -> AppState {
+        let tmp = std::env::temp_dir().join(format!(
+            "osu_rustmambo_state_{label}_{}.db",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let db = Database::connect(&format!("sqlite://{}", tmp.display()))
+            .await
+            .unwrap();
+        AppState::new(ServerConfig::default(), db)
+    }
+
+    fn add_session(state: &AppState, user_id: i32, last_ping: DateTime<Utc>) {
+        let mut session = AppState::build_session(
+            user_id,
+            format!("User{user_id}"),
+            "TH".to_string(),
+            0.0,
+            0.0,
+            7,
+            1,
+            0,
+            0,
+            100.0,
+            0,
+            0,
+            0,
+        );
+        session.last_ping = last_ping;
+        let token = format!("token{user_id}");
+        state.sessions.insert(token.clone(), session);
+        state.user_tokens.insert(user_id, token);
+    }
+
+    #[tokio::test]
+    async fn reaper_disconnects_stale_sessions_only() {
+        let state = test_state("reaper").await;
+        add_session(&state, 2, Utc::now() - chrono::Duration::seconds(200));
+        add_session(&state, 3, Utc::now());
+        let reaped = state.reap_stale_sessions(chrono::Duration::seconds(90));
+        assert_eq!(reaped, 1);
+        assert!(!state.user_tokens.contains_key(&2));
+        assert!(state.user_tokens.contains_key(&3));
+    }
+
+    #[tokio::test]
+    async fn queue_over_cap_disconnects_session() {
+        let state = test_state("queuecap").await;
+        add_session(&state, 2, Utc::now());
+        let big = vec![0u8; MAX_SESSION_QUEUE_BYTES + 1];
+        state.enqueue_for_user(2, &big);
+        assert!(
+            !state.user_tokens.contains_key(&2),
+            "oversized queue disconnects"
+        );
+    }
+
+    #[tokio::test]
+    async fn sweep_expired_state_clears_expired_entries() {
+        let state = test_state("sweep").await;
+        state.web_tokens.insert(
+            "expired".to_string(),
+            WebSession {
+                user_id: 2,
+                expires_at: std::time::Instant::now() - std::time::Duration::from_secs(1),
+            },
+        );
+        let token = state.create_web_session(3);
+        state
+            .auth_rate_limits
+            .entry("1.2.3.4".to_string())
+            .or_default()
+            .push_back(std::time::Instant::now() - std::time::Duration::from_secs(120));
+        state.sweep_expired_state();
+        assert!(!state.web_tokens.contains_key("expired"));
+        assert!(state.web_tokens.contains_key(&token));
+        assert!(state.auth_rate_limits.is_empty());
+    }
+
+    #[tokio::test]
+    async fn failed_auth_limits_by_ip_and_username() {
+        let state = test_state("faillimit").await;
+        for _ in 0..10 {
+            state.record_failed_auth("1.2.3.4", "SomeUser");
+        }
+        assert!(state.failed_auth_limited("9.9.9.9", "someuser"));
+        assert!(!state.failed_auth_limited("1.2.3.4", "other"));
+        for _ in 0..5 {
+            state.record_failed_auth("1.2.3.4", "another");
+        }
+        assert!(state.failed_auth_limited("1.2.3.4", "whoever"));
     }
 }

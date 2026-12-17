@@ -57,8 +57,8 @@ export function AccountSettings({ token, initialBio, initialCountry, onUpdated }
       setPasswordError("Enter your current password.");
       return;
     }
-    if (newPassword.length < 6 || newPassword.length > 128) {
-      setPasswordError("New password must be between 6 and 128 characters.");
+    if (newPassword.length < 8 || newPassword.length > 128) {
+      setPasswordError("New password must be between 8 and 128 characters.");
       return;
     }
     if (newPassword !== confirmPassword) {

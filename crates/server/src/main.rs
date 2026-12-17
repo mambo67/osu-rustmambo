@@ -53,6 +53,11 @@ async fn main() -> anyhow::Result<()> {
         if arg == "--migrate-only" {
             return Ok(());
         }
+        if arg == "--rebuild-stats" {
+            db.rebuild_stats_now().await?;
+            info!("Stats rebuild complete");
+            return Ok(());
+        }
         if arg == "--promote-owner" {
             let username = iter
                 .next()
@@ -73,6 +78,27 @@ async fn main() -> anyhow::Result<()> {
     let bind_addr = config.bind_addr();
     let server_name = config.server_name.clone();
     let state = AppState::new(config, db);
+
+    // Background maintenance: reap stale Bancho sessions and sweep
+    // expired in-memory state.
+    {
+        let state = state.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(std::time::Duration::from_secs(30));
+            let mut sweep_counter = 0u32;
+            loop {
+                tick.tick().await;
+                let reaped = state.reap_stale_sessions(chrono::Duration::seconds(90));
+                if reaped > 0 {
+                    info!(reaped, "reaped stale Bancho sessions");
+                }
+                sweep_counter += 1;
+                if sweep_counter.is_multiple_of(2) {
+                    state.sweep_expired_state();
+                }
+            }
+        });
+    }
 
     let app = build_router(state);
 
@@ -258,7 +284,26 @@ async fn root_get(State(state): State<AppState>, headers: HeaderMap, uri: Uri) -
 }
 
 async fn shutdown_signal() {
-    let _ = tokio::signal::ctrl_c().await;
+    #[cfg(unix)]
+    {
+        let mut sigterm =
+            match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+                Ok(signal) => signal,
+                Err(_) => {
+                    let _ = tokio::signal::ctrl_c().await;
+                    info!("Shutdown signal received, stopping server...");
+                    return;
+                }
+            };
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = sigterm.recv() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
     info!("Shutdown signal received, stopping server...");
 }
 

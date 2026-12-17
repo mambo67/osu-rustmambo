@@ -3974,3 +3974,84 @@ async fn multiplayer_lobby_lifecycle() {
         .unwrap();
     assert_eq!(rooms.as_array().unwrap().len(), 0);
 }
+
+#[tokio::test]
+async fn failed_auth_rate_limit_bancho_and_replay() {
+    let env = spawn_test_server("faillimit").await;
+    let client = reqwest::Client::new();
+    let base = format!("{}/api", env.base_url);
+    for name in ["FailLimitQA", "ReplayLimitQA"] {
+        let res = client
+            .post(format!("{base}/auth/register"))
+            .json(&serde_json::json!({
+                "username": name,
+                "email": format!("{name}@example.org"),
+                "password": "password123",
+                "country": "TH"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 201, "register {name}");
+    }
+
+    async fn bancho_login(
+        client: &reqwest::Client,
+        url: &str,
+        username: &str,
+        password: &str,
+    ) -> String {
+        let body = format!(
+            "{username}\n{}\nb20250101|7|0|deadbeef|\n",
+            md5_hex(password.as_bytes())
+        );
+        let bytes = client
+            .post(url)
+            .header("user-agent", "osu!")
+            .body(body)
+            .send()
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        String::from_utf8_lossy(&bytes).to_string()
+    }
+
+    // 10 failed Bancho logins for the username trip the limit; even the
+    // correct password is then refused without Argon2.
+    for _ in 0..10 {
+        let text = bancho_login(&client, &env.base_url, "FailLimitQA", "wrongpass1").await;
+        assert!(text.contains("Invalid username or password"), "{text}");
+    }
+    let text = bancho_login(&client, &env.base_url, "FailLimitQA", "password123").await;
+    assert!(
+        text.contains("Too many failed login attempts"),
+        "limited login: {text}"
+    );
+
+    // getreplay: the shared per-IP budget (15/min, 10 already spent on
+    // Bancho failures) allows 5 more failures, then 429.
+    let wrong = md5_hex(b"wrongpass1");
+    for _ in 0..5 {
+        let res = client
+            .get(format!(
+                "{}/web/osu-getreplay.php?c=1&u=ReplayLimitQA&h={wrong}",
+                env.base_url
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 401);
+    }
+    let res = client
+        .get(format!(
+            "{}/web/osu-getreplay.php?c=1&u=ReplayLimitQA&h={}",
+            env.base_url,
+            md5_hex(b"password123")
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 429, "replay auth limited");
+}
