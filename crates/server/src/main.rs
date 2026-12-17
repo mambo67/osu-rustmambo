@@ -171,6 +171,12 @@ fn build_router(state: AppState) -> Router {
                 axum::extract::DefaultBodyLimit::max(api::AVATAR_LIMIT + 65536),
             ),
         )
+        .route(
+            "/users/me/banner",
+            post(api::upload_banner).delete(api::reset_banner).layer(
+                axum::extract::DefaultBodyLimit::max(api::BANNER_LIMIT + 65536),
+            ),
+        )
         .route("/users/{id}", get(api::get_user))
         .route("/auth/register", post(api::register))
         .route("/auth/login", post(api::login))
@@ -204,6 +210,7 @@ fn build_router(state: AppState) -> Router {
         .nest("/web", osu_web_routes)
         .route("/d/{set_id}", get(web_osu::beatmap_download))
         .route("/a/{id}", get(assets::serve_avatar))
+        .route("/b/{id}", get(assets::serve_banner))
         .fallback(assets::serve_spa)
         .layer(cors)
         .layer(TraceLayer::new_for_http())

@@ -69,6 +69,43 @@ pub fn avatar_path(state: &AppState, id: i64) -> std::path::PathBuf {
         .join(id.to_string())
 }
 
+pub fn banner_path(state: &AppState, id: i64) -> std::path::PathBuf {
+    std::path::Path::new(&state.config.data_dir)
+        .join("banners")
+        .join(id.to_string())
+}
+
+/// Serves a custom profile banner. Unlike avatars there is no default
+/// image: a missing banner is a plain 404 (the profile API's `has_banner`
+/// flag lets the frontend avoid requesting one that does not exist).
+pub async fn serve_banner(State(state): State<AppState>, Path(raw): Path<String>) -> Response {
+    let Ok(id) = raw.parse::<i64>() else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    if id <= 0 {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let mut res = match tokio::fs::read(banner_path(&state, id)).await {
+        Ok(data) => match avatar_format(&data) {
+            Some(fmt) => ([(header::CONTENT_TYPE, fmt.to_mime_type())], data).into_response(),
+            None => return StatusCode::NOT_FOUND.into_response(),
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return StatusCode::NOT_FOUND.into_response();
+        }
+        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    };
+    res.headers_mut().insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    res.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("public, max-age=60, must-revalidate"),
+    );
+    res
+}
+
 pub async fn serve_avatar(State(state): State<AppState>, Path(raw): Path<String>) -> Response {
     let Ok(id) = raw.parse::<i64>() else {
         return StatusCode::BAD_REQUEST.into_response();

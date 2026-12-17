@@ -178,6 +178,23 @@ STATUS="$(curl -sS -X POST -o "$WORK/avatar-unauthorized.json" -w '%{http_code}'
 jq -e '.error' "$WORK/avatar-unauthorized.json" >/dev/null \
   || fail "unauthorized avatar upload did not return a JSON error body"
 
+curl -fsS "http://127.0.0.1:$PORT/api/leaderboard?country=TH" -o "$WORK/country-board.json"
+jq -e 'type == "array"' "$WORK/country-board.json" >/dev/null \
+  || fail "country leaderboard did not return a JSON array"
+
+curl -fsS "http://127.0.0.1:$PORT/api/beatmaps/search?has_scores=1" -o "$WORK/has-scores.json"
+jq -e '(.items | type == "array") and (.total | type == "number")' \
+  "$WORK/has-scores.json" >/dev/null \
+  || fail "has_scores beatmap search did not return {items: [...], total: <number>}"
+
+STATUS="$(curl -sS -X POST -o "$WORK/banner-unauthorized.json" -w '%{http_code}' "http://127.0.0.1:$PORT/api/users/me/banner")"
+[ "$STATUS" = "401" ] || fail "banner upload without a token returned HTTP $STATUS instead of 401"
+jq -e '.error' "$WORK/banner-unauthorized.json" >/dev/null \
+  || fail "unauthorized banner upload did not return a JSON error body"
+
+STATUS="$(curl -sS -o "$WORK/banner-not-found.bin" -w '%{http_code}' "http://127.0.0.1:$PORT/b/2")"
+[ "$STATUS" = "404" ] || fail "missing banner returned HTTP $STATUS instead of 404"
+
 STATUS="$(curl -sS -o "$WORK/not-found.json" -w '%{http_code}' "http://127.0.0.1:$PORT/api/not-a-real-route")"
 [ "$STATUS" = "404" ] || fail "unknown API route returned HTTP $STATUS instead of 404"
 jq -e '.error' "$WORK/not-found.json" >/dev/null \

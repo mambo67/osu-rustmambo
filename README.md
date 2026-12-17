@@ -124,15 +124,16 @@ All JSON error responses use the shape `{ "error": "..." }`. Public endpoints ne
 | `GET /api/health` | Server status, name, domain, port and embedded Git commit |
 | `GET /api/stats` | Online/registered users, total scores and cached beatmaps |
 | `GET /api/online` | Players currently online on Bancho |
-| `GET /api/leaderboard?mode=0..3&limit=&rx=1` | Global leaderboard (`rx=1` selects the isolated osu!standard Relax board) |
-| `GET /api/scores/recent?limit=&rx=1` | Recent ranking-eligible score activity |
+| `GET /api/leaderboard?mode=0..3&limit=&rx=1&country=TH` | Global leaderboard (`rx=1` selects the isolated osu!standard Relax board). Optional `country` (2 ASCII letters, case-insensitive, otherwise `400`) filters to that country with ranks restarting at 1 |
+| `GET /api/scores/recent?limit=&rx=1` | Recent ranking-eligible score activity (each row includes `beatmap_set_id` for cover art, `null` when the map is not cached) |
 | `GET /api/replays/{score_id}` | Download a stored `.osr` replay |
 | `GET /api/users/search?q=&limit=` | Case-insensitive player search (public fields only; BanchoBot excluded) |
-| `GET /api/users/{id}?mode=0..3&rx=1` | Public player profile, stats, top and recent scores |
+| `GET /api/users/{id}?mode=0..3&rx=1` | Public player profile (never `email`), stats, top and recent scores (with `beatmap_set_id`), plus `global_rank`, `country_rank` (same eligibility rules, `null` when Unranked), `grade_counts` (`{ssh, ss, sh, s, a}` from best ranking-eligible PBs) and `has_banner` |
 | `GET /api/beatmaps` | Cached beatmap list (used by the Staff panel) |
-| `GET /api/beatmaps/search?q=&mode=&status=&min_stars=&max_stars=&sort=&limit=&offset=` | Beatmap browser search over locally cached metadata only (never queries a mirror). `q` matches title/artist/version/creator as a case-insensitive substring (LIKE wildcards are escaped); `mode` is `0..=3`; `status` is `2`=Ranked, `3`=Approved, `4`=Qualified, `5`=Loved, `0`=Pending; `sort` is `default` (scores first, then Ranked → Approved → Qualified → Loved → Pending, then stars), `stars_desc`, `stars_asc`, `bpm_desc`, or `title_asc`; `limit` defaults to 24 (clamped to `1..=50`), `offset` defaults to 0. Returns `{ "items": [...], "total": n, "limit": n, "offset": n }`, where each item has the public map fields plus `score_count` (scores stored on this server, excluding BanchoBot) |
-| `GET /api/beatmaps/{md5}?mode=0..3&rx=1&limit=` | Beatmap metadata plus its local leaderboard. Returns `404` when the map is not cached locally (never synced or unsubmitted); this public endpoint deliberately does not fetch from a mirror on demand |
+| `GET /api/beatmaps/search?q=&mode=&status=&min_stars=&max_stars=&sort=&has_scores=&limit=&offset=` | Beatmap browser search over locally cached metadata only (never queries a mirror). `q` matches title/artist/version/creator as a case-insensitive substring (LIKE wildcards are escaped); `mode` is `0..=3`; `status` is `2`=Ranked, `3`=Approved, `4`=Qualified, `5`=Loved, `0`=Pending; `sort` is `default` (scores first, then Ranked → Approved → Qualified → Loved → Pending, then stars), `stars_desc`, `stars_asc`, `bpm_desc`, or `title_asc`; `has_scores=1` (or `true`) keeps only maps with real player scores on this server; `limit` defaults to 24 (clamped to `1..=50`), `offset` defaults to 0. Returns `{ "items": [...], "total": n, "limit": n, "offset": n }`, where each item has the public map fields plus `score_count` (scores stored on this server, excluding BanchoBot) |
+| `GET /api/beatmaps/{md5}?mode=0..3&rx=1&limit=` | Beatmap metadata plus its local leaderboard and `difficulties` (all cached difficulties of the same `set_id`, ordered by mode then stars, for the difficulty switcher; `[]` when `set_id <= 0`). Returns `404` when the map is not cached locally (never synced or unsubmitted); this public endpoint deliberately does not fetch from a mirror on demand |
 | `GET /a/{id}` | Player avatar image with `X-Content-Type-Options: nosniff` (also served on the `a.` avatar subdomain for osu!stable); falls back to a generated default avatar when none was uploaded |
+| `GET /b/{id}` | Custom profile banner image with `X-Content-Type-Options: nosniff`; `404` when the player has no banner (check `has_banner` on the profile first) |
 
 ### Authenticated endpoints
 
@@ -146,6 +147,8 @@ Send the web session token as `Authorization: Bearer <token>`.
 | `POST /api/auth/logout` | User | Invalidate the current session token |
 | `POST /api/users/me/avatar` | User | Upload a custom avatar (multipart field `avatar` or raw body). Accepts PNG/JPEG/WebP up to 2 MiB; the image is decoded with allocation/dimension limits, center-cropped to a square, resized to **256×256**, encoded as **PNG** (preserving transparency) and stored atomically. Returns a versioned `avatar_url` |
 | `DELETE /api/users/me/avatar` | User | Remove the custom avatar and return to the default |
+| `POST /api/users/me/banner` | User | Upload a custom profile banner (multipart field `banner` or raw body). Accepts PNG/JPEG/WebP up to 4 MiB; decoded with allocation/dimension limits, center-cropped, resized to **1200×320**, encoded as **PNG** and stored atomically under `data/banners/` (included in backup snapshots). Returns a versioned `banner_url` |
+| `DELETE /api/users/me/banner` | User | Remove the custom profile banner |
 | `POST /api/beatmaps/sync?md5=` | Admin/Owner | Re-sync one beatmap (with `md5`) or all cached beatmaps from the Bancho mirrors |
 | `GET /api/admin/users` | Admin/Owner | List accounts for the Staff panel |
 | `PATCH /api/admin/users/{id}/role` | Owner | Change a user's role |

@@ -70,6 +70,7 @@ export interface OnlinePlayer {
 export interface UserScoreEntry {
   id: number;
   beatmap_md5: string;
+  beatmap_set_id?: number | null;
   beatmap_title: string;
   beatmap_version: string;
   mode: number;
@@ -92,6 +93,7 @@ export interface RecentScoreActivity {
   username: string;
   country: string;
   beatmap_md5: string;
+  beatmap_set_id?: number | null;
   beatmap_title: string;
   beatmap_version: string;
   mode: number;
@@ -107,6 +109,14 @@ export interface RecentScoreActivity {
   created_at: string;
 }
 
+export interface GradeCounts {
+  ssh: number;
+  ss: number;
+  sh: number;
+  s: number;
+  a: number;
+}
+
 export interface UserProfile {
   user: {
     id: number;
@@ -120,6 +130,9 @@ export interface UserProfile {
   mode: number;
   rx?: boolean;
   global_rank: number | null;
+  country_rank?: number | null;
+  grade_counts?: GradeCounts;
+  has_banner?: boolean;
   ranking_eligible?: boolean;
   online: boolean;
   stats: {
@@ -183,6 +196,7 @@ export interface BeatmapSearchParams {
   minStars?: number;
   maxStars?: number;
   sort?: BeatmapSearchSort;
+  hasScores?: boolean;
   limit?: number;
   offset?: number;
 }
@@ -216,10 +230,23 @@ export interface PlayerMatch {
   ranking_eligible: boolean;
 }
 
+export interface BeatmapDifficulty {
+  id: number;
+  set_id: number;
+  md5: string;
+  version: string;
+  mode: number;
+  status: number;
+  stars: number;
+  bpm: number;
+  max_combo: number;
+}
+
 export interface BeatmapBoard {
   beatmap: BeatmapRow & { creator: string; mode: number; bpm: number; max_combo: number };
   mode: number;
   rx: boolean;
+  difficulties?: BeatmapDifficulty[];
   scores: Array<Omit<RecentScoreActivity, "id" | "beatmap_md5" | "beatmap_title" | "beatmap_version" | "mode"> & {
     score_id: number;
     rank: number;

@@ -7,6 +7,7 @@ import {
   formatScoreNumber,
   starRatingClass,
 } from "../utils";
+import { PreviewButton } from "./PreviewButton";
 
 interface Props {
   onOpenMap: (md5: string, mode: number) => void;
@@ -22,6 +23,53 @@ const STATUS_LABELS: Record<number, string> = {
   4: "Qualified",
   5: "Loved",
 };
+const SORTS: BeatmapSearchSort[] = [
+  "default",
+  "stars_desc",
+  "stars_asc",
+  "bpm_desc",
+  "title_asc",
+];
+
+interface BrowserFilters {
+  text: string;
+  mode: string;
+  status: string;
+  minStars: string;
+  maxStars: string;
+  sort: BeatmapSearchSort;
+  hasScores: boolean;
+  offset: number;
+}
+
+const EMPTY_FILTERS: BrowserFilters = {
+  text: "",
+  mode: "",
+  status: "",
+  minStars: "",
+  maxStars: "",
+  sort: "default",
+  hasScores: false,
+  offset: 0,
+};
+
+/** Reads the browser filters back from the `?view=beatmaps` URL params. */
+function filtersFromUrl(): BrowserFilters {
+  if (typeof window === "undefined") return EMPTY_FILTERS;
+  const params = new URLSearchParams(window.location.search);
+  const sort = params.get("sort") as BeatmapSearchSort | null;
+  const offset = Number(params.get("offset") ?? "0");
+  return {
+    text: params.get("q") ?? "",
+    mode: params.get("mode") ?? "",
+    status: params.get("status") ?? "",
+    minStars: params.get("min_stars") ?? "",
+    maxStars: params.get("max_stars") ?? "",
+    sort: sort && SORTS.includes(sort) ? sort : "default",
+    hasScores: params.get("has_scores") === "1" || params.get("has_scores") === "true",
+    offset: Number.isInteger(offset) && offset > 0 ? offset : 0,
+  };
+}
 
 function parseStars(value: string): number | undefined {
   if (!value.trim()) return undefined;
@@ -30,13 +78,15 @@ function parseStars(value: string): number | undefined {
 }
 
 export function BeatmapBrowser({ onOpenMap, refreshRevision }: Props) {
-  const [text, setText] = useState("");
-  const [mode, setMode] = useState("");
-  const [status, setStatus] = useState("");
-  const [minStars, setMinStars] = useState("");
-  const [maxStars, setMaxStars] = useState("");
-  const [sort, setSort] = useState<BeatmapSearchSort>("default");
-  const [offset, setOffset] = useState(0);
+  const [initial] = useState(filtersFromUrl);
+  const [text, setText] = useState(initial.text);
+  const [mode, setMode] = useState(initial.mode);
+  const [status, setStatus] = useState(initial.status);
+  const [minStars, setMinStars] = useState(initial.minStars);
+  const [maxStars, setMaxStars] = useState(initial.maxStars);
+  const [sort, setSort] = useState<BeatmapSearchSort>(initial.sort);
+  const [hasScores, setHasScores] = useState(initial.hasScores);
+  const [offset, setOffset] = useState(initial.offset);
   const [attempt, setAttempt] = useState(0);
   const [items, setItems] = useState<BeatmapSearchItem[]>([]);
   const [total, setTotal] = useState(0);
@@ -51,6 +101,44 @@ export function BeatmapBrowser({ onOpenMap, refreshRevision }: Props) {
       : min !== undefined && max !== undefined && min > max
         ? "Minimum stars must not exceed maximum stars."
         : "";
+
+  // Keep the URL in sync (replaceState, no history spam) so a filtered
+  // browser view can be shared and survives back/forward navigation.
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const url = new URL(window.location.href);
+    if (url.searchParams.get("view") !== "beatmaps") return;
+    const setOrDelete = (key: string, value: string) => {
+      if (value) url.searchParams.set(key, value);
+      else url.searchParams.delete(key);
+    };
+    setOrDelete("q", text.trim());
+    setOrDelete("mode", mode);
+    setOrDelete("status", status);
+    setOrDelete("min_stars", minStars.trim());
+    setOrDelete("max_stars", maxStars.trim());
+    setOrDelete("sort", sort === "default" ? "" : sort);
+    setOrDelete("has_scores", hasScores ? "1" : "");
+    setOrDelete("offset", offset > 0 ? String(offset) : "");
+    window.history.replaceState(window.history.state, "", url);
+  }, [text, mode, status, minStars, maxStars, sort, hasScores, offset]);
+
+  // Restore filters on back/forward.
+  useEffect(() => {
+    const onPopState = () => {
+      const restored = filtersFromUrl();
+      setText(restored.text);
+      setMode(restored.mode);
+      setStatus(restored.status);
+      setMinStars(restored.minStars);
+      setMaxStars(restored.maxStars);
+      setSort(restored.sort);
+      setHasScores(restored.hasScores);
+      setOffset(restored.offset);
+    };
+    window.addEventListener("popstate", onPopState);
+    return () => window.removeEventListener("popstate", onPopState);
+  }, []);
 
   useEffect(() => {
     if (rangeError) {
@@ -68,6 +156,7 @@ export function BeatmapBrowser({ onOpenMap, refreshRevision }: Props) {
           minStars: min,
           maxStars: max,
           sort,
+          hasScores,
           limit: PAGE_SIZE,
           offset,
         },
@@ -89,11 +178,83 @@ export function BeatmapBrowser({ onOpenMap, refreshRevision }: Props) {
     };
     // min/max are derived from the star inputs on every render.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [text, mode, status, minStars, maxStars, sort, offset, attempt, refreshRevision, rangeError]);
+  }, [text, mode, status, minStars, maxStars, sort, hasScores, offset, attempt, refreshRevision, rangeError]);
 
   const resetPage = () => setOffset(0);
   const firstShown = total === 0 ? 0 : offset + 1;
   const lastShown = offset + items.length;
+
+  const filtersActive =
+    text.trim() !== "" ||
+    mode !== "" ||
+    status !== "" ||
+    minStars.trim() !== "" ||
+    maxStars.trim() !== "" ||
+    sort !== "default" ||
+    hasScores;
+  const resetFilters = () => {
+    setText("");
+    setMode("");
+    setStatus("");
+    setMinStars("");
+    setMaxStars("");
+    setSort("default");
+    setHasScores(false);
+    setOffset(0);
+  };
+  const starRangeActive = (lo: string, hi: string) =>
+    minStars === lo && maxStars === hi;
+  const toggleStarRange = (lo: string, hi: string) => {
+    if (starRangeActive(lo, hi)) {
+      setMinStars("");
+      setMaxStars("");
+    } else {
+      setMinStars(lo);
+      setMaxStars(hi);
+    }
+    resetPage();
+  };
+  const chips: Array<{ label: string; active: boolean; onClick: () => void }> = [
+    {
+      label: "Has Scores",
+      active: hasScores,
+      onClick: () => {
+        setHasScores((value) => !value);
+        resetPage();
+      },
+    },
+    {
+      label: "osu!",
+      active: mode === "0",
+      onClick: () => {
+        setMode(mode === "0" ? "" : "0");
+        resetPage();
+      },
+    },
+    {
+      label: "Ranked",
+      active: status === "2",
+      onClick: () => {
+        setStatus(status === "2" ? "" : "2");
+        resetPage();
+      },
+    },
+    {
+      label: "3★–5★",
+      active: starRangeActive("3", "5"),
+      onClick: () => toggleStarRange("3", "5"),
+    },
+    {
+      label: "5★–7★",
+      active: starRangeActive("5", "7"),
+      onClick: () => toggleStarRange("5", "7"),
+    },
+    {
+      label: "7★+",
+      active: starRangeActive("7", ""),
+      onClick: () => toggleStarRange("7", ""),
+    },
+  ];
 
   return (
     <section className="card beatmap-browser" aria-label="Beatmaps browser">
@@ -107,6 +268,25 @@ export function BeatmapBrowser({ onOpenMap, refreshRevision }: Props) {
         <span className="muted" role="status">
           {loading ? "Searching…" : `${formatScoreNumber(total)} beatmap${total === 1 ? "" : "s"}`}
         </span>
+      </div>
+
+      <div className="quick-chips" aria-label="Quick filters">
+        {chips.map((chip) => (
+          <button
+            key={chip.label}
+            type="button"
+            className={`quick-chip${chip.active ? " active" : ""}`}
+            aria-pressed={chip.active}
+            onClick={chip.onClick}
+          >
+            {chip.label}
+          </button>
+        ))}
+        {filtersActive && (
+          <button type="button" className="quick-chip quick-chip-reset" onClick={resetFilters}>
+            Reset
+          </button>
+        )}
       </div>
 
       <div className="beatmap-filters" role="search">
@@ -227,10 +407,12 @@ export function BeatmapBrowser({ onOpenMap, refreshRevision }: Props) {
           {items.map(map => {
             const cover = beatmapCoverUrl(map.set_id, "card");
             return (
-              <button
+              <article
                 key={map.md5}
-                type="button"
                 className="beatmap-card"
+                role="button"
+                tabIndex={0}
+                aria-label={`${map.artist} - ${map.title} [${map.version}]`}
                 style={
                   cover
                     ? {
@@ -239,9 +421,16 @@ export function BeatmapBrowser({ onOpenMap, refreshRevision }: Props) {
                     : undefined
                 }
                 onClick={() => onOpenMap(map.md5, map.mode)}
+                onKeyDown={e => {
+                  if (e.target === e.currentTarget && (e.key === "Enter" || e.key === " ")) {
+                    e.preventDefault();
+                    onOpenMap(map.md5, map.mode);
+                  }
+                }}
               >
                 <span className="beatmap-card-main">
                   <span className="beatmap-card-title-row">
+                    {map.set_id > 0 && <PreviewButton setId={map.set_id} />}
                     <span className={`map-status ${beatmapStatusClass(map.status)}`}>
                       {STATUS_LABELS[map.status] ?? "Unranked"}
                     </span>
@@ -262,7 +451,7 @@ export function BeatmapBrowser({ onOpenMap, refreshRevision }: Props) {
                     {formatScoreNumber(map.score_count)} score{map.score_count === 1 ? "" : "s"} on this server
                   </span>
                 </span>
-              </button>
+              </article>
             );
           })}
         </div>

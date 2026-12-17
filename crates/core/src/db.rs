@@ -8,10 +8,11 @@ use crate::auth::{
     hash_plaintext_password, to_safe_name, verify_osu_md5, verify_plaintext_password,
 };
 use crate::models::{
-    is_relax_mod, is_score_ranking_eligible, is_score_rx_ranking_eligible, BeatmapRecord,
-    BeatmapScoreEntry, BeatmapSearchRow, ChannelRecord, LeaderboardEntry, NewScoreInput,
-    RecentScoreActivity, ReplayScoreMetadata, ScoreSubmissionOutcome, ServerOverviewStats,
-    UserRecord, UserScoreEntry, UserStatsRecord, PRIV_FULL_OWNER, PRIV_PLAYER,
+    is_relax_mod, is_score_ranking_eligible, is_score_rx_ranking_eligible, BeatmapDifficulty,
+    BeatmapRecord, BeatmapScoreEntry, BeatmapSearchRow, ChannelRecord, GradeCounts,
+    LeaderboardEntry, NewScoreInput, RecentScoreActivity, ReplayScoreMetadata,
+    ScoreSubmissionOutcome, ServerOverviewStats, UserRecord, UserScoreEntry, UserStatsRecord,
+    PRIV_FULL_OWNER, PRIV_PLAYER,
 };
 use crate::CoreError;
 
@@ -426,6 +427,18 @@ impl Database {
         mode: i64,
         rx: bool,
     ) -> Result<Option<i32>, CoreError> {
+        Self::compute_rank_for_ruleset_on_conn(conn, user_id, mode, rx, false).await
+    }
+
+    /// Same ranking-eligibility rules and tie-breaking as the global rank,
+    /// optionally restricted to players in the same country as `user_id`.
+    async fn compute_rank_for_ruleset_on_conn(
+        conn: &mut sqlx::SqliteConnection,
+        user_id: i64,
+        mode: i64,
+        rx: bool,
+        country_only: bool,
+    ) -> Result<Option<i32>, CoreError> {
         if user_id == 1 || (rx && mode != 0) {
             return Ok(None);
         }
@@ -462,12 +475,18 @@ impl Database {
             ("user_stats", "s.mode = ?1", "mode = ?1")
         };
 
+        let country_filter = if country_only {
+            "AND UPPER(u.country) = UPPER((SELECT country FROM users WHERE id = ?2))"
+        } else {
+            ""
+        };
         let rank_sql = format!(
             "SELECT COUNT(*) + 1
              FROM {stats_table} s
              JOIN users u ON u.id = s.user_id
              WHERE {mode_filter}
                AND u.id != 1
+               {country_filter}
                AND EXISTS (
                  SELECT 1 FROM scores es
                  WHERE es.user_id = u.id AND es.mode = ?1 AND {pred_es}
@@ -517,11 +536,74 @@ impl Database {
         Self::compute_global_rank_for_ruleset_on_conn(&mut conn, user_id, 0, true).await
     }
 
+    /// 1-based rank within the player's own country for `(mode, rx)`, using
+    /// exactly the global rank's eligibility rules. `None` when the player
+    /// has no ranking-eligible scores (i.e. is Unranked globally).
+    pub async fn get_country_rank(
+        &self,
+        user_id: i64,
+        mode: i64,
+        rx: bool,
+    ) -> Result<Option<i32>, CoreError> {
+        let mut conn = self.pool.acquire().await?;
+        Self::compute_rank_for_ruleset_on_conn(&mut conn, user_id, mode, rx, true).await
+    }
+
+    /// Grade counts from the player's best ranking-eligible PB per beatmap
+    /// in `(mode, rx)` (`XH -> ssh`, `X -> ss`, `SH -> sh`, `S -> s`, `A -> a`).
+    pub async fn get_grade_counts(
+        &self,
+        user_id: i64,
+        mode: i64,
+        rx: bool,
+    ) -> Result<GradeCounts, CoreError> {
+        if user_id == 1 || (rx && mode != 0) {
+            return Ok(GradeCounts::default());
+        }
+        let pred = if rx {
+            RELAX_SQL.as_str()
+        } else {
+            VANILLA_SQL.as_str()
+        };
+        let sql = format!(
+            "SELECT s.beatmap_md5, s.grade, s.pp, s.score
+             FROM scores s
+             WHERE s.user_id = ?1 AND s.mode = ?2 AND {pred}"
+        );
+        let rows: Vec<(String, String, f64, i64)> = sqlx::query_as(&sql)
+            .bind(user_id)
+            .bind(mode)
+            .fetch_all(&self.pool)
+            .await?;
+        // Best PB per map: highest PP, then highest score.
+        let mut best: std::collections::HashMap<String, (f64, i64, String)> =
+            std::collections::HashMap::new();
+        for (md5, grade, pp, score) in rows {
+            let entry = best.entry(md5).or_insert((pp, score, grade.clone()));
+            if (pp, score) > (entry.0, entry.1) {
+                *entry = (pp, score, grade);
+            }
+        }
+        let mut counts = GradeCounts::default();
+        for (_, _, grade) in best.values() {
+            match grade.as_str() {
+                "XH" => counts.ssh += 1,
+                "X" => counts.ss += 1,
+                "SH" => counts.sh += 1,
+                "S" => counts.s += 1,
+                "A" => counts.a += 1,
+                _ => {}
+            }
+        }
+        Ok(counts)
+    }
+
     async fn get_leaderboard_for_ruleset(
         &self,
         mode: i64,
         rx: bool,
         limit: i64,
+        country: Option<&str>,
     ) -> Result<Vec<LeaderboardEntry>, CoreError> {
         if rx && mode != 0 {
             return Ok(Vec::new());
@@ -562,6 +644,7 @@ impl Database {
                 FROM {stats_table} s
                 JOIN users u ON u.id = s.user_id
                 WHERE {mode_filter} AND u.id != 1
+                  AND (?3 IS NULL OR UPPER(u.country) = ?3)
             )
             SELECT
                 ROW_NUMBER() OVER (ORDER BY pp DESC, ranked_score DESC, user_id ASC) AS rank,
@@ -584,6 +667,7 @@ impl Database {
         let rows = sqlx::query_as::<_, LeaderboardEntry>(&sql)
             .bind(if rx { 0 } else { mode })
             .bind(limit)
+            .bind(country)
             .fetch_all(&self.pool)
             .await?;
 
@@ -596,14 +680,21 @@ impl Database {
         &self,
         mode: i64,
         limit: i64,
+        country: Option<&str>,
     ) -> Result<Vec<LeaderboardEntry>, CoreError> {
-        self.get_leaderboard_for_ruleset(mode, false, limit).await
+        self.get_leaderboard_for_ruleset(mode, false, limit, country)
+            .await
     }
 
     /// Returns only Standard Relax (RX) ranking-eligible players ordered by RX PP,
     /// eligible RX `ranked_score`, and `user_id`.
-    pub async fn get_leaderboard_rx(&self, limit: i64) -> Result<Vec<LeaderboardEntry>, CoreError> {
-        self.get_leaderboard_for_ruleset(0, true, limit).await
+    pub async fn get_leaderboard_rx(
+        &self,
+        limit: i64,
+        country: Option<&str>,
+    ) -> Result<Vec<LeaderboardEntry>, CoreError> {
+        self.get_leaderboard_for_ruleset(0, true, limit, country)
+            .await
     }
 
     /// Looks up cached beatmap metadata by MD5 hash.
@@ -625,6 +716,28 @@ impl Database {
             .fetch_optional(&self.pool)
             .await?;
         Ok(row)
+    }
+
+    /// All cached difficulties of one beatmapset for the difficulty
+    /// switcher, ordered by mode, then stars, then difficulty name.
+    /// Returns an empty list for `set_id <= 0`.
+    pub async fn get_beatmap_difficulties(
+        &self,
+        set_id: i64,
+    ) -> Result<Vec<BeatmapDifficulty>, CoreError> {
+        if set_id <= 0 {
+            return Ok(Vec::new());
+        }
+        let rows = sqlx::query_as::<_, BeatmapDifficulty>(
+            "SELECT id, set_id, md5, version, mode, status, stars, bpm, max_combo
+             FROM beatmaps
+             WHERE set_id = ?1
+             ORDER BY mode ASC, stars ASC, version COLLATE NOCASE ASC",
+        )
+        .bind(set_id)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows)
     }
 
     async fn refresh_map_players(
@@ -1040,6 +1153,7 @@ impl Database {
             "SELECT
                 s.id,
                 s.beatmap_md5,
+                b.set_id AS beatmap_set_id,
                 COALESCE(b.artist || ' - ' || b.title, s.beatmap_md5) AS beatmap_title,
                 COALESCE(b.version, 'Unknown') AS beatmap_version,
                 s.mode,
@@ -1100,6 +1214,7 @@ impl Database {
             "SELECT
                 s.id,
                 s.beatmap_md5,
+                b.set_id AS beatmap_set_id,
                 COALESCE(b.artist || ' - ' || b.title, s.beatmap_md5) AS beatmap_title,
                 COALESCE(b.version, 'Unknown') AS beatmap_version,
                 s.mode,
@@ -1158,6 +1273,7 @@ impl Database {
                 u.username,
                 u.country,
                 s.beatmap_md5,
+                b.set_id AS beatmap_set_id,
                 COALESCE(b.artist || ' - ' || b.title, s.beatmap_md5) AS beatmap_title,
                 COALESCE(b.version, 'Unknown') AS beatmap_version,
                 s.mode,
@@ -1412,6 +1528,7 @@ impl Database {
         min_stars: Option<f64>,
         max_stars: Option<f64>,
         sort: Option<&str>,
+        has_scores: bool,
         limit: i64,
         offset: i64,
     ) -> Result<(Vec<BeatmapSearchRow>, i64), CoreError> {
@@ -1451,7 +1568,9 @@ impl Database {
               AND (?2 IS NULL OR b.mode = ?2)
               AND (?3 IS NULL OR b.status = ?3)
               AND (?4 IS NULL OR b.stars >= ?4)
-              AND (?5 IS NULL OR b.stars <= ?5)";
+              AND (?5 IS NULL OR b.stars <= ?5)
+              AND (?6 = 0 OR EXISTS (SELECT 1 FROM scores s
+                                     WHERE s.beatmap_md5 = b.md5 AND s.user_id != 1))";
         let total: i64 =
             sqlx::query_scalar(&format!("SELECT COUNT(*) FROM beatmaps b {where_clause}"))
                 .bind(&pattern)
@@ -1459,6 +1578,7 @@ impl Database {
                 .bind(status)
                 .bind(min_stars)
                 .bind(max_stars)
+                .bind(i64::from(has_scores))
                 .fetch_one(&self.pool)
                 .await?;
         let rows = sqlx::query_as::<_, BeatmapSearchRow>(&format!(
@@ -1470,13 +1590,14 @@ impl Database {
              {where_clause}
              GROUP BY b.md5
              ORDER BY {order_by}
-             LIMIT ?6 OFFSET ?7"
+             LIMIT ?7 OFFSET ?8"
         ))
         .bind(&pattern)
         .bind(mode)
         .bind(status)
         .bind(min_stars)
         .bind(max_stars)
+        .bind(i64::from(has_scores))
         .bind(limit)
         .bind(offset)
         .fetch_all(&self.pool)
@@ -1750,7 +1871,7 @@ mod tests {
             Some(2)
         );
         assert_eq!(db.get_global_rank(legacy_user.id, 0).await.unwrap(), None);
-        let lb = db.get_leaderboard(0, 10).await.unwrap();
+        let lb = db.get_leaderboard(0, 10, None).await.unwrap();
         assert_eq!(lb.len(), 2);
         assert_eq!(lb[0].username, "VerifiedStd");
         assert_eq!(lb[0].rank, Some(1));
@@ -1831,7 +1952,7 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(db.get_global_rank(legacy_user.id, 0).await.unwrap(), None);
-        let stale_lb = db.get_leaderboard(0, 10).await.unwrap();
+        let stale_lb = db.get_leaderboard(0, 10, None).await.unwrap();
         assert!(!stale_lb.iter().any(|row| row.user_id == legacy_user.id));
         assert_eq!(
             db.get_global_rank(verified_user.id, 0).await.unwrap(),
@@ -1969,12 +2090,12 @@ mod tests {
         );
 
         // Separate leaderboards match respective ranks and exclude the other ruleset
-        let lb_rx = db.get_leaderboard_rx(10).await.unwrap();
+        let lb_rx = db.get_leaderboard_rx(10, None).await.unwrap();
         assert_eq!(lb_rx.len(), 1);
         assert_eq!(lb_rx[0].username, "RxStar");
         assert_eq!(lb_rx[0].rank, Some(1));
 
-        let lb_vn = db.get_leaderboard(0, 10).await.unwrap();
+        let lb_vn = db.get_leaderboard(0, 10, None).await.unwrap();
         assert_eq!(lb_vn.len(), 1);
         assert_eq!(lb_vn[0].username, "VnStar");
         assert_eq!(lb_vn[0].rank, Some(1));

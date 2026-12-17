@@ -1,5 +1,5 @@
 import type { VerificationStatus } from "../types";
-import { getVerificationMeta, gradeTone } from "../utils";
+import { countryFlag, getVerificationMeta, gradeTone } from "../utils";
 
 export function RoleBadge({ role }: { role?: string }) {
   if (!role || role === "player") return null;
@@ -20,6 +20,11 @@ export function GradeBadge({ grade }: { grade: string }) {
 }
 
 export function CountryChip({ code }: { code: string }) {
-  const clean = (code || "XX").toUpperCase();
-  return <span className="country-chip">{clean}</span>;
+  const clean = (code || "XX").trim().toUpperCase() || "XX";
+  const flag = countryFlag(clean);
+  return (
+    <span className="country-chip" title={clean}>
+      {flag ? `${flag} ${clean}` : clean}
+    </span>
+  );
 }

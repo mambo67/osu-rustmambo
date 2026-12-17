@@ -1,5 +1,5 @@
-import { useRef, useState } from "react";
-import { avatarError, changeAvatar } from "../api";
+import { useEffect, useRef, useState } from "react";
+import { avatarError, bannerError, changeAvatar, changeBanner } from "../api";
 import type { UserProfile } from "../types";
 import {
   formatEligibleAccuracy,
@@ -42,6 +42,15 @@ export function ProfileView({
   onRetry,
 }: ProfileViewProps) {
   const activeTab = resolveRulesetTab(mode, rx);
+  // Local banner override after upload/reset, keyed to the viewed profile so
+  // navigating to another player never shows the previous player's banner.
+  const [bannerOverride, setBannerOverride] = useState<{
+    userId: number;
+    url: string | null;
+  } | null>(null);
+  useEffect(() => {
+    setBannerOverride(null);
+  }, [profile?.user.id]);
 
   if (!error && (loading || !profile)) {
     return (
@@ -96,9 +105,30 @@ export function ProfileView({
     profile.ranking_eligible,
   );
 
+  const bannerUrl =
+    bannerOverride && bannerOverride.userId === profile.user.id
+      ? bannerOverride.url
+      : profile.has_banner
+        ? `/b/${profile.user.id}`
+        : null;
+  const gradeCounts = profile.grade_counts ?? { ssh: 0, ss: 0, sh: 0, s: 0, a: 0 };
+  const countryRankDisplay =
+    profile.country_rank && profile.country_rank > 0
+      ? `#${profile.country_rank} ${profile.user.country}`
+      : "Unranked";
+
   return (
     <section className="card profile-panel">
-      <div className="profile-hero">
+      <div
+        className={`profile-hero${bannerUrl ? " has-banner" : ""}`}
+        style={
+          bannerUrl
+            ? {
+                backgroundImage: `linear-gradient(180deg, rgba(23, 26, 28, 0.35) 0%, rgba(23, 26, 28, 0.92) 100%), url("${bannerUrl}")`,
+              }
+            : undefined
+        }
+      >
         <div className="profile-header">
           <div className="profile-identity">
             <img
@@ -121,7 +151,17 @@ export function ProfileView({
                 Member since {formatUtcTimestamp(profile.user.created_at)}
               </div>
               {ownerToken && (
-                <AvatarControls key={profile.user.id} id={profile.user.id} token={ownerToken} onAvatar={onAvatar} />
+                <>
+                  <AvatarControls key={profile.user.id} id={profile.user.id} token={ownerToken} onAvatar={onAvatar} />
+                  <BannerControls
+                    key={`banner-${profile.user.id}`}
+                    id={profile.user.id}
+                    token={ownerToken}
+                    onBanner={(url) =>
+                      setBannerOverride({ userId: profile.user.id, url })
+                    }
+                  />
+                </>
               )}
             </div>
           </div>
@@ -183,6 +223,10 @@ export function ProfileView({
           <strong>{rankDisplay}</strong>
         </div>
         <div className="mini-stat">
+          <span className="muted">Country Rank</span>
+          <strong>{countryRankDisplay}</strong>
+        </div>
+        <div className="mini-stat">
           <span className="muted">Performance</span>
           <strong>{pp > 0 ? `${pp.toFixed(pp < 10 ? 2 : 0)}pp` : "0pp"}</strong>
         </div>
@@ -202,6 +246,23 @@ export function ProfileView({
           <span className="muted">Total Score</span>
           <strong>{formatScoreNumber(totalScore)}</strong>
         </div>
+      </div>
+
+      <div className="grade-counts" aria-label="Grade counts">
+        {(
+          [
+            ["SSH", gradeCounts.ssh, "grade-ss"],
+            ["SS", gradeCounts.ss, "grade-ss"],
+            ["SH", gradeCounts.sh, "grade-s"],
+            ["S", gradeCounts.s, "grade-s"],
+            ["A", gradeCounts.a, "grade-a"],
+          ] as Array<[string, number, string]>
+        ).map(([label, count, tone]) => (
+          <span key={label} className="grade-count">
+            <span className={`grade-badge ${tone}`}>{label}</span>
+            <strong>{formatScoreNumber(count)}</strong>
+          </span>
+        ))}
       </div>
 
       <div className="profile-section">
@@ -289,6 +350,49 @@ function AvatarControls({ id, token, onAvatar }: {
       }} />
       <button className="btn" disabled={busy} onClick={() => input.current?.click()}>Change Avatar</button>
       <button className="btn" disabled={busy} onClick={() => void update(null)}>Reset Avatar</button>
+      <span className="muted" role="status">{status}</span>
+      {error && <span className="msg err" role="alert">{error}</span>}
+    </div>
+  );
+}
+
+function BannerControls({ id, token, onBanner }: {
+  id: number;
+  token: string;
+  onBanner: (url: string | null) => void;
+}) {
+  const input = useRef<HTMLInputElement>(null);
+  const [busy, setBusy] = useState(false);
+  const [status, setStatus] = useState("");
+  const [error, setError] = useState("");
+
+  async function update(file: File | null) {
+    const invalid = file && bannerError(file);
+    setStatus("");
+    setError(invalid ?? "");
+    if (invalid) return;
+    setBusy(true);
+    setStatus(file ? "Uploading…" : "Resetting…");
+    const result = await changeBanner(token, file);
+    setBusy(false);
+    if (!result.ok) {
+      setStatus("");
+      setError(result.error.message);
+      return;
+    }
+    onBanner(file ? result.data.banner_url ?? `/b/${id}?v=${Date.now()}` : null);
+    setStatus(file ? "Banner updated." : "Banner reset.");
+  }
+
+  return (
+    <div className="avatar-controls banner-controls">
+      <input hidden ref={input} type="file" accept=".png,.jpg,.jpeg,.webp" onChange={e => {
+        const file = e.target.files?.[0];
+        e.target.value = "";
+        if (file) void update(file);
+      }} />
+      <button className="btn" disabled={busy} onClick={() => input.current?.click()}>Upload Banner</button>
+      <button className="btn" disabled={busy} onClick={() => void update(null)}>Reset Banner</button>
       <span className="muted" role="status">{status}</span>
       {error && <span className="msg err" role="alert">{error}</span>}
     </div>

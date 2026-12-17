@@ -137,7 +137,7 @@ test("RULESET_TABS exposes standalone osu!standard (RX) tab without breaking MOD
   assert.equal(RULESET_TABS.length, 5);
 });
 
-import { beatmapCoverUrl, beatmapStatusClass, starRatingClass } from "../src/utils.ts";
+import { beatmapCoverUrl, beatmapPreviewUrl, beatmapStatusClass, countryFlag, starRatingClass } from "../src/utils.ts";
 
 test("computes osu! beatmap cover URLs, status classes, and star-rating spectrum tiers", () => {
   assert.equal(
@@ -164,4 +164,26 @@ test("computes osu! beatmap cover URLs, status classes, and star-rating spectrum
   assert.equal(starRatingClass(5.9), "star-expert");
   assert.equal(starRatingClass(7.2), "star-expert-plus");
   assert.equal(starRatingClass(9.1), "star-ultra");
+});
+
+test("preview URL, list cover and country flags validate their inputs", () => {
+  assert.equal(beatmapPreviewUrl(12345), "https://b.ppy.sh/preview/12345.mp3");
+  assert.equal(beatmapPreviewUrl(0), null);
+  assert.equal(beatmapPreviewUrl(-3), null);
+  assert.equal(beatmapPreviewUrl(1.5), null);
+  assert.equal(beatmapPreviewUrl(Number.NaN), null);
+  assert.equal(
+    beatmapCoverUrl(12345, "list"),
+    "https://assets.ppy.sh/beatmaps/12345/covers/list.jpg",
+  );
+  assert.equal(beatmapCoverUrl(1.5), null);
+
+  assert.equal(countryFlag("TH"), "\u{1F1F9}\u{1F1ED}");
+  assert.equal(countryFlag("jp"), "\u{1F1EF}\u{1F1F5}");
+  assert.equal(countryFlag("XX"), null);
+  assert.equal(countryFlag(""), null);
+  assert.equal(countryFlag("T1"), null);
+  assert.equal(countryFlag("THA"), null);
+  assert.equal(countryFlag(null), null);
+  assert.equal(countryFlag(undefined), null);
 });

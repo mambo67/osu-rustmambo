@@ -1398,7 +1398,12 @@ async fn check_rx_map(status: i64) {
         assert_eq!(rx_profile["stats"]["ranked_score"], 0);
         assert_eq!(rx_profile["stats"]["total_score"], 21_000);
         assert_eq!(rx_profile["recent_scores"][0]["ranking_eligible"], false);
-        assert!(env.db.get_leaderboard_rx(10).await.unwrap().is_empty());
+        assert!(env
+            .db
+            .get_leaderboard_rx(10, None)
+            .await
+            .unwrap()
+            .is_empty());
         return;
     }
     assert!(submit_text.contains("rankAfter:1"), "{submit_text}");
@@ -2206,4 +2211,327 @@ async fn community_avatar_lifecycle() {
         client.get(&view).send().await.unwrap().headers()["content-type"],
         "image/svg+xml"
     );
+}
+
+#[tokio::test]
+async fn beatmap_difficulties_has_scores_country_and_profile_upgrades() {
+    let env = spawn_test_server("upgrades").await;
+    // One set with three difficulties (two modes), one Loved map with a
+    // score, and one map with set_id 0.
+    for (id, set_id, ch, version, mode, status, stars) in [
+        (701, 700, "a", "Easy", 0, 2, 1.5),
+        (702, 700, "b", "Insane", 0, 2, 5.5),
+        (703, 700, "c", "Oni", 1, 2, 4.0),
+        (801, 800, "d", "Loved Diff", 0, 5, 6.0),
+        (802, 0, "e", "Orphan", 0, 2, 2.0),
+    ] {
+        env.db
+            .upsert_beatmap(&BeatmapRecord {
+                id,
+                set_id,
+                md5: ch.repeat(32),
+                title: "Upgrade Song".to_string(),
+                artist: "Artist".to_string(),
+                version: version.to_string(),
+                creator: "Mapper".to_string(),
+                mode,
+                status,
+                stars,
+                bpm: 180.0,
+                max_combo: 1000,
+            })
+            .await
+            .unwrap();
+    }
+    let pool = sqlx::SqlitePool::connect(&format!(
+        "sqlite://{}",
+        env.base_dir.join("data/test.db").display()
+    ))
+    .await
+    .unwrap();
+    sqlx::raw_sql(
+        "INSERT INTO users(id,username,safe_name,email,password_hash,country) VALUES
+            (2,'ThaiOne','thaione','t1@example.org','!','TH'),
+            (3,'ThaiTwo','thaitwo','t2@example.org','!','th'),
+            (4,'JapanOne','japanone','j1@example.org','!','JP'),
+            (5,'Unranked','unranked','u@example.org','!','TH');
+         INSERT INTO user_stats(user_id,mode,pp,ranked_score) VALUES
+            (2,0,100,1000),(3,0,50,500),(4,0,200,2000),(5,0,0,0);",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    // (user, map, grade, pp, verification)
+    for (uid, ch, grade, pp, tier) in [
+        (2, "a", "XH", 60, "simulated_verified"),
+        (2, "b", "S", 40, "simulated_verified"),
+        // Loved-map PB: map-local only, must not count toward grade counts.
+        (2, "d", "X", 999, "simulated_verified"),
+        (3, "a", "A", 50, "simulated_verified"),
+        (4, "a", "X", 200, "simulated_verified"),
+        (5, "a", "X", 10, "unverified"),
+    ] {
+        sqlx::query(
+            "INSERT INTO scores(user_id,beatmap_md5,mode,score,max_combo,count_300,count_100,count_50,count_miss,mods,grade,accuracy,pp,status,verification_status)
+             VALUES(?,?,0,1000,10,10,0,0,0,0,?,100,?,2,?)",
+        )
+        .bind(uid)
+        .bind(ch.repeat(32))
+        .bind(grade)
+        .bind(pp)
+        .bind(tier)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    pool.close().await;
+
+    let client = reqwest::Client::new();
+    let base = format!("{}/api", env.base_url);
+    let get = |url: String| {
+        let client = client.clone();
+        async move {
+            client
+                .get(url)
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json::<Value>()
+                .await
+                .unwrap()
+        }
+    };
+
+    // Difficulty switcher: same set, ordered mode ASC, stars ASC.
+    let board = get(format!("{base}/beatmaps/{}", "b".repeat(32))).await;
+    assert_public(&board);
+    let diffs = board["difficulties"].as_array().unwrap();
+    assert_eq!(
+        diffs
+            .iter()
+            .map(|d| d["id"].as_i64().unwrap())
+            .collect::<Vec<_>>(),
+        vec![701, 702, 703]
+    );
+    assert_eq!(diffs[0]["version"], "Easy");
+    assert_eq!(diffs[2]["mode"], 1);
+    assert_eq!(diffs[0].as_object().unwrap().len(), 9);
+    // set_id <= 0 returns an empty difficulties list.
+    let orphan = get(format!("{base}/beatmaps/{}", "e".repeat(32))).await;
+    assert_eq!(orphan["difficulties"].as_array().unwrap().len(), 0);
+
+    // has_scores filters to maps with real player scores.
+    for qs in ["has_scores=1", "has_scores=true"] {
+        let data = get(format!("{base}/beatmaps/search?{qs}")).await;
+        assert_public(&data);
+        assert_eq!(data["total"], 3, "{qs}");
+    }
+    let all = get(format!("{base}/beatmaps/search")).await;
+    assert_eq!(all["total"], 5);
+
+    // Country leaderboard: ranks restart at 1 inside the country.
+    let th = get(format!("{base}/leaderboard?country=TH")).await;
+    assert!(!th.to_string().contains("example.org"));
+    let th_rows = th.as_array().unwrap();
+    assert_eq!(th_rows.len(), 2);
+    assert_eq!(th_rows[0]["user_id"], 2);
+    assert_eq!(th_rows[0]["rank"], 1);
+    assert_eq!(th_rows[1]["user_id"], 3);
+    assert_eq!(th_rows[1]["rank"], 2);
+    assert!(th_rows.iter().all(|r| r["ranking_eligible"] == true));
+    let jp = get(format!("{base}/leaderboard?country=jp")).await;
+    assert_eq!(jp.as_array().unwrap().len(), 1);
+    assert_eq!(jp[0]["user_id"], 4);
+    assert_eq!(jp[0]["rank"], 1);
+    for bad in ["THA", "T1", "12", "T"] {
+        let res = client
+            .get(format!("{base}/leaderboard?country={bad}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 400, "{bad}");
+        assert!(res.json::<Value>().await.unwrap()["error"].is_string());
+    }
+
+    // Profile: country rank, grade counts, banner flag, score set ids.
+    let profile = get(format!("{base}/users/2")).await;
+    // Privacy: the public profile never exposes the account email.
+    assert!(profile["user"].get("email").is_none());
+    assert!(!profile.to_string().contains("example.org"));
+    assert_eq!(profile["global_rank"], 2);
+    assert_eq!(profile["country_rank"], 1);
+    assert_eq!(
+        profile["grade_counts"],
+        serde_json::json!({"ssh": 1, "ss": 0, "sh": 0, "s": 1, "a": 0})
+    );
+    assert_eq!(profile["has_banner"], false);
+    assert_eq!(profile["top_scores"][0]["beatmap_set_id"], 700);
+    assert!(profile["recent_scores"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|s| s.get("beatmap_set_id").is_some()));
+
+    let thai_two = get(format!("{base}/users/3")).await;
+    assert_eq!(thai_two["global_rank"], 3);
+    assert_eq!(thai_two["country_rank"], 2);
+    assert_eq!(thai_two["grade_counts"]["a"], 1);
+
+    // Unranked invariant: global_rank null => country_rank null, no grades.
+    let unranked = get(format!("{base}/users/5")).await;
+    assert!(unranked["user"].get("email").is_none());
+    assert!(unranked["global_rank"].is_null());
+    assert!(unranked["country_rank"].is_null());
+    assert_eq!(
+        unranked["grade_counts"],
+        serde_json::json!({"ssh": 0, "ss": 0, "sh": 0, "s": 0, "a": 0})
+    );
+
+    // Recent activity carries the beatmap set id for cover art.
+    let recent = get(format!("{base}/scores/recent?limit=5")).await;
+    assert_public(&recent);
+    assert!(recent
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|s| s["beatmap_set_id"].as_i64().is_some()));
+}
+
+#[tokio::test]
+async fn community_banner_lifecycle() {
+    use image::ImageFormat::{Jpeg, Png, WebP};
+    let env = spawn_test_server("banners").await;
+    let client = reqwest::Client::new();
+    let base = &env.base_url;
+    let auth: Value = client
+        .post(format!("{base}/api/auth/register"))
+        .json(&serde_json::json!({
+            "username":"BannerQA","password":"ExampleTest123","email":"banner@example.org"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let bearer = auth["token"].as_str().unwrap();
+    let id = auth["user"]["id"].as_i64().unwrap();
+    let url = format!("{base}/api/users/me/banner");
+    let view = format!("{base}/b/{id}");
+
+    // No banner yet: plain 404, and has_banner is false.
+    assert_eq!(client.get(&view).send().await.unwrap().status(), 404);
+    let profile: Value = client
+        .get(format!("{base}/api/users/{id}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(profile["has_banner"], false);
+    assert_eq!(client.post(&url).send().await.unwrap().status(), 401);
+    assert_eq!(client.delete(&url).send().await.unwrap().status(), 401);
+
+    for fmt in [Png, Jpeg, WebP] {
+        // Non-banner-shaped input is center-cropped to 1200x320 PNG.
+        let source =
+            image::DynamicImage::ImageRgba8(image::ImageBuffer::from_fn(800, 800, |x, y| {
+                image::Rgba([(x % 256) as u8, (y % 256) as u8, ((x + y) % 256) as u8, 255])
+            }));
+        let mut buf = std::io::Cursor::new(Vec::new());
+        source.write_to(&mut buf, fmt).unwrap();
+        let bytes = buf.into_inner();
+        let post = client.post(&url).bearer_auth(bearer);
+        let post = if fmt == Jpeg {
+            let mut body = b"--qa\r\nContent-Disposition: form-data; name=\"banner\"; filename=\"b.png\"\r\nContent-Type: image/png\r\n\r\n".to_vec();
+            body.extend(&bytes);
+            body.extend(b"\r\n--qa--\r\n");
+            post.header("content-type", "multipart/form-data; boundary=qa")
+                .body(body)
+        } else {
+            post.body(bytes.clone())
+        };
+        let response = post.send().await.unwrap();
+        assert_eq!(response.status(), 200);
+        assert!(response.json::<Value>().await.unwrap()["banner_url"]
+            .as_str()
+            .unwrap()
+            .starts_with(&format!("/b/{id}?v=")));
+
+        let res = client.get(&view).send().await.unwrap();
+        assert_eq!(res.status(), 200);
+        assert_eq!(res.headers()["content-type"], "image/png");
+        assert_eq!(res.headers()["x-content-type-options"], "nosniff");
+        assert_eq!(
+            res.headers()["cache-control"],
+            "public, max-age=60, must-revalidate"
+        );
+        let served = res.bytes().await.unwrap();
+        assert_eq!(image::guess_format(&served).unwrap(), Png);
+        let decoded = image::load_from_memory(&served).unwrap();
+        assert_eq!((decoded.width(), decoded.height()), (1200, 320));
+    }
+
+    let profile: Value = client
+        .get(format!("{base}/api/users/{id}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(profile["has_banner"], true);
+
+    for (body, code) in [
+        (b"<svg/>".to_vec(), 400),
+        (b"\x89PNG\r\n\x1a\njunk".to_vec(), 400),
+        (vec![0u8; 4 * 1024 * 1024 + 1], 413),
+    ] {
+        let res = client
+            .post(&url)
+            .bearer_auth(bearer)
+            .header("content-type", "image/png")
+            .body(body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), code);
+        assert!(res.json::<Value>().await.unwrap()["error"].is_string());
+    }
+    for bad in ["0", "-1", "abc"] {
+        assert_eq!(
+            client
+                .get(format!("{base}/b/{bad}"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            400
+        );
+    }
+
+    // Reset removes the banner: 404 again and has_banner flips back.
+    assert_eq!(
+        client
+            .delete(&url)
+            .bearer_auth(bearer)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert_eq!(client.get(&view).send().await.unwrap().status(), 404);
+    let profile: Value = client
+        .get(format!("{base}/api/users/{id}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(profile["has_banner"], false);
 }
