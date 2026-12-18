@@ -1373,7 +1373,7 @@ dependencies = [
  "anyhow",
  "axum",
  "bancho-protocol",
- "base64 0.22.1",
+ "base64 0.23.1",
  "chrono",
  "dashmap",
  "image",
