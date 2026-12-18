@@ -68,9 +68,7 @@ async fn handle_login(
     if state.failed_auth_limited(&client_ip, &payload.username) {
         return bancho_error_response(-1, "Too many failed login attempts. Please wait a minute.");
     }
-    let _cpu = state.cpu_semaphore.clone().acquire_owned().await.ok();
     let user = match state
-        .db
         .authenticate_bancho(&payload.username, &payload.password_md5)
         .await
     {

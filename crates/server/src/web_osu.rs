@@ -46,7 +46,7 @@ pub async fn get_friends(
     Query(q): Query<AuthQuery>,
 ) -> impl IntoResponse {
     if let (Some(u), Some(h)) = (q.u.as_deref(), q.h.as_deref()) {
-        match state.db.authenticate_bancho(u, h).await {
+        match state.authenticate_bancho(u, h).await {
             Ok(user) => {
                 let ids = state.db.list_friend_ids(user.id).await.unwrap_or_default();
                 let body = ids
@@ -83,7 +83,7 @@ pub async fn get_scores(
         (q.u.as_deref(), q.h.as_deref())
     };
     let user = match credentials {
-        (Some(u), Some(h)) => match state.db.authenticate_bancho(u, h).await {
+        (Some(u), Some(h)) => match state.authenticate_bancho(u, h).await {
             Ok(user) => Some(user),
             Err(_) => return (StatusCode::UNAUTHORIZED, "error: pass").into_response(),
         },
@@ -302,11 +302,7 @@ pub async fn submit_score(
         }
     }
 
-    let user = match state
-        .db
-        .authenticate_bancho(username, pass_md5.trim())
-        .await
-    {
+    let user = match state.authenticate_bancho(username, pass_md5.trim()).await {
         Ok(u) => u,
         Err(_) => return (StatusCode::UNAUTHORIZED, "error: pass").into_response(),
     };
@@ -515,18 +511,20 @@ pub async fn submit_score(
 
     let pp = if let Some(ref path) = osu_path {
         let pp_path = path.clone();
-        let _cpu = state.cpu_semaphore.clone().acquire_owned().await.ok();
-        let pp_result = tokio::task::spawn_blocking(move || {
-            calculate_pp_from_file(
-                &pp_path,
-                mods as u32,
-                max_combo as u32,
-                accuracy,
-                count_miss as u32,
-            )
-        })
-        .await
-        .unwrap_or_else(|e| Err(osu_aio_core::CoreError::Pp(e.to_string())));
+        let pp_result = {
+            let _cpu = state.cpu_semaphore.clone().acquire_owned().await.ok();
+            tokio::task::spawn_blocking(move || {
+                calculate_pp_from_file(
+                    &pp_path,
+                    mods as u32,
+                    max_combo as u32,
+                    accuracy,
+                    count_miss as u32,
+                )
+            })
+            .await
+            .unwrap_or_else(|e| Err(osu_aio_core::CoreError::Pp(e.to_string())))
+        };
         match pp_result {
             Ok(summary) => {
                 if summary.max_combo > 0 && max_combo > summary.max_combo as i64 + 5 {
@@ -1019,8 +1017,7 @@ pub async fn get_replay(
         if state.failed_auth_limited(&client_ip, u) {
             return (StatusCode::TOO_MANY_REQUESTS, "").into_response();
         }
-        let _cpu = state.cpu_semaphore.clone().acquire_owned().await.ok();
-        if state.db.authenticate_bancho(u, h).await.is_err() {
+        if state.authenticate_bancho(u, h).await.is_err() {
             state.record_failed_auth(&client_ip, u);
             return (StatusCode::UNAUTHORIZED, "").into_response();
         }
@@ -1089,7 +1086,7 @@ pub async fn osu_direct_search(
     State(state): State<AppState>,
     Query(q): Query<DirectSearchQuery>,
 ) -> Response {
-    let Ok(user) = state.db.authenticate_bancho(&q.u, &q.h).await else {
+    let Ok(user) = state.authenticate_bancho(&q.u, &q.h).await else {
         return (StatusCode::UNAUTHORIZED, "").into_response();
     };
 
@@ -1159,7 +1156,7 @@ pub async fn osu_direct_search_set(
     State(state): State<AppState>,
     Query(q): Query<DirectSetQuery>,
 ) -> Response {
-    let Ok(user) = state.db.authenticate_bancho(&q.u, &q.h).await else {
+    let Ok(user) = state.authenticate_bancho(&q.u, &q.h).await else {
         return (StatusCode::UNAUTHORIZED, "").into_response();
     };
 

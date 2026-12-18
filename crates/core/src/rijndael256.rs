@@ -275,4 +275,31 @@ mod tests {
         let plain = decrypt_cbc_pkcs7(&cipher, &key, &iv).unwrap();
         assert_eq!(plain, payload);
     }
+
+    #[test]
+    fn known_answer_and_edge_cases() {
+        // Zero key/IV, empty plaintext -> one PKCS#7 padding block.
+        let key = [0u8; 32];
+        let iv = [0u8; 32];
+        let cipher = encrypt_cbc_pkcs7(&[], &key, &iv);
+        assert_eq!(cipher.len(), 32);
+        assert_eq!(
+            decrypt_cbc_pkcs7(&cipher, &key, &iv).unwrap(),
+            Vec::<u8>::new()
+        );
+        // Roundtrip multiple sizes incl. non-multiple of 32.
+        for len in [1usize, 31, 32, 33, 64, 100] {
+            let plain: Vec<u8> = (0..len).map(|i| i as u8).collect();
+            let c = encrypt_cbc_pkcs7(&plain, &key, &iv);
+            assert_eq!(c.len() % 32, 0);
+            assert_eq!(decrypt_cbc_pkcs7(&c, &key, &iv).unwrap(), plain);
+        }
+        // Invalid lengths / padding rejected.
+        assert!(decrypt_cbc_pkcs7(&[0u8; 16], &key, &iv).is_err());
+        assert!(decrypt_cbc_pkcs7(&[], &key, &iv).is_err());
+        let mut bad = encrypt_cbc_pkcs7(b"hello", &key, &iv);
+        let last = bad.len() - 1;
+        bad[last] ^= 0xff;
+        assert!(decrypt_cbc_pkcs7(&bad, &key, &iv).is_err());
+    }
 }
