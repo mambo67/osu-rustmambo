@@ -4851,3 +4851,240 @@ async fn invites_and_password_reset_lifecycle() {
         .unwrap();
     assert_eq!(new_login.status(), 200);
 }
+
+#[tokio::test]
+async fn bancho_stats_switch_between_vanilla_and_rx() {
+    let env = spawn_test_server("bancho_rx_switch").await;
+    let client = reqwest::Client::new();
+
+    let reg = client
+        .post(format!("{}/api/auth/register", env.base_url))
+        .json(&serde_json::json!({
+            "username": "RxSwitchQA",
+            "email": "rxswitch@example.com",
+            "password": "password123",
+            "country": "TH"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reg.status(), 201);
+    let user_id = reg.json::<serde_json::Value>().await.unwrap()["user"]["id"]
+        .as_i64()
+        .unwrap() as i32;
+
+    let map_md5 = seed_fixture_beatmap(&env, 910_001, 910_000).await;
+    let map_md5_2 = seed_fixture_beatmap(&env, 910_002, 910_000).await;
+    let pass_md5 = md5_hex(b"password123");
+
+    let bancho_login_res = client
+        .post(format!("{}/", env.base_url))
+        .header("user-agent", "osu!")
+        .body(format!(
+            "RxSwitchQA\n{pass_md5}\nb20250101|420|0|deadbeef|\n"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bancho_login_res.status(), 200);
+    let cho_token = bancho_login_res
+        .headers()
+        .get("cho-token")
+        .and_then(|v| v.to_str().ok())
+        .unwrap()
+        .to_string();
+
+    let change_action_packet = |mods: u32, mode: u8| {
+        let mut p = Vec::new();
+        p.push(0u8); // idle
+        p.push(0u8); // empty info_text
+        p.push(0u8); // empty beatmap_md5
+        p.extend_from_slice(&mods.to_le_bytes());
+        p.push(mode);
+        p.extend_from_slice(&0i32.to_le_bytes());
+        let mut frame = Vec::new();
+        frame.extend_from_slice(&0u16.to_le_bytes()); // ClientPacketId::ChangeAction = 0
+        frame.push(0);
+        frame.extend_from_slice(&(p.len() as u32).to_le_bytes());
+        frame.extend_from_slice(&p);
+        frame
+    };
+
+    let parse_my_user_stats = |bytes: &[u8]| -> Option<(i32, i32, u16)> {
+        let mut offset = 0usize;
+        let mut found = None;
+        while offset + 7 <= bytes.len() {
+            let pid = u16::from_le_bytes([bytes[offset], bytes[offset + 1]]);
+            let len = u32::from_le_bytes([
+                bytes[offset + 3],
+                bytes[offset + 4],
+                bytes[offset + 5],
+                bytes[offset + 6],
+            ]) as usize;
+            let payload = &bytes[offset + 7..offset + 7 + len];
+            if pid == 11 && payload.len() >= 22 {
+                let uid = i32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]);
+                if uid == user_id {
+                    let playcount = i32::from_le_bytes([
+                        payload[payload.len() - 18],
+                        payload[payload.len() - 17],
+                        payload[payload.len() - 16],
+                        payload[payload.len() - 15],
+                    ]);
+                    let rank = i32::from_le_bytes([
+                        payload[payload.len() - 6],
+                        payload[payload.len() - 5],
+                        payload[payload.len() - 4],
+                        payload[payload.len() - 3],
+                    ]);
+                    let pp = u16::from_le_bytes([
+                        payload[payload.len() - 2],
+                        payload[payload.len() - 1],
+                    ]);
+                    found = Some((playcount, rank, pp));
+                }
+            }
+            offset += 7 + len;
+        }
+        found
+    };
+
+    let send_cho = |body: Vec<u8>| {
+        let client = client.clone();
+        let url = format!("{}/", env.base_url);
+        let tok = cho_token.clone();
+        async move {
+            client
+                .post(url)
+                .header("user-agent", "osu!")
+                .header("osu-token", tok)
+                .body(body)
+                .send()
+                .await
+                .unwrap()
+                .bytes()
+                .await
+                .unwrap()
+                .to_vec()
+        }
+    };
+
+    // 1. Submit a Vanilla play so Vanilla PP > 0 while RX has no plays yet.
+    let vanilla_lzma = compress_lzma(fixture_valid_frames());
+    let (ct, body) = build_score_multipart(
+        &map_md5,
+        "RxSwitchQA",
+        &pass_md5,
+        "20250101",
+        10,
+        0,
+        0,
+        2,
+        0,
+        0,
+        12_000,
+        10,
+        "X",
+        0,
+        Some(&vanilla_lzma),
+    );
+    let sub_v = client
+        .post(format!(
+            "{}/web/osu-submit-modular-selector.php",
+            env.base_url
+        ))
+        .header("content-type", ct)
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sub_v.status(), 200);
+    let poll_v = send_cho(vec![]).await;
+    let (pc_v, rank_v, pp_v) = parse_my_user_stats(&poll_v).expect("vanilla stats push");
+    assert_eq!(pc_v, 1);
+    assert_eq!(rank_v, 1);
+    assert!(pp_v > 0);
+
+    // 2. Toggle Relax ON with 0 RX plays: must zero out stale Vanilla stats.
+    let switch_rx_empty = send_cho(change_action_packet(128, 0)).await;
+    let (pc_rx0, rank_rx0, pp_rx0) =
+        parse_my_user_stats(&switch_rx_empty).expect("rx empty stats on toggle");
+    assert_eq!((pc_rx0, rank_rx0, pp_rx0), (0, 0, 0));
+
+    // 3. Submit an RX score while session has Relax ON: live session receives RX stats push.
+    let rx_lzma = compress_lzma(fixture_valid_frames());
+    let (ct_rx, body_rx) = build_score_multipart(
+        &map_md5,
+        "RxSwitchQA",
+        &pass_md5,
+        "20250101",
+        10,
+        0,
+        0,
+        2,
+        0,
+        0,
+        14_000,
+        10,
+        "X",
+        128,
+        Some(&rx_lzma),
+    );
+    let sub_rx = client
+        .post(format!(
+            "{}/web/osu-submit-modular-selector.php",
+            env.base_url
+        ))
+        .header("content-type", ct_rx)
+        .body(body_rx)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sub_rx.status(), 200);
+    let poll_rx = send_cho(vec![]).await;
+    let (pc_rx1, rank_rx1, pp_rx1) = parse_my_user_stats(&poll_rx).expect("rx stats push");
+    assert_eq!(pc_rx1, 1);
+    assert_eq!(rank_rx1, 1);
+    assert!(pp_rx1 > 0);
+
+    // 4. Toggle Relax OFF: restores Vanilla stats; submitting another RX score while Vanilla is active
+    // must NOT overwrite the Vanilla session.
+    let back_to_v = send_cho(change_action_packet(0, 0)).await;
+    assert_eq!(parse_my_user_stats(&back_to_v), Some((pc_v, rank_v, pp_v)));
+    let (ct_rx2, body_rx2) = build_score_multipart(
+        &map_md5_2,
+        "RxSwitchQA",
+        &pass_md5,
+        "20250101",
+        10,
+        0,
+        0,
+        2,
+        0,
+        0,
+        14_500,
+        10,
+        "X",
+        128,
+        Some(&rx_lzma),
+    );
+    let sub_rx2 = client
+        .post(format!(
+            "{}/web/osu-submit-modular-selector.php",
+            env.base_url
+        ))
+        .header("content-type", ct_rx2)
+        .body(body_rx2)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sub_rx2.status(), 200);
+    let poll_after_mismatch = send_cho(vec![]).await;
+    assert_eq!(parse_my_user_stats(&poll_after_mismatch), None);
+
+    // Toggling Relax back ON shows playcount=2 for RX.
+    let rx_again = send_cho(change_action_packet(128, 0)).await;
+    let (pc_rx2, rank_rx2, pp_rx2) = parse_my_user_stats(&rx_again).expect("rx stats restored");
+    assert_eq!((pc_rx2, rank_rx2), (2, 1));
+    assert!(pp_rx2 > 0);
+}

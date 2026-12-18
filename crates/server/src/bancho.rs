@@ -11,7 +11,7 @@ use bancho_protocol::{
 };
 use chrono::Utc;
 use osu_aio_core::{
-    calculate_pp_breakdown, format_mods, is_admin_or_owner, is_owner, parse_mods_str,
+    calculate_pp_breakdown, format_mods, is_admin_or_owner, is_owner, is_relax_mod, parse_mods_str,
     privileges_for_role, role_from_privileges, CoreError,
 };
 use tracing::{debug, info, warn};
@@ -988,18 +988,26 @@ fn extract_beatmap_id_from_text(text: &str) -> Option<i64> {
 
 async fn handle_change_action(state: &AppState, token: &str, user_id: i32, action: UserAction) {
     let mode = action.mode as i64;
-    let db_stats = state
-        .db
-        .get_user_stats(user_id as i64, mode)
-        .await
-        .ok()
-        .flatten();
-    let global_rank = match state.db.get_global_rank(user_id as i64, mode).await {
+    let is_std_rx = mode == 0 && is_relax_mod(i64::from(action.mods));
+    let db_stats = if is_std_rx {
+        state.db.get_user_stats_rx(user_id as i64).await
+    } else {
+        state.db.get_user_stats(user_id as i64, mode).await
+    }
+    .ok()
+    .flatten();
+    let rank_res = if is_std_rx {
+        state.db.get_global_rank_rx(user_id as i64).await
+    } else {
+        state.db.get_global_rank(user_id as i64, mode).await
+    };
+    let global_rank = match rank_res {
         Ok(rank) => rank.unwrap_or(0),
         Err(e) => {
             tracing::warn!(
                 user_id,
                 mode,
+                is_std_rx,
                 "failed to compute global_rank on action change: {e}"
             );
             0
@@ -1017,6 +1025,12 @@ async fn handle_change_action(state: &AppState, token: &str, user_id: i32, actio
             session.accuracy = s.accuracy as f32;
             session.playcount = s.playcount as i32;
             session.pp = s.pp.round().clamp(0.0, u16::MAX as f64) as u16;
+        } else {
+            session.ranked_score = 0;
+            session.total_score = 0;
+            session.accuracy = 0.0;
+            session.playcount = 0;
+            session.pp = 0;
         }
         session.global_rank = global_rank;
         session.stats_data()
