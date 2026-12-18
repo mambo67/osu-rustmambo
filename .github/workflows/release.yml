@@ -318,7 +318,7 @@ jobs:
           echo "Release package: $TAR_NAME ($TAR_SHA)"
 
       - name: Upload release bundle artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: release-bundle
           path: dist-release/
