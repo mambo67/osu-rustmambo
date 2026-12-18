@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
-import { fetchMultiplayerRooms } from "../api";
-import type { MultiplayerRoom } from "../types";
+import { fetchMatch, fetchMatches, fetchMultiplayerRooms } from "../api";
+import type { MatchHistoryDetail, MatchHistoryEntry, MultiplayerRoom } from "../types";
 import { formatMods } from "../utils";
 import { CountryChip } from "./Badges";
 
@@ -32,6 +32,8 @@ export function MultiplayerView({
   const [rooms, setRooms] = useState<MultiplayerRoom[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [loaded, setLoaded] = useState(false);
+  const [history, setHistory] = useState<MatchHistoryEntry[]>([]);
+  const [detail, setDetail] = useState<MatchHistoryDetail | null>(null);
 
   const load = useCallback(async () => {
     const result = await fetchMultiplayerRooms();
@@ -43,6 +45,22 @@ export function MultiplayerView({
     }
     setLoaded(true);
   }, []);
+
+  useEffect(() => {
+    void (async () => {
+      const result = await fetchMatches();
+      if (result.ok) setHistory(result.data);
+    })();
+  }, [refreshRevision]);
+
+  async function openMatch(matchId: number) {
+    if (detail?.id === matchId) {
+      setDetail(null);
+      return;
+    }
+    const result = await fetchMatch(matchId);
+    if (result.ok) setDetail(result.data);
+  }
 
   useEffect(() => {
     void load();
@@ -156,6 +174,72 @@ export function MultiplayerView({
                     </li>
                   ))}
               </ul>
+            </article>
+          ))}
+        </div>
+      )}
+
+      <h3 style={{ margin: "20px 0 8px", fontSize: 15 }}>Match History</h3>
+      {history.length === 0 ? (
+        <div className="empty-state">No finished matches yet.</div>
+      ) : (
+        <div className="mp-room-list">
+          {history.map((match) => (
+            <article key={match.id} className="mp-room">
+              <div className="mp-room-head">
+                <button
+                  type="button"
+                  className="link-btn"
+                  onClick={() => void openMatch(match.id)}
+                >
+                  <strong>{match.name}</strong>
+                </button>
+                <span className="muted">
+                  {match.game_count} game(s) • {MODE_LABELS[match.mode] ?? match.mode} •{" "}
+                  {TEAM_LABELS[match.team_type] ?? match.team_type}
+                </span>
+              </div>
+              <div className="muted mp-room-meta">
+                Started {match.started_at}
+                {match.ended_at ? ` • Ended ${match.ended_at}` : " • In progress"}
+              </div>
+              {detail?.id === match.id &&
+                detail.games.map((game, index) => (
+                  <div key={game.id} className="mp-history-game">
+                    <div className="muted">
+                      Game {index + 1}: {game.beatmap_name || "Unknown beatmap"} •{" "}
+                      {formatMods(game.mods)}
+                      {game.freemods ? " (Freemods)" : ""}
+                    </div>
+                    <ul className="mp-slot-list">
+                      {game.scores.map((score) => (
+                        <li key={score.user_id} className="mp-slot">
+                          <span className="muted">#{score.slot + 1}</span>
+                          {score.country && <CountryChip code={score.country} />}
+                          {score.team === 1 && (
+                            <span className="mp-team mp-team-blue">Blue</span>
+                          )}
+                          {score.team === 2 && (
+                            <span className="mp-team mp-team-red">Red</span>
+                          )}
+                          <button
+                            type="button"
+                            className="link-btn"
+                            onClick={() => onOpenPlayer(score.user_id)}
+                          >
+                            <strong>{score.username}</strong>
+                          </button>
+                          <span className="muted">
+                            {score.score.toLocaleString()} • {score.max_combo}x •{" "}
+                            {score.count_300}/{score.count_100}/{score.count_50}/
+                            {score.count_miss}
+                            {score.passed ? "" : " • Failed"}
+                          </span>
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                ))}
             </article>
           ))}
         </div>

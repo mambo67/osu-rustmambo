@@ -11,10 +11,14 @@ export type ProfileFetcher = (
   mode: number,
   signal: AbortSignal,
   rx?: boolean,
+  token?: string,
 ) => Promise<UserProfile>;
 
 export interface ProfileState {
   profile: UserProfile | null;
+  /** Identity the cached profile was loaded for; cache is valid only
+   * when this matches the requested target exactly. */
+  loadedFor: string | null;
   loading: boolean;
   error: string | null;
   userId: number | null;
@@ -24,6 +28,7 @@ export interface ProfileState {
 
 const EMPTY_STATE: ProfileState = {
   profile: null,
+  loadedFor: null,
   loading: false,
   error: null,
   userId: null,
@@ -47,7 +52,8 @@ const defaultProfileFetcher: ProfileFetcher = (
   mode,
   signal,
   rx = false,
-) => fetchUserProfile(userId, mode, { signal, rx });
+  token,
+) => fetchUserProfile(userId, mode, { signal, rx, token });
 
 /**
  * Coordinates profile requests outside React so rapid mode/player switches can
@@ -59,7 +65,32 @@ export class ProfileRequests {
   private readonly listeners = new Set<(state: ProfileState) => void>();
   private requestId = 0;
   private controller: AbortController | null = null;
+  private token = "";
+  private identity = "";
   private readonly fetcher: ProfileFetcher;
+
+  /**
+   * Bind the session token used for profile requests. Changing identity
+   * (login/logout/account switch) aborts in-flight requests and clears any
+   * cached profile so restricted data never leaks across sessions.
+   */
+  setToken(token: string, identity = ""): void {
+    if (token === this.token && identity === this.identity) return;
+    this.token = token;
+    this.identity = identity;
+    this.requestId += 1;
+    this.controller?.abort();
+    this.controller = null;
+    // The aborted request no longer counts as in-flight: loading must
+    // reset or the next load() would skip itself and strand the skeleton.
+    // Restricted data must never survive an identity change; ordinary
+    // profiles stay visible while the refetch runs.
+    if (this.state.profile?.user.restricted || this.state.error) {
+      this.emit({ profile: null, loadedFor: null, loading: false, error: null });
+    } else if (this.state.loading) {
+      this.emit({ loading: false });
+    }
+  }
 
   constructor(fetcher: ProfileFetcher = defaultProfileFetcher) {
     this.fetcher = fetcher;
@@ -91,12 +122,24 @@ export class ProfileRequests {
       this.state.userId === userId &&
       this.state.mode === mode &&
       this.state.rx === rx;
-    if (
-      !options.force &&
-      sameTarget &&
-      (this.state.loading || this.state.profile !== null)
-    ) {
+    const targetKey = `${userId}:${mode}:${rx}:${this.identity}`;
+    const cacheValid =
+      this.state.profile?.user.id === userId &&
+      (this.state.loadedFor === targetKey ||
+        // Same player/mode/rx, non-restricted: identity change alone
+        // does not invalidate (restricted data is cleared in setToken).
+        (!this.state.profile.user.restricted &&
+          this.state.loadedFor?.startsWith(`${userId}:${mode}:${rx}:`)));
+    if (!options.force && sameTarget && (this.state.loading || cacheValid)) {
       return;
+    }
+    if (
+      this.state.profile !== null &&
+      this.state.profile.user.id !== userId
+    ) {
+      // Never show another player's profile; same-player refetch after
+      // an identity change keeps the (non-restricted) profile visible.
+      this.emit({ profile: null, loadedFor: null });
     }
 
     this.requestId += 1;
@@ -108,9 +151,24 @@ export class ProfileRequests {
     this.emit({ userId, mode, rx, loading: true, error: null });
 
     try {
-      const profile = await this.fetcher(userId, mode, controller.signal, rx);
+      const profile = await this.fetcher(
+        userId,
+        mode,
+        controller.signal,
+        rx,
+        this.token || undefined,
+      );
       if (requestId !== this.requestId) return;
-      this.emit({ profile, loading: false, error: null });
+      if (profile.user.id !== userId) {
+        this.emit({
+          profile: null,
+          loadedFor: null,
+          loading: false,
+          error: "Player not found",
+        });
+        return;
+      }
+      this.emit({ profile, loadedFor: targetKey, loading: false, error: null });
     } catch (error) {
       if (
         requestId !== this.requestId ||
@@ -121,6 +179,7 @@ export class ProfileRequests {
       }
       this.emit({
         profile: null,
+        loadedFor: null,
         loading: false,
         error: profileErrorMessage(error),
       });

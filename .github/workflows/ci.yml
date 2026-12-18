@@ -132,3 +132,39 @@ jobs:
         env:
           SERVER_BIN: target/release/osu-aio-server
         run: bash scripts/ci-integration.sh
+
+  docker:
+    name: Docker build and volume persistence (no push)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+
+      - name: Run Docker workflow mock tests
+        run: python3 -B scripts/test-docker-workflow.py
+
+      - name: Build and verify container runtime (no push)
+        env:
+          IMAGE_TAG: osu-rustmambo:ci
+          CONTAINER_PREFIX: osu-ci
+          VOLUME_NAME: osu-ci-data
+          HOST_PORT: "18080"
+          STOP_TIMEOUT: "45"
+          REMOVE_IMAGE_ON_CLEANUP: "1"
+        run: |
+          set -euo pipefail
+          export EXPECTED_COMMIT="$(git rev-parse HEAD)"
+          export EXPECTED_VERSION="$(jq -r '.version' frontend/package.json)"
+          bash scripts/docker-runtime-gate.sh
+
+      - name: Cleanup sandbox resources
+        if: always()
+        run: |
+          docker rm -f osu-ci-a osu-ci-b 2>/dev/null || true
+          docker volume rm osu-ci-data 2>/dev/null || true
+          docker rmi osu-rustmambo:ci 2>/dev/null || true

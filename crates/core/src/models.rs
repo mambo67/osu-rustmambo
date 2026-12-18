@@ -127,6 +127,8 @@ pub struct UserRecord {
     pub country: String,
     #[sqlx(default)]
     pub bio: String,
+    #[sqlx(default)]
+    pub restricted: i64,
     pub created_at: String,
 }
 
@@ -800,4 +802,81 @@ mod tests {
             ));
         }
     }
+}
+
+/// One admin audit log row (actor username joined for display).
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct AdminAuditEntry {
+    pub id: i64,
+    pub actor_id: i64,
+    pub actor_username: String,
+    pub action: String,
+    pub target_type: String,
+    pub target_id: String,
+    pub details: String,
+    pub created_at: String,
+}
+
+/// Match history list row.
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct MatchHistoryEntry {
+    pub id: i64,
+    pub room_id: i64,
+    pub name: String,
+    pub mode: i64,
+    pub team_type: i64,
+    pub win_condition: i64,
+    pub game_count: i64,
+    pub started_at: String,
+    pub ended_at: Option<String>,
+}
+
+/// One played game inside a match.
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct MatchGameEntry {
+    pub id: i64,
+    pub match_id: i64,
+    pub beatmap_id: i64,
+    pub beatmap_md5: String,
+    pub beatmap_name: String,
+    pub mode: i64,
+    pub mods: i64,
+    pub freemods: i64,
+    pub played_at: String,
+}
+
+/// One player's score in a match game (never carries email).
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct MatchScoreEntry {
+    pub id: i64,
+    pub game_id: i64,
+    pub user_id: i64,
+    pub username: String,
+    pub country: String,
+    pub slot: i64,
+    pub team: i64,
+    pub mods: i64,
+    pub score: i64,
+    pub max_combo: i64,
+    pub count_300: i64,
+    pub count_100: i64,
+    pub count_50: i64,
+    pub count_miss: i64,
+    pub passed: i64,
+}
+
+/// Score row input for persisting a finished multiplayer game.
+#[derive(Debug, Clone)]
+pub struct NewMatchScore {
+    pub user_id: i64,
+    pub slot: i64,
+    pub team: i64,
+    pub mods: i64,
+    pub score: i64,
+    pub max_combo: i64,
+    pub count_300: i64,
+    pub count_100: i64,
+    pub count_50: i64,
+    pub count_miss: i64,
+    pub passed: bool,
 }

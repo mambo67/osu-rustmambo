@@ -100,7 +100,7 @@ async fn main() -> anyhow::Result<()> {
         });
     }
 
-    let app = build_router(state);
+    let app = build_router(state.clone());
 
     let listener = tokio::net::TcpListener::bind(&bind_addr).await?;
     info!(
@@ -116,6 +116,20 @@ async fn main() -> anyhow::Result<()> {
     .with_graceful_shutdown(shutdown_signal())
     .await?;
 
+    match state
+        .drain_mp_persistence(std::time::Duration::from_secs(30))
+        .await
+    {
+        crate::multiplayer::MpDrainOutcome::Success => {}
+        crate::multiplayer::MpDrainOutcome::PersistenceFailed => {
+            tracing::error!("match history persistence failed permanently");
+            anyhow::bail!("match history persistence failed");
+        }
+        crate::multiplayer::MpDrainOutcome::Timeout => {
+            tracing::error!("match history persistence did not drain within 30s");
+            anyhow::bail!("match history persistence drain timed out");
+        }
+    }
     Ok(())
 }
 
@@ -213,6 +227,8 @@ fn build_router(state: AppState) -> Router {
             post(api::add_friend).delete(api::remove_friend),
         )
         .route("/multiplayer", get(api::list_multiplayer_rooms))
+        .route("/matches", get(api::list_matches))
+        .route("/matches/{id}", get(api::get_match))
         .route("/clans", get(api::list_clans).post(api::create_clan))
         .route("/clans/leave", post(api::leave_clan))
         .route("/clans/{id}", get(api::get_clan).delete(api::delete_clan))
@@ -224,6 +240,11 @@ fn build_router(state: AppState) -> Router {
         .route("/auth/logout", post(api::auth_logout))
         .route("/admin/users", get(api::admin_list_users))
         .route("/admin/users/{id}/role", patch(api::admin_update_user_role))
+        .route(
+            "/admin/users/{id}/restrict",
+            patch(api::admin_restrict_user),
+        )
+        .route("/admin/audit", get(api::admin_audit_log))
         .route(
             "/admin/beatmaps/{md5}/status",
             patch(api::admin_update_beatmap_status),

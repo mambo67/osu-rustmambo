@@ -4055,3 +4055,361 @@ async fn failed_auth_rate_limit_bancho_and_replay() {
         .unwrap();
     assert_eq!(res.status(), 429, "replay auth limited");
 }
+
+#[tokio::test]
+async fn admin_restrict_audit_match_history_and_pp_recalc() {
+    let env = spawn_test_server("moderation").await;
+    let client = reqwest::Client::new();
+    let md5 = seed_fixture_beatmap(&env, 990777, 880777).await;
+
+    let owner = env
+        .db
+        .create_user(
+            "ModOwnerQA",
+            "modowner@example.com",
+            "password123",
+            "TH",
+            false,
+        )
+        .await
+        .unwrap();
+    env.db
+        .update_user_privileges(owner.id, PRIV_FULL_OWNER)
+        .await
+        .unwrap();
+    let target = env
+        .db
+        .create_user(
+            "RestrictMeQA",
+            "restrictme@example.com",
+            "password123",
+            "TH",
+            false,
+        )
+        .await
+        .unwrap();
+
+    let login = |username: &'static str| {
+        let client = client.clone();
+        let base = env.base_url.clone();
+        async move {
+            let body: Value = client
+                .post(format!("{base}/api/auth/login"))
+                .json(&serde_json::json!({"username": username, "password": "password123"}))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            body["token"].as_str().unwrap().to_string()
+        }
+    };
+    let owner_token = login("ModOwnerQA").await;
+    let target_token = login("RestrictMeQA").await;
+
+    // Eligible score so target appears on the leaderboard.
+    env.db
+        .save_score_and_update_stats(&NewScoreInput {
+            user_id: target.id,
+            beatmap_md5: md5.clone(),
+            mode: 0,
+            score: 900_000,
+            max_combo: 10,
+            count_300: 10,
+            count_100: 0,
+            count_50: 0,
+            count_miss: 0,
+            count_katu: 0,
+            count_geki: 0,
+            perfect: true,
+            mods: 0,
+            grade: "X".to_string(),
+            accuracy: 100.0,
+            pp: 0.0,
+            passed: true,
+            beatmap_ranked: true,
+            verification_status: "simulated_verified".to_string(),
+        })
+        .await
+        .unwrap();
+
+    let lb: Value = client
+        .get(format!("{}/api/leaderboard", env.base_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        lb.to_string().contains("RestrictMeQA"),
+        "leaderboard before restrict: {lb}"
+    );
+
+    // Guards: no token 401, self 400, bot 400, owner target 403.
+    let res = client
+        .patch(format!(
+            "{}/api/admin/users/{}/restrict",
+            env.base_url, target.id
+        ))
+        .json(&serde_json::json!({"restricted": true}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 401);
+    for (id, expected) in [(owner.id, 400), (1, 400)] {
+        let res = client
+            .patch(format!("{}/api/admin/users/{id}/restrict", env.base_url))
+            .bearer_auth(&owner_token)
+            .json(&serde_json::json!({"restricted": true}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), expected, "restrict guard {id}");
+    }
+    // Owner cannot be restricted by an admin either: make target admin, try
+    // restricting owner with target token.
+    env.db
+        .update_user_privileges(target.id, osu_aio_core::PRIV_ADMIN)
+        .await
+        .unwrap();
+    let res = client
+        .patch(format!(
+            "{}/api/admin/users/{}/restrict",
+            env.base_url, owner.id
+        ))
+        .bearer_auth(&target_token)
+        .json(&serde_json::json!({"restricted": true}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 403, "cannot restrict owner");
+    env.db
+        .update_user_privileges(target.id, osu_aio_core::PRIV_PLAYER)
+        .await
+        .unwrap();
+
+    // Restrict target.
+    let res = client
+        .patch(format!(
+            "{}/api/admin/users/{}/restrict",
+            env.base_url, target.id
+        ))
+        .bearer_auth(&owner_token)
+        .json(&serde_json::json!({"restricted": true, "reason": "qa"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200);
+    let body: Value = res.json().await.unwrap();
+    assert_eq!(body["user"]["restricted"], true);
+
+    // Hidden from leaderboard + search + public profile; owner/self can view.
+    let lb: Value = client
+        .get(format!("{}/api/leaderboard", env.base_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        !lb.to_string().contains("RestrictMeQA"),
+        "leaderboard after: {lb}"
+    );
+    let search: Value = client
+        .get(format!("{}/api/users/search?q=RestrictMe", env.base_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        !search.to_string().contains("RestrictMeQA"),
+        "search after: {search}"
+    );
+    let res = client
+        .get(format!("{}/api/users/{}", env.base_url, target.id))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 404, "public profile hidden");
+    for token in [&owner_token, &target_token] {
+        let res = client
+            .get(format!("{}/api/users/{}", env.base_url, target.id))
+            .bearer_auth(token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 200);
+        let body: Value = res.json().await.unwrap();
+        assert_eq!(body["user"]["restricted"], true);
+        assert!(body["global_rank"].is_null(), "rank hidden: {body}");
+    }
+    // Admin list carries restricted flag.
+    let users: Value = client
+        .get(format!("{}/api/admin/users", env.base_url))
+        .bearer_auth(&owner_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        users.to_string().contains("\"restricted\":true"),
+        "admin users: {users}"
+    );
+
+    // Audit: admin can read, anonymous 401, player 403.
+    let res = client
+        .get(format!("{}/api/admin/audit", env.base_url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 401);
+    let res = client
+        .get(format!("{}/api/admin/audit", env.base_url))
+        .bearer_auth(&target_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 403);
+    let audit: Value = client
+        .get(format!("{}/api/admin/audit?limit=10", env.base_url))
+        .bearer_auth(&owner_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        audit.to_string().contains("restrict_user") && audit.to_string().contains("ModOwnerQA"),
+        "audit: {audit}"
+    );
+
+    // Match history persistence + public API privacy.
+    let match_id = env
+        .db
+        .record_match_game(
+            None,
+            7,
+            "QA History Room",
+            0,
+            0,
+            0,
+            990777,
+            &md5,
+            "RustMambo - QA Map 990777 [Insane]",
+            0,
+            false,
+            &[osu_aio_core::NewMatchScore {
+                user_id: target.id,
+                slot: 0,
+                team: 0,
+                mods: 0,
+                score: 900_000,
+                max_combo: 10,
+                count_300: 10,
+                count_100: 0,
+                count_50: 0,
+                count_miss: 0,
+                passed: true,
+            }],
+        )
+        .await
+        .unwrap();
+    let list: Value = client
+        .get(format!("{}/api/matches", env.base_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        list.to_string().contains("QA History Room"),
+        "matches: {list}"
+    );
+    let detail: Value = client
+        .get(format!("{}/api/matches/{match_id}", env.base_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(detail["games"][0]["scores"][0]["username"], "RestrictMeQA");
+    assert!(
+        !detail.to_string().contains("example.com"),
+        "no email: {detail}"
+    );
+    let res = client
+        .get(format!("{}/api/matches/999999", env.base_url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 404);
+
+    // Background PP recalc: unrank then re-rank, PP should be filled in.
+    env.db.update_beatmap_status(&md5, 0).await.unwrap();
+    let res = client
+        .patch(format!("{}/api/admin/beatmaps/{md5}/status", env.base_url))
+        .bearer_auth(&owner_token)
+        .json(&serde_json::json!({"status": 2}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200);
+    let mut pp = 0.0_f64;
+    for _ in 0..40 {
+        if pp > 0.0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        let scores = env.db.scores_for_pp_recalc(&md5).await.unwrap();
+        assert_eq!(scores.len(), 1);
+        let stats = env.db.get_user_stats(target.id, 0).await.unwrap().unwrap();
+        pp = stats.pp;
+    }
+    assert!(pp > 0.0, "pp recalc filled stats pp");
+
+    // Unrestrict restores visibility + audit entry.
+    let res = client
+        .patch(format!(
+            "{}/api/admin/users/{}/restrict",
+            env.base_url, target.id
+        ))
+        .bearer_auth(&owner_token)
+        .json(&serde_json::json!({"restricted": false}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200);
+    let res = client
+        .get(format!("{}/api/users/{}", env.base_url, target.id))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200);
+    let audit: Value = client
+        .get(format!("{}/api/admin/audit?limit=10", env.base_url))
+        .bearer_auth(&owner_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        audit.to_string().contains("unrestrict_user"),
+        "audit: {audit}"
+    );
+    assert!(
+        audit.to_string().contains("update_beatmap_status"),
+        "audit: {audit}"
+    );
+}

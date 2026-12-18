@@ -713,7 +713,7 @@ pub async fn submit_score(
     }
 
     // Discord score feed (non-blocking; never delays or fails the submit).
-    if outcome.is_new_best && ranking_eligible {
+    if outcome.is_new_best && ranking_eligible && user.restricted == 0 {
         maybe_send_score_webhook(
             &state,
             ScoreFeedEvent {
