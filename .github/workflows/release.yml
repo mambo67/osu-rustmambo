@@ -39,7 +39,7 @@ jobs:
 
     steps:
       - name: Checkout repository and tags
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
@@ -59,7 +59,7 @@ jobs:
           bash scripts/resolve-release-tag.sh "$TAG"
 
       - name: Checkout resolved tag
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: ${{ steps.resolve.outputs.tag }}
           fetch-depth: 0
@@ -104,7 +104,7 @@ jobs:
 
     steps:
       - name: Checkout resolved tag
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: ${{ needs.prepare.outputs.tag }}
           fetch-depth: 0
@@ -335,7 +335,7 @@ jobs:
 
     steps:
       - name: Checkout resolved tag for verification scripts
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: ${{ needs.prepare.outputs.tag }}
           fetch-depth: 0
@@ -430,7 +430,7 @@ jobs:
 
     steps:
       - name: Checkout resolved tag
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: ${{ needs.prepare.outputs.tag }}
           fetch-depth: 0
@@ -575,7 +575,7 @@ jobs:
 
     steps:
       - name: Checkout resolved commit
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: ${{ needs.prepare.outputs.sha }}
 
