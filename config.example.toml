@@ -11,6 +11,7 @@ database_url = "sqlite://data/osu_aio.db"
 data_dir = "data"
 
 # Allow users to register from the embedded Web UI
+require_invite = false
 registration_enabled = true
 
 # Security: keep false in production and promote your owner account via:

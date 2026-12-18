@@ -302,4 +302,32 @@ mod tests {
         bad[last] ^= 0xff;
         assert!(decrypt_cbc_pkcs7(&bad, &key, &iv).is_err());
     }
+
+    #[test]
+    fn kat_reference_vectors_256_256() {
+        // Independently verified Rijndael-256 (Nb=8, Nk=8, Nr=14) single-block KATs.
+        let cases: [([u8; 32], [u8; 32], &str); 2] = [
+            (
+                [0u8; 32],
+                [0u8; 32],
+                "c6227e7740b7e53b5cb77865278eab0726f62366d9aabad908936123a1fc8af3",
+            ),
+            (
+                std::array::from_fn(|i| i as u8),
+                std::array::from_fn(|i| i as u8),
+                "623d2bd4ca3796dc3d02ecf2f37fb637fd3da58509cebb67ab9265b04db51e7d",
+            ),
+        ];
+        for (key, pt, expected_hex) in cases {
+            let iv = [0u8; 32];
+            let cbc = encrypt_cbc_pkcs7(&pt, &key, &iv);
+            assert_eq!(cbc.len(), 64);
+            let actual_hex: String = cbc[..32].iter().map(|b| format!("{b:02x}")).collect();
+            assert_eq!(actual_hex, expected_hex);
+            let rk = expand_key(&key);
+            let mut block = [0u8; 32];
+            block.copy_from_slice(&cbc[..32]);
+            assert_eq!(decrypt_block(&block, &rk), pt);
+        }
+    }
 }

@@ -12,7 +12,7 @@ use axum::{
     extract::State,
     http::{header, HeaderMap, HeaderValue, Method, Uri},
     response::{IntoResponse, Response},
-    routing::{get, patch, post},
+    routing::{delete, get, patch, post},
     Router,
 };
 use osu_aio_core::{Database, ServerConfig, PRIV_FULL_OWNER};
@@ -191,6 +191,30 @@ fn build_cors_layer(config: &ServerConfig) -> CorsLayer {
         .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE])
 }
 
+async fn security_headers(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let mut res = next.run(req).await;
+    let h = res.headers_mut();
+    use axum::http::{header, HeaderValue};
+    h.entry(header::X_CONTENT_TYPE_OPTIONS)
+        .or_insert(HeaderValue::from_static("nosniff"));
+    h.entry(header::X_FRAME_OPTIONS)
+        .or_insert(HeaderValue::from_static("DENY"));
+    h.entry(header::REFERRER_POLICY)
+        .or_insert(HeaderValue::from_static("strict-origin-when-cross-origin"));
+    h.entry("permissions-policy")
+        .or_insert(HeaderValue::from_static(
+            "camera=(), microphone=(), geolocation=()",
+        ));
+    h.entry(header::CONTENT_SECURITY_POLICY)
+        .or_insert(HeaderValue::from_static(
+            "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data: https://assets.ppy.sh; media-src 'self' https://b.ppy.sh; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'",
+        ));
+    res
+}
+
 fn build_router(state: AppState) -> Router {
     let cors = build_cors_layer(&state.config);
 
@@ -236,6 +260,7 @@ fn build_router(state: AppState) -> Router {
         .route("/users/{id}", get(api::get_user))
         .route("/auth/register", post(api::register))
         .route("/auth/login", post(api::login))
+        .route("/auth/reset-password", post(api::reset_password))
         .route("/auth/me", get(api::auth_me))
         .route("/auth/logout", post(api::auth_logout))
         .route("/admin/users", get(api::admin_list_users))
@@ -245,6 +270,15 @@ fn build_router(state: AppState) -> Router {
             patch(api::admin_restrict_user),
         )
         .route("/admin/audit", get(api::admin_audit_log))
+        .route(
+            "/admin/invites",
+            post(api::admin_create_invite).get(api::admin_list_invites),
+        )
+        .route("/admin/invites/{code}", delete(api::admin_revoke_invite))
+        .route(
+            "/admin/users/{id}/reset-token",
+            post(api::admin_reset_token),
+        )
         .route(
             "/admin/beatmaps/{md5}/status",
             patch(api::admin_update_beatmap_status),
@@ -273,6 +307,7 @@ fn build_router(state: AppState) -> Router {
         .route("/a/{id}", get(assets::serve_avatar))
         .route("/b/{id}", get(assets::serve_banner))
         .fallback(assets::serve_spa)
+        .layer(axum::middleware::from_fn(security_headers))
         .layer(cors)
         .layer(TraceLayer::new_for_http())
         .with_state(state)

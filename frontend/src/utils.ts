@@ -239,7 +239,7 @@ export function getVerificationMeta(status: VerificationStatus): VerificationMet
         label: "structural_only",
         tone: "structural",
         title:
-          "LZMA / .osr structure verified only (no frame simulation for this mode/beatmap). Beta: clean structural_only plays may count in Taiko/Catch/Mania; osu!standard requires simulated_verified.",
+          "LZMA / .osr structure verified only (no frame simulation for this mode/beatmap). Beta: Taiko/Catch/Mania structural_only plays are unranked and do not count toward leaderboards; osu!standard requires simulated_verified.",
       };
     default:
       return {
