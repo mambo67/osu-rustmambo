@@ -133,7 +133,7 @@ jobs:
         run: python3 -B scripts/test-seed-beatmaps.py
 
       - name: Setup Node.js 22
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: npm
