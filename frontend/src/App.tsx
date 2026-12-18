@@ -132,6 +132,7 @@ export default function App() {
   const profileRefreshRef = useRef(0);
 
   const [stats, setStats] = useState<ServerStats | null>(null);
+  const [dismissedAnnouncement, setDismissedAnnouncement] = useState("");
   const [serverOnline, setServerOnline] = useState<boolean | null>(null);
   const [lastUpdated, setLastUpdated] = useState<string | null>(null);
   const [mode, setMode] = useState(initialRoute.mode);
@@ -957,6 +958,25 @@ export default function App() {
       </header>
 
       <div className="container">
+        {(() => {
+          const liveAnnouncement = stats?.live_announcement?.trim() ?? "";
+          if (!liveAnnouncement || liveAnnouncement === dismissedAnnouncement) {
+            return null;
+          }
+          return (
+            <div className="announcement-banner" role="status" aria-live="polite">
+              <span className="announcement-text">{liveAnnouncement}</span>
+              <button
+                type="button"
+                className="announcement-dismiss"
+                aria-label="Dismiss announcement"
+                onClick={() => setDismissedAnnouncement(liveAnnouncement)}
+              >
+                ×
+              </button>
+            </div>
+          );
+        })()}
         <section className="status-section" aria-label="Server status overview">
           <div className="server-strip">
             <div className="strip-item">
