@@ -30,7 +30,7 @@ osu!RustMambo/
 
 ## Prerequisites
 
-- **Rust toolchain** (`rustup` / `cargo` 1.89+)
+- **Rust toolchain** (`rustup` / `cargo` 1.90+)
 - **C compiler / linker** (`build-essential` / `gcc` on Ubuntu/Debian for compiling `libsqlite3-sys` and linking)
 - **Node.js 22+ & npm** (for rebuilding the React UI in `frontend/` — prebuilt assets are included in `frontend/dist/`)
 - **cloudflared** (optional, for exposing the server over HTTPS via Cloudflare Tunnel)
@@ -357,7 +357,7 @@ The `.github/workflows/ci.yml` workflow is configured to run on pushes to `main`
 - **Rust job:** downloads the frontend artifact, verifies version consistency, runs `cargo fmt --all --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo test --workspace --locked`, and `cargo build --release --locked --bin osu-aio-server`.
 - The Rust job then runs the frontend integration suite with `scripts/ci-integration.sh` and a real-binary backup/restore drill against a temporary loopback server.
 - **Docker job (`ubuntu-24.04`):** runs the workflow mock suite (`python3 -B scripts/test-docker-workflow.py`) and `scripts/docker-runtime-gate.sh` (builds the image once, tests health/commit, non-root user, registration, avatar/banner/replay persistence across restart and container recreation, graceful shutdown, and offline SQLite/migration-ledger verification; never pushes).
-- **Supply chain (`audit` / `msrv` / Dependabot):** runs `rustsec/audit-check@v2`, checks MSRV (`1.89.0`) against `frontend-dist`, and keeps Cargo, npm, and GitHub Actions updated weekly via `.github/dependabot.yml`.
+- **Supply chain (`audit` / `msrv` / Dependabot):** runs `cargo audit`, checks MSRV (`1.90.0`) against `frontend-dist`, and keeps Cargo, npm, and GitHub Actions updated weekly via `.github/dependabot.yml`.
 
 CI does not use production secrets, the production VPS, or the production database. The workflow results should be checked in the GitHub Actions run; a local pass does not by itself prove the hosted workflow passed.
 

@@ -1,0 +1,8 @@
+[advisories]
+ignore = [
+  # Unused sqlx-mysql transitive dependency (`rsa 0.9.10`); not compiled for our SQLite-only build.
+  "RUSTSEC-2023-0071",
+  # Local-only SQLite -wal mismatch (`libsqlite3-sys 0.30.1`, CVE-2026-119375, AV:L).
+  # The server DB resides in a private server-owned directory. Tracked for the breaking sqlx 0.9+ upgrade.
+  "RUSTSEC-2026-0459",
+]
