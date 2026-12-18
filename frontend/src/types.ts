@@ -99,6 +99,7 @@ export interface ServerStats {
   require_invite?: boolean;
   discord_url?: string | null;
   announcements?: string[];
+  live_announcement?: string | null;
 }
 
 export interface LeaderboardRow {

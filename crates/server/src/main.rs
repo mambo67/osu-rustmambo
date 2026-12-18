@@ -95,6 +95,7 @@ async fn main() -> anyhow::Result<()> {
                 sweep_counter += 1;
                 if sweep_counter.is_multiple_of(2) {
                     state.sweep_expired_state();
+                    let _ = state.db.delete_expired_web_sessions().await;
                 }
             }
         });
@@ -278,6 +279,10 @@ fn build_router(state: AppState) -> Router {
         .route(
             "/admin/users/{id}/reset-token",
             post(api::admin_reset_token),
+        )
+        .route(
+            "/admin/announcement",
+            axum::routing::put(api::admin_set_announcement),
         )
         .route(
             "/admin/beatmaps/{md5}/status",

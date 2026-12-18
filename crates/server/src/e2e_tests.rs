@@ -5088,3 +5088,174 @@ async fn bancho_stats_switch_between_vanilla_and_rx() {
     assert_eq!((pc_rx2, rank_rx2), (2, 1));
     assert!(pp_rx2 > 0);
 }
+
+#[tokio::test]
+async fn web_sessions_persist_and_announcements_work() {
+    let env = spawn_test_server("sess_announce").await;
+    let client = reqwest::Client::new();
+
+    // Register first user (becomes owner because auto_owner_first_user = true in test env)
+    // and second user (normal player).
+    let reg1 = client
+        .post(format!("{}/api/auth/register", env.base_url))
+        .json(&serde_json::json!({
+            "username": "AnnounceOwner",
+            "email": "ao@example.com",
+            "password": "password123",
+            "country": "TH"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reg1.status(), 201);
+    let owner_tok = reg1.json::<serde_json::Value>().await.unwrap()["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let reg2 = client
+        .post(format!("{}/api/auth/register", env.base_url))
+        .json(&serde_json::json!({
+            "username": "AnnounceUser",
+            "email": "au@example.com",
+            "password": "password123",
+            "country": "TH"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reg2.status(), 201);
+    let user_tok1 = reg2.json::<serde_json::Value>().await.unwrap()["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Login a second session for AnnounceUser so we can verify password change keeps current token
+    // and revokes other persisted tokens.
+    let login2 = client
+        .post(format!("{}/api/auth/login", env.base_url))
+        .json(&serde_json::json!({
+            "username": "AnnounceUser",
+            "password": "password123"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(login2.status(), 200);
+    let user_tok2 = login2.json::<serde_json::Value>().await.unwrap()["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Both tokens exist hashed in SQLite (`web_sessions`).
+    let tok1_hash = osu_aio_core::auth::sha256_hex(user_tok1.as_bytes());
+    let tok2_hash = osu_aio_core::auth::sha256_hex(user_tok2.as_bytes());
+    assert!(env.db.get_web_session(&tok1_hash).await.unwrap().is_some());
+    assert!(env.db.get_web_session(&tok2_hash).await.unwrap().is_some());
+
+    // Changing password with tok1 keeps tok1 in SQLite and revokes tok2.
+    let pw_res = client
+        .post(format!("{}/api/users/me/password", env.base_url))
+        .bearer_auth(&user_tok1)
+        .json(&serde_json::json!({
+            "current_password": "password123",
+            "new_password": "password456"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pw_res.status(), 200);
+    assert!(env.db.get_web_session(&tok1_hash).await.unwrap().is_some());
+    assert!(env.db.get_web_session(&tok2_hash).await.unwrap().is_none());
+    let me2 = client
+        .get(format!("{}/api/auth/me", env.base_url))
+        .bearer_auth(&user_tok2)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(me2.status(), 401);
+
+    // Logout removes tok1 from SQLite and returns 401.
+    let logout_res = client
+        .post(format!("{}/api/auth/logout", env.base_url))
+        .bearer_auth(&user_tok1)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(logout_res.status(), 200);
+    assert!(env.db.get_web_session(&tok1_hash).await.unwrap().is_none());
+    let me1 = client
+        .get(format!("{}/api/auth/me", env.base_url))
+        .bearer_auth(&user_tok1)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(me1.status(), 401);
+
+    // Announcements: 401 unauthenticated, 403 non-staff, 200 owner set & clear.
+    let unauth = client
+        .put(format!("{}/api/admin/announcement", env.base_url))
+        .json(&serde_json::json!({"message": "hi"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), 401);
+
+    let login_user = client
+        .post(format!("{}/api/auth/login", env.base_url))
+        .json(&serde_json::json!({"username": "AnnounceUser", "password": "password456"}))
+        .send()
+        .await
+        .unwrap();
+    let user_tok3 = login_user.json::<serde_json::Value>().await.unwrap()["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let non_staff = client
+        .put(format!("{}/api/admin/announcement", env.base_url))
+        .bearer_auth(&user_tok3)
+        .json(&serde_json::json!({"message": "hi"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(non_staff.status(), 403);
+
+    let set_res = client
+        .put(format!("{}/api/admin/announcement", env.base_url))
+        .bearer_auth(&owner_tok)
+        .json(&serde_json::json!({"message": "Maintenance at 12:00 UTC"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(set_res.status(), 200);
+    let stats_set = client
+        .get(format!("{}/api/stats", env.base_url))
+        .send()
+        .await
+        .unwrap()
+        .json::<serde_json::Value>()
+        .await
+        .unwrap();
+    assert_eq!(
+        stats_set["live_announcement"].as_str(),
+        Some("Maintenance at 12:00 UTC")
+    );
+
+    let clear_res = client
+        .put(format!("{}/api/admin/announcement", env.base_url))
+        .bearer_auth(&owner_tok)
+        .json(&serde_json::json!({"message": null}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(clear_res.status(), 200);
+    let stats_cleared = client
+        .get(format!("{}/api/stats", env.base_url))
+        .send()
+        .await
+        .unwrap()
+        .json::<serde_json::Value>()
+        .await
+        .unwrap();
+    assert!(stats_cleared["live_announcement"].is_null());
+}
