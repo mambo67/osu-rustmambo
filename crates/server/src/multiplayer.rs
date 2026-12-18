@@ -1201,7 +1201,9 @@ impl AppState {
         // Synchronous enqueue: queue order is exactly round-finish order,
         // independent of Tokio task scheduling.
         {
-            let mut persist = state_entry.lock().unwrap();
+            let mut persist = state_entry
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if persist.persisted_rounds.contains(&round_id)
                 || persist.in_flight_rounds.contains(&round_id)
                 || persist.queue.iter().any(|g| g.round_id == round_id)
@@ -1230,7 +1232,9 @@ impl AppState {
             // disband cannot split one room into multiple matches.
             loop {
                 let game = {
-                    let mut persist = state_entry.lock().unwrap();
+                    let mut persist = state_entry
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
                     match persist.queue.pop_front() {
                         Some(game) => {
                             persist.in_flight_rounds.insert(game.round_id);
@@ -1244,7 +1248,9 @@ impl AppState {
                 };
                 let Some(game) = game else {
                     let (closed, db_id) = {
-                        let persist = state_entry.lock().unwrap();
+                        let persist = state_entry
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
                         (persist.closed, persist.db_match_id)
                     };
                     if closed {
@@ -1261,7 +1267,10 @@ impl AppState {
                     guard.complete();
                     return;
                 };
-                let existing = state_entry.lock().unwrap().db_match_id;
+                let existing = state_entry
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .db_match_id;
                 let mut result = Err(String::new());
                 for attempt in 0..3 {
                     result = db
@@ -1295,7 +1304,9 @@ impl AppState {
                 match result {
                     Ok(db_id) => {
                         {
-                            let mut persist = state_entry.lock().unwrap();
+                            let mut persist = state_entry
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
                             persist.db_match_id = Some(db_id);
                             persist.in_flight_rounds.remove(&game.round_id);
                             persist.persisted_rounds.insert(game.round_id);
@@ -1312,7 +1323,7 @@ impl AppState {
                     Err(message) => {
                         state_entry
                             .lock()
-                            .unwrap()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
                             .in_flight_rounds
                             .remove(&game.round_id);
                         state
@@ -1387,7 +1398,9 @@ impl AppState {
         };
         // Synchronous mark: drain can never miss the close.
         let (drained, db_id) = {
-            let mut persist = entry.lock().unwrap();
+            let mut persist = entry
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             persist.closed = true;
             if persist.db_match_id.is_none() {
                 persist.db_match_id = db_match_id;
@@ -2072,14 +2085,23 @@ mod tests {
             .value()
             .clone();
         tokio::time::timeout(Duration::from_secs(2), async {
-            while !entry.lock().unwrap().in_flight_rounds.contains(&round) {
+            while !entry
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .in_flight_rounds
+                .contains(&round)
+            {
                 tokio::task::yield_now().await;
             }
         })
         .await
         .unwrap();
         state.persist_match_history(1, history);
-        assert!(entry.lock().unwrap().queue.is_empty());
+        assert!(entry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .queue
+            .is_empty());
         state.mp_leave(2);
         sqlx::query("COMMIT").execute(&mut writer).await.unwrap();
         assert_eq!(

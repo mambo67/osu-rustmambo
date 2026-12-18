@@ -238,6 +238,25 @@ pub fn mirror_status_to_osu_stable(ranked: Option<i64>, status: Option<&str>) ->
     }
 }
 
+fn is_hex_md5(s: &str) -> bool {
+    s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+fn bytes_match_md5(bytes: &[u8], expected: Option<&str>) -> bool {
+    match expected {
+        Some(e) if is_hex_md5(e) => osu_aio_core::auth::md5_hex(bytes).eq_ignore_ascii_case(e),
+        _ => true,
+    }
+}
+async fn cached_file_valid(path: &std::path::Path, expected: Option<&str>) -> bool {
+    if !matches!(expected, Some(e) if is_hex_md5(e)) {
+        return true;
+    }
+    match tokio::fs::read(path).await {
+        Ok(b) => bytes_match_md5(&b, expected),
+        Err(_) => false,
+    }
+}
+
 /// Returns the local filesystem path where a beatmap `.osu` file is cached.
 pub fn cached_osu_path(data_dir: &str, beatmap_id: i64) -> PathBuf {
     PathBuf::from(data_dir)
@@ -262,10 +281,13 @@ pub async fn ensure_beatmap(
     if let Some(bm) = existing {
         if bm.id > 0 && bm.title != "Unknown Title" {
             let path = cached_osu_path(&state.config.data_dir, bm.id);
-            if path.exists() {
+            if path.exists() && cached_file_valid(&path, Some(&bm.md5)).await {
                 return Some((bm, Some(path)));
             }
-            let downloaded = fetch_and_cache_osu_file(state, bm.id).await;
+            if path.exists() {
+                warn!("cached .osu MD5 mismatch, refetching");
+            }
+            let downloaded = fetch_and_cache_osu_file(state, bm.id, Some(&bm.md5)).await;
             return Some((bm, downloaded));
         }
     }
@@ -304,10 +326,13 @@ async fn ensure_beatmap_by_id_inner(
     if let Some(bm) = state.db.get_beatmap_by_id(beatmap_id).await.ok().flatten() {
         if bm.title != "Unknown Title" {
             let path = cached_osu_path(&state.config.data_dir, bm.id);
-            if path.exists() {
+            if path.exists() && cached_file_valid(&path, Some(&bm.md5)).await {
                 return Some((bm, Some(path)));
             }
-            let downloaded = fetch_and_cache_osu_file(state, bm.id).await;
+            if path.exists() {
+                warn!("cached .osu MD5 mismatch, refetching");
+            }
+            let downloaded = fetch_and_cache_osu_file(state, bm.id, Some(&bm.md5)).await;
             return Some((bm, downloaded));
         }
     }
@@ -343,7 +368,7 @@ async fn ensure_beatmap_by_id_inner(
             state.negative_cache_put(id_key, NegativeCacheKind::TransientError);
         }
     }
-    let osu_path = fetch_and_cache_osu_file(state, record.id).await;
+    let osu_path = fetch_and_cache_osu_file(state, record.id, Some(&record.md5)).await;
     Some((record, osu_path))
 }
 
@@ -414,6 +439,7 @@ async fn fetch_and_store_beatmap_by_md5_inner(
         record.id,
         &osu_file_urls(record.id),
         bypass_negative_cache,
+        Some(&record.md5),
     )
     .await;
     Some((record, osu_path))
@@ -656,8 +682,19 @@ fn pick_non_empty(primary: &str, secondary: Option<&str>, fallback: &str) -> Str
     fallback.to_string()
 }
 
-async fn fetch_and_cache_osu_file(state: &AppState, beatmap_id: i64) -> Option<PathBuf> {
-    fetch_and_cache_osu_file_from_urls(state, beatmap_id, &osu_file_urls(beatmap_id), false).await
+async fn fetch_and_cache_osu_file(
+    state: &AppState,
+    beatmap_id: i64,
+    expected_md5: Option<&str>,
+) -> Option<PathBuf> {
+    fetch_and_cache_osu_file_from_urls(
+        state,
+        beatmap_id,
+        &osu_file_urls(beatmap_id),
+        false,
+        expected_md5,
+    )
+    .await
 }
 
 /// Downloads a beatmap's `.osu` file from the given URLs into the local cache.
@@ -671,6 +708,7 @@ async fn fetch_and_cache_osu_file_from_urls(
     beatmap_id: i64,
     urls: &[String],
     bypass_negative_cache: bool,
+    expected_md5: Option<&str>,
 ) -> Option<PathBuf> {
     if beatmap_id <= 0 {
         return None;
@@ -678,12 +716,16 @@ async fn fetch_and_cache_osu_file_from_urls(
     let osu_key = osu_negative_key(beatmap_id);
 
     let path = cached_osu_path(&state.config.data_dir, beatmap_id);
-    if path.exists() {
+    let stale = path.exists() && !cached_file_valid(&path, expected_md5).await;
+    if path.exists() && !stale {
         state.negative_cache_evict(&osu_key);
         return Some(path);
     }
+    if stale {
+        warn!(beatmap_id, "cached .osu MD5 mismatch, refetching");
+    }
 
-    if !bypass_negative_cache && state.negative_cache_get(&osu_key).is_some() {
+    if !stale && !bypass_negative_cache && state.negative_cache_get(&osu_key).is_some() {
         return None;
     }
 
@@ -709,12 +751,30 @@ async fn fetch_and_cache_osu_file_from_urls(
             votes.note_transient();
             continue;
         };
-        match tokio::fs::write(&path, &bytes).await {
+        if !bytes_match_md5(&bytes, expected_md5) {
+            warn!(%url, beatmap_id, "downloaded .osu MD5 mismatch");
+            votes.note_transient();
+            continue;
+        }
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = path.with_file_name(format!(
+            "{beatmap_id}.osu.tmp.{}.{}",
+            std::process::id(),
+            seq
+        ));
+        let write_res = async {
+            tokio::fs::write(&tmp, &bytes).await?;
+            tokio::fs::rename(&tmp, &path).await
+        }
+        .await;
+        match write_res {
             Ok(()) => {
                 state.negative_cache_evict(&osu_key);
                 return Some(path);
             }
             Err(e) => {
+                let _ = tokio::fs::remove_file(&tmp).await;
                 warn!(%url, beatmap_id, "failed to write downloaded .osu file: {e}");
                 votes.note_transient();
             }
@@ -1029,7 +1089,7 @@ mod tests {
     async fn negative_cache_expiry_then_200_evicts_entries() {
         let mock = spawn_mock_mirror().await;
         let (state, base_dir) = negative_cache_test_state("expiry200").await;
-        let md5 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let md5 = "36f70c48e16e2b13c3c93609eafdaff9";
         let path1 = format!("/m1/md5/{md5}");
         let path2 = format!("/m2/md5/{md5}");
         mock.set(&path1, 404, "");
@@ -1162,7 +1222,7 @@ mod tests {
         ];
 
         assert!(
-            fetch_and_cache_osu_file_from_urls(&state, 999, &urls, false)
+            fetch_and_cache_osu_file_from_urls(&state, 999, &urls, false, None)
                 .await
                 .is_none()
         );
@@ -1172,7 +1232,7 @@ mod tests {
             Some(NegativeCacheKind::NotFound)
         );
         assert!(
-            fetch_and_cache_osu_file_from_urls(&state, 999, &urls, false)
+            fetch_and_cache_osu_file_from_urls(&state, 999, &urls, false, None)
                 .await
                 .is_none()
         );
@@ -1180,7 +1240,7 @@ mod tests {
         assert_eq!(mock.count(path2), 1);
 
         mock.set(path1, 200, "osu file format v14\n");
-        let got = fetch_and_cache_osu_file_from_urls(&state, 999, &urls, true)
+        let got = fetch_and_cache_osu_file_from_urls(&state, 999, &urls, true, None)
             .await
             .expect("bypass must retry the .osu download");
         assert!(got.exists());
@@ -1241,6 +1301,51 @@ mod tests {
             .expect("expired set entry must allow a fresh fetch");
         assert_eq!(set.id, 555);
         assert_eq!(state.negative_cache_get(&set_negative_key(555)), None);
+        let _ = std::fs::remove_dir_all(&base_dir);
+    }
+
+    #[tokio::test]
+    async fn osu_md5_fallback_and_stale_cache_refetch() {
+        let mock = spawn_mock_mirror().await;
+        let (state, base_dir) = negative_cache_test_state("md5cache").await;
+        mock.set("/m1/osu/999", 200, "wrong content");
+        mock.set("/m2/osu/999", 200, "osu file format v14\n");
+        let urls = vec![
+            format!("{}/m1/osu/999", mock.base_url),
+            format!("{}/m2/osu/999", mock.base_url),
+        ];
+        let got = fetch_and_cache_osu_file_from_urls(
+            &state,
+            999,
+            &urls,
+            false,
+            Some("36f70c48e16e2b13c3c93609eafdaff9"),
+        )
+        .await
+        .expect("fallback");
+        assert_eq!(
+            std::fs::read_to_string(&got).unwrap(),
+            "osu file format v14\n"
+        );
+        assert!(!std::fs::read_dir(got.parent().unwrap()).unwrap().any(|e| e
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .contains(".tmp.")));
+        std::fs::write(&got, b"stale").unwrap();
+        let got2 = fetch_and_cache_osu_file_from_urls(
+            &state,
+            999,
+            &urls,
+            false,
+            Some("36f70c48e16e2b13c3c93609eafdaff9"),
+        )
+        .await
+        .expect("refetch stale");
+        assert_eq!(
+            std::fs::read_to_string(&got2).unwrap(),
+            "osu file format v14\n"
+        );
         let _ = std::fs::remove_dir_all(&base_dir);
     }
 }

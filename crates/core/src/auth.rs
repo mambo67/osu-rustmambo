@@ -5,6 +5,11 @@ use argon2::{
 
 use crate::CoreError;
 
+/// Computes the lowercase hex MD5 digest of `bytes`.
+pub fn md5_hex(bytes: &[u8]) -> String {
+    format!("{:x}", md5::compute(bytes))
+}
+
 /// Normalizes a username into a lowercase, underscore-joined safe name.
 pub fn to_safe_name(username: &str) -> String {
     username.trim().to_lowercase().replace(' ', "_")
