@@ -27,5 +27,5 @@ uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]
 lzma-rs = "0.3"
-md5 = "0.7"
+md5 = "0.8"
 sqlx = { version = "0.8", features = ["runtime-tokio", "sqlite"] }
