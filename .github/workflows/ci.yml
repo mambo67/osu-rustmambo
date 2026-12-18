@@ -215,9 +215,8 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@v4
-      - uses: rustsec/audit-check@v2
-        with:
-          token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: taiki-e/install-action@cargo-audit
+      - run: cargo audit
 
   msrv:
     name: MSRV check
@@ -232,5 +231,5 @@ jobs:
         with:
           name: frontend-dist
           path: frontend/dist
-      - uses: dtolnay/rust-toolchain@1.89.0
+      - uses: dtolnay/rust-toolchain@1.90.0
       - run: cargo check --workspace --locked
