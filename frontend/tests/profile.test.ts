@@ -189,3 +189,77 @@ test("tracks Vanilla and osu!standard (RX) profiles independently without stale 
     { userId: 2, mode: 0, rx: true },
   ]);
 });
+
+test("profile requests carry session token and identity change clears cache", async () => {
+  const tokens: Array<string | undefined> = [];
+  const fetcher: ProfileFetcher = async (userId, mode, _signal, _rx, token) => {
+    tokens.push(token);
+    const profile = makeProfile(userId, mode);
+    if (!token) throw new Error("Player not found");
+    profile.user.restricted = true;
+    return profile;
+  };
+  const store = new ProfileRequests(fetcher);
+  await store.load(9, 0);
+  assert.equal(store.getState().profile, null);
+  store.setToken("owner-token");
+  await store.load(9, 0, { force: true });
+  assert.equal(store.getState().profile?.user.restricted, true);
+  store.setToken("");
+  assert.equal(store.getState().profile, null, "logout clears restricted profile");
+  assert.deepEqual(tokens, [undefined, "owner-token"]);
+});
+
+test("identity change during loading does not strand the skeleton", async () => {
+  const pending = deferred<UserProfile>();
+  let calls = 0;
+  const fetcher: ProfileFetcher = async (userId, mode, _signal, _rx, token) => {
+    calls += 1;
+    if (calls === 1) return pending.promise;
+    const profile = makeProfile(userId, mode);
+    profile.user.restricted = Boolean(token);
+    return profile;
+  };
+  const store = new ProfileRequests(fetcher);
+  const first = store.load(9, 0);
+  assert.equal(store.getState().loading, true);
+  // auth/me resolves mid-flight: identity changes, request aborted.
+  store.setToken("owner-token", "9:player");
+  assert.equal(store.getState().loading, false);
+  await store.load(9, 0);
+  assert.equal(calls, 2);
+  assert.equal(store.getState().loading, false);
+  assert.equal(store.getState().profile?.user.restricted, true);
+  // Late stale response must not overwrite.
+  pending.resolve(makeProfile(9, 0));
+  await first;
+  assert.equal(store.getState().profile?.user.restricted, true);
+  // Logout during loading also recovers.
+  store.setToken("", "0:");
+  assert.equal(store.getState().profile, null);
+  await store.load(9, 0, { force: true });
+  assert.equal(store.getState().loading, false);
+});
+
+test("identity change mid-load never shows previous player", async () => {
+  const pending = deferred<UserProfile>();
+  let calls = 0;
+  const fetcher: ProfileFetcher = async (userId, mode) => {
+    calls += 1;
+    if (calls === 2) return pending.promise;
+    return makeProfile(userId, mode);
+  };
+  const store = new ProfileRequests(fetcher);
+  await store.load(2, 0);
+  assert.equal(store.getState().profile?.user.id, 2);
+  const second = store.load(3, 0);
+  assert.equal(store.getState().profile, null, "old profile cleared on switch");
+  store.setToken("new-token", "5:player");
+  await store.load(3, 0);
+  assert.equal(calls, 3);
+  assert.equal(store.getState().profile?.user.id, 3);
+  assert.equal(store.getState().loading, false);
+  pending.resolve(makeProfile(3, 0));
+  await second;
+  assert.equal(store.getState().profile?.user.id, 3);
+});

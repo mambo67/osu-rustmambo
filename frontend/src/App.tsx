@@ -7,8 +7,10 @@ import {
 } from "./admin";
 import {
   dashboardViewFromResults,
+  fetchAuditLog,
   loadDashboardResults,
   readResponseJson,
+  restrictUser,
 } from "./api";
 import { ClanTag, CountryChip, RoleBadge } from "./components/Badges";
 import { ClansView } from "./components/ClansView";
@@ -26,6 +28,7 @@ import { ProfileRequests, type ProfileState } from "./profile";
 import type {
   AdminBusy,
   AdminStatus,
+  AuditLogEntry,
   AuthUser,
   BeatmapRow,
   LeaderboardRow,
@@ -125,6 +128,7 @@ export default function App() {
   const [profileMode, setProfileMode] = useState(initialRoute.mode);
   const [profileRx, setProfileRx] = useState(initialRoute.rx);
   const { store: profileRequests, state: profileState } = useProfileRequests();
+  const profileRefreshRef = useRef(0);
 
   const [stats, setStats] = useState<ServerStats | null>(null);
   const [serverOnline, setServerOnline] = useState<boolean | null>(null);
@@ -164,6 +168,7 @@ export default function App() {
   const [statusMsg, setStatusMsg] = useState<{ ok: boolean; text: string } | null>(null);
 
   const [adminUsers, setAdminUsers] = useState<AuthUser[]>([]);
+  const [auditLog, setAuditLog] = useState<AuditLogEntry[]>([]);
   const [beatmaps, setBeatmaps] = useState<BeatmapRow[]>([]);
   const [adminStatus, setAdminStatus] = useState<AdminStatus | null>(null);
   const [adminBusy, setAdminBusy] = useState<AdminBusy>(null);
@@ -356,6 +361,8 @@ export default function App() {
           const rows = await readResponseJson<BeatmapRow[]>(bRes);
           if (Array.isArray(rows)) setBeatmaps(rows);
         }
+        const audit = await fetchAuditLog(activeToken);
+        if (audit.ok) setAuditLog(audit.data);
       } catch {
         // Ignore transient staff panel error
       }
@@ -392,12 +399,32 @@ export default function App() {
   }, [mode, rx, leaderboardCountry, refreshData, refreshRevision]);
 
   useEffect(() => {
+    // Identity changes clear cached profile data before refetching with the
+    // new session (restricted profiles require the owner's/admin's token).
+    profileRequests.setToken(token, `${currentUser?.id ?? 0}:${currentUser?.role ?? ""}`);
     if (activeView === "profile" && selectedPlayerId !== null) {
-      void profileRequests.load(selectedPlayerId, profileMode, { force: true, rx: profileRx });
+      // Force only on explicit refresh; identity/target changes already
+      // invalidate the cache, and redundant reloads flicker the profile.
+      const force = refreshRevision !== profileRefreshRef.current;
+      profileRefreshRef.current = refreshRevision;
+      void profileRequests.load(selectedPlayerId, profileMode, {
+        force,
+        rx: profileRx,
+      });
     } else {
       profileRequests.reset();
     }
-  }, [activeView, selectedPlayerId, profileMode, profileRx, profileRequests, refreshRevision]);
+  }, [
+    activeView,
+    selectedPlayerId,
+    profileMode,
+    profileRx,
+    profileRequests,
+    refreshRevision,
+    token,
+    currentUser?.id,
+    currentUser?.role,
+  ]);
 
   useEffect(() => {
     const id = window.setInterval(() => {
@@ -559,6 +586,42 @@ export default function App() {
       setAdminStatus({
         tone: "error",
         text: "Network error while updating role. Please try again.",
+      });
+    } finally {
+      setAdminBusy(null);
+    }
+  }
+
+  async function handleRestrictChange(userId: number, restricted: boolean) {
+    if (adminBusy !== null) return;
+    setAdminBusy("restrict");
+    setAdminStatus({ tone: "info", text: adminBusyLabel("restrict") });
+    try {
+      const result = await restrictUser(token, userId, restricted);
+      if (!result.ok) {
+        if (isExpiredSessionStatus(result.error.status ?? 0)) {
+          clearSession("Your session expired. Please log in again.");
+        }
+        setAdminStatus({
+          tone: "error",
+          text: adminHttpErrorMessage(
+            result.error.status ?? 0,
+            "Failed to update restriction",
+            result.error.message,
+          ),
+        });
+        return;
+      }
+      setAdminStatus({
+        tone: "success",
+        text: `${result.data.user.username} is now ${restricted ? "restricted" : "unrestricted"}`,
+      });
+      refreshView();
+      await loadStaffData(token);
+    } catch {
+      setAdminStatus({
+        tone: "error",
+        text: "Network error while updating restriction. Please try again.",
       });
     } finally {
       setAdminBusy(null);
@@ -1187,7 +1250,10 @@ export default function App() {
           {isStaff && (
             <StaffPanel
               isOwner={isOwner}
+              currentUserId={currentUser?.id ?? null}
               adminUsers={adminUsers}
+              auditLog={auditLog}
+              onRestrictChange={handleRestrictChange}
               beatmaps={beatmaps}
               adminStatus={adminStatus}
               adminBusy={adminBusy}

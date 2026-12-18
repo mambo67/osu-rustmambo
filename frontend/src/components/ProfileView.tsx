@@ -205,6 +205,9 @@ export function ProfileView({
                 <ClanTag tag={profile.clan?.tag} />
                 <h2 className="profile-username">{profile.user.username}</h2>
                 <RoleBadge role={profile.user.role} />
+                {profile.user.restricted && (
+                  <span className="mp-team mp-team-red">Restricted</span>
+                )}
                 <span className={`presence-pill ${profile.online ? "online" : "offline"}`}>
                   {profile.online ? "Online on Bancho" : "Offline"}
                 </span>

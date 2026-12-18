@@ -75,12 +75,35 @@ impl ServerConfig {
     /// Loads configuration from `path` if it exists, otherwise returns sensible defaults.
     pub fn load_or_default(path: impl AsRef<Path>) -> Result<Self, CoreError> {
         let path = path.as_ref();
-        if path.exists() {
+        let mut config: Self = if path.exists() {
             let raw = std::fs::read_to_string(path)?;
-            Ok(toml::from_str(&raw)?)
+            toml::from_str(&raw)?
         } else {
-            Ok(Self::default())
+            Self::default()
+        };
+        // Environment overrides (used by the Docker image to bind 0.0.0.0
+        // inside the container while native installs stay on 127.0.0.1).
+        if let Ok(host) = std::env::var("OSU_HOST") {
+            if !host.trim().is_empty() {
+                config.host = host;
+            }
         }
+        if let Ok(port) = std::env::var("OSU_PORT") {
+            if let Ok(port) = port.parse::<u16>() {
+                config.port = port;
+            }
+        }
+        if let Ok(domain) = std::env::var("OSU_DOMAIN") {
+            if !domain.trim().is_empty() {
+                config.domain = domain;
+            }
+        }
+        if let Ok(data_dir) = std::env::var("OSU_DATA_DIR") {
+            if !data_dir.trim().is_empty() {
+                config.data_dir = data_dir;
+            }
+        }
+        Ok(config)
     }
 
     /// Returns the `ip:port` bind address string.

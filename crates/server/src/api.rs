@@ -50,6 +50,7 @@ fn serialize_private_user(user: &UserRecord) -> serde_json::Value {
         "role": role_from_privileges(user.privileges),
         "country": user.country,
         "bio": user.bio,
+        "restricted": user.restricted != 0,
         "created_at": user.created_at,
     })
 }
@@ -406,6 +407,7 @@ pub struct UserProfileQuery {
 /// `GET /api/users/{id}?mode=0` (add `&rx=1` for osu!standard Relax)
 pub async fn get_user(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Path(id): Path<i64>,
     Query(q): Query<UserProfileQuery>,
 ) -> Response {
@@ -416,6 +418,19 @@ pub async fn get_user(
         Ok(_) => return json_error(StatusCode::NOT_FOUND, "user not found"),
         Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     };
+    // Restricted profiles are hidden from the public; only the account
+    // owner or Admin/Owner (authenticated) may view them.
+    let viewer = require_auth_user(&state, &headers).await.ok();
+    let can_view_restricted = viewer
+        .as_ref()
+        .is_some_and(|v| v.id == user.id || is_admin_or_owner(v.privileges));
+    if user.restricted != 0 && !can_view_restricted {
+        return json_error(StatusCode::NOT_FOUND, "user not found");
+    }
+    let mut public_user = serialize_public_user(&user);
+    if can_view_restricted {
+        public_user["restricted"] = serde_json::json!(user.restricted != 0);
+    }
 
     let stats = if rx {
         state.db.get_user_stats_rx(user.id).await.ok().flatten()
@@ -488,7 +503,7 @@ pub async fn get_user(
         .collect();
 
     Json(serde_json::json!({
-        "user": serialize_public_user(&user),
+        "user": public_user,
         "mode": mode,
         "rx": rx,
         "stats": stats,
@@ -1133,9 +1148,10 @@ pub async fn admin_update_beatmap_status(
     Path(md5): Path<String>,
     Json(req): Json<UpdateBeatmapStatusRequest>,
 ) -> Response {
-    if let Err(err_res) = require_staff(&state, &headers, false).await {
-        return err_res;
-    }
+    let actor = match require_staff(&state, &headers, false).await {
+        Ok(u) => u,
+        Err(err_res) => return err_res,
+    };
 
     if !is_valid_md5(&md5) {
         return json_error(StatusCode::BAD_REQUEST, "invalid beatmap md5 format");
@@ -1148,8 +1164,17 @@ pub async fn admin_update_beatmap_status(
         );
     }
 
-    match state.db.update_beatmap_status(&md5, req.status).await {
-        Ok(Some(bm)) => Json(serde_json::json!({ "beatmap": bm })).into_response(),
+    match state
+        .db
+        .update_beatmap_status_with_audit(&md5, req.status, Some(actor.id))
+        .await
+    {
+        Ok(Some(bm)) => {
+            if matches!(req.status, 2 | 3) {
+                spawn_pp_recalc(state.clone(), md5.clone());
+            }
+            Json(serde_json::json!({ "beatmap": bm })).into_response()
+        }
         Ok(None) => json_error(StatusCode::NOT_FOUND, "beatmap not found"),
         Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
@@ -1709,4 +1734,246 @@ pub async fn list_multiplayer_rooms(State(state): State<AppState>) -> Response {
         })
         .collect();
     Json(rooms).into_response()
+}
+
+// ---- Match history (public, never email / room password) ----
+
+#[derive(Debug, Deserialize)]
+pub struct MatchesQuery {
+    pub limit: Option<i64>,
+    pub offset: Option<i64>,
+}
+
+/// `GET /api/matches?limit=20&offset=0`
+pub async fn list_matches(
+    State(state): State<AppState>,
+    Query(q): Query<MatchesQuery>,
+) -> Response {
+    match state
+        .db
+        .list_match_history(q.limit.unwrap_or(20), q.offset.unwrap_or(0))
+        .await
+    {
+        Ok(rows) => Json(rows).into_response(),
+        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+/// `GET /api/matches/{id}` — match + games + per-game scores.
+pub async fn get_match(State(state): State<AppState>, Path(id): Path<i64>) -> Response {
+    match state.db.get_match_history(id).await {
+        Ok(Some((entry, games, scores))) => {
+            let games_json: Vec<serde_json::Value> = games
+                .iter()
+                .map(|game| {
+                    let game_scores: Vec<serde_json::Value> = scores
+                        .iter()
+                        .filter(|s| s.game_id == game.id)
+                        .map(|s| {
+                            serde_json::json!({
+                                "user_id": s.user_id,
+                                "username": s.username,
+                                "country": s.country,
+                                "slot": s.slot,
+                                "team": s.team,
+                                "mods": s.mods,
+                                "score": s.score,
+                                "max_combo": s.max_combo,
+                                "count_300": s.count_300,
+                                "count_100": s.count_100,
+                                "count_50": s.count_50,
+                                "count_miss": s.count_miss,
+                                "passed": s.passed != 0,
+                            })
+                        })
+                        .collect();
+                    serde_json::json!({
+                        "id": game.id,
+                        "beatmap_id": game.beatmap_id,
+                        "beatmap_md5": game.beatmap_md5,
+                        "beatmap_name": game.beatmap_name,
+                        "mode": game.mode,
+                        "mods": game.mods,
+                        "freemods": game.freemods != 0,
+                        "played_at": game.played_at,
+                        "scores": game_scores,
+                    })
+                })
+                .collect();
+            Json(serde_json::json!({
+                "id": entry.id,
+                "name": entry.name,
+                "mode": entry.mode,
+                "team_type": entry.team_type,
+                "win_condition": entry.win_condition,
+                "game_count": entry.game_count,
+                "started_at": entry.started_at,
+                "ended_at": entry.ended_at,
+                "games": games_json,
+            }))
+            .into_response()
+        }
+        Ok(None) => json_error(StatusCode::NOT_FOUND, "match not found"),
+        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+// ---- Admin restrict / audit ----
+
+#[derive(Debug, Deserialize)]
+pub struct RestrictRequest {
+    pub restricted: bool,
+    pub reason: Option<String>,
+}
+
+/// `PATCH /api/admin/users/{id}/restrict` (Admin/Owner only)
+pub async fn admin_restrict_user(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    Json(req): Json<RestrictRequest>,
+) -> Response {
+    let actor = match require_staff(&state, &headers, false).await {
+        Ok(u) => u,
+        Err(err_res) => return err_res,
+    };
+    // Permission/target checks + update + audit row are one transaction.
+    match state
+        .db
+        .set_user_restricted_atomic(
+            actor.id,
+            id,
+            req.restricted,
+            req.reason.as_deref().unwrap_or(""),
+        )
+        .await
+    {
+        Ok(Some(updated)) => {
+            if req.restricted {
+                // Leave multiplayer/spectator and notify if online.
+                state.mp_leave(id as i32);
+                state.stop_spectating(id as i32);
+                if let Some(token) = state
+                    .user_tokens
+                    .get(&(id as i32))
+                    .map(|t| t.value().clone())
+                {
+                    if let Some(mut session) = state.sessions.get_mut(&token) {
+                        session.restricted = true;
+                        let mut w = bancho_protocol::PacketWriter::new();
+                        w.write_notification(
+                            "Your account has been restricted. Public chat and multiplayer are disabled.",
+                        );
+                        session.enqueue(&w.finish());
+                    }
+                }
+            } else if let Some(token) = state
+                .user_tokens
+                .get(&(id as i32))
+                .map(|t| t.value().clone())
+            {
+                if let Some(mut session) = state.sessions.get_mut(&token) {
+                    session.restricted = false;
+                }
+            }
+            Json(serde_json::json!({ "user": serialize_private_user(&updated) })).into_response()
+        }
+        Ok(None) => json_error(StatusCode::NOT_FOUND, "user not found"),
+        Err(CoreError::Validation(msg)) => json_error(
+            if msg.contains("owner") {
+                StatusCode::FORBIDDEN
+            } else {
+                StatusCode::BAD_REQUEST
+            },
+            msg,
+        ),
+        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AuditQuery {
+    pub limit: Option<i64>,
+}
+
+/// `GET /api/admin/audit?limit=50` (Admin/Owner only)
+pub async fn admin_audit_log(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<AuditQuery>,
+) -> Response {
+    if let Err(err_res) = require_staff(&state, &headers, false).await {
+        return err_res;
+    }
+    match state.db.list_audit_logs(q.limit.unwrap_or(50)).await {
+        Ok(rows) => Json(rows).into_response(),
+        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+/// Background PP recalculation after a beatmap becomes Ranked/Approved.
+/// Never blocks the admin response; CPU work is semaphore-gated.
+pub(crate) fn spawn_pp_recalc(state: AppState, beatmap_md5: String) {
+    // Dedupe concurrent recalcs of the same map.
+    if !state.pp_recalc_inflight.insert(beatmap_md5.clone()) {
+        return;
+    }
+    tokio::spawn(async move {
+        let result = pp_recalc_inner(&state, &beatmap_md5).await;
+        state.pp_recalc_inflight.remove(&beatmap_md5);
+        if let Err(message) = result {
+            tracing::warn!(beatmap_md5 = %beatmap_md5, "pp recalc skipped: {message}");
+        }
+    });
+}
+
+async fn pp_recalc_inner(state: &AppState, beatmap_md5: &str) -> Result<(), String> {
+    let bm = state
+        .db
+        .get_beatmap_by_md5(beatmap_md5)
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or("beatmap not cached")?;
+    let ensured = crate::beatmap_cache::ensure_beatmap(state, beatmap_md5).await;
+    let path = match ensured {
+        Some((_, Some(path))) => path,
+        _ => crate::beatmap_cache::cached_osu_path(&state.config.data_dir, bm.id),
+    };
+    if !path.exists() {
+        return Err("beatmap file missing".to_string());
+    }
+    let scores = state
+        .db
+        .scores_for_pp_recalc(beatmap_md5)
+        .await
+        .map_err(|e| e.to_string())?;
+    // Compute everything first (no DB transaction held); any failure aborts
+    // the whole recalculation so no half-updated PP is written.
+    let mut updates = Vec::with_capacity(scores.len());
+    for (score_id, _user_id, _mode, mods, max_combo, accuracy, count_miss) in scores {
+        let _cpu = state.cpu_semaphore.clone().acquire_owned().await.ok();
+        let calc_path = path.clone();
+        let summary = tokio::task::spawn_blocking(move || {
+            osu_aio_core::calculate_pp_from_file(
+                &calc_path,
+                mods as u32,
+                max_combo as u32,
+                accuracy,
+                count_miss as u32,
+            )
+        })
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
+        updates.push((score_id, summary.pp));
+    }
+    let applied = state
+        .db
+        .apply_pp_recalc(beatmap_md5, &updates)
+        .await
+        .map_err(|e| e.to_string())?;
+    if !applied {
+        return Err("beatmap status changed during recalc".to_string());
+    }
+    Ok(())
 }

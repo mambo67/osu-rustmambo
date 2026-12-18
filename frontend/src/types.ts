@@ -5,7 +5,7 @@ export interface AdminStatus {
   text: string;
 }
 
-export type AdminBusy = "role" | "beatmap" | "sync" | null;
+export type AdminBusy = "role" | "beatmap" | "sync" | "restrict" | null;
 
 export type VerificationStatus =
   | "simulated_verified"
@@ -22,7 +22,62 @@ export interface AuthUser {
   bio?: string;
   privileges: number;
   role: RoleName;
+  restricted?: boolean;
   created_at?: string;
+}
+
+export interface AuditLogEntry {
+  id: number;
+  actor_id: number;
+  actor_username: string;
+  action: string;
+  target_type: string;
+  target_id: string;
+  details: string;
+  created_at: string;
+}
+
+export interface MatchHistoryEntry {
+  id: number;
+  name: string;
+  mode: number;
+  team_type: number;
+  win_condition: number;
+  game_count: number;
+  started_at: string;
+  ended_at: string | null;
+}
+
+export interface MatchHistoryScore {
+  user_id: number;
+  username: string;
+  country: string;
+  slot: number;
+  team: number;
+  mods: number;
+  score: number;
+  max_combo: number;
+  count_300: number;
+  count_100: number;
+  count_50: number;
+  count_miss: number;
+  passed: boolean;
+}
+
+export interface MatchHistoryGame {
+  id: number;
+  beatmap_id: number;
+  beatmap_md5: string;
+  beatmap_name: string;
+  mode: number;
+  mods: number;
+  freemods: boolean;
+  played_at: string;
+  scores: MatchHistoryScore[];
+}
+
+export interface MatchHistoryDetail extends MatchHistoryEntry {
+  games: MatchHistoryGame[];
 }
 
 export interface HealthResponse {
@@ -164,6 +219,7 @@ export interface UserProfile {
     bio?: string;
     privileges: number;
     role: RoleName;
+    restricted?: boolean;
     created_at: string;
   };
   mode: number;

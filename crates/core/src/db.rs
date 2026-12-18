@@ -10,9 +10,10 @@ use crate::auth::{
 };
 use crate::medals::{evaluate_medals, medal_by_id, MedalEntry, MedalScoreInput};
 use crate::models::{
-    is_relax_mod, is_score_ranking_eligible, is_score_rx_ranking_eligible, BeatmapDifficulty,
-    BeatmapRecord, BeatmapScoreEntry, BeatmapSearchRow, ChannelRecord, ClanMemberEntry,
-    ClanSummary, FriendEntry, GradeCounts, LeaderboardEntry, NewScoreInput, RankHistoryPoint,
+    is_relax_mod, is_score_ranking_eligible, is_score_rx_ranking_eligible, AdminAuditEntry,
+    BeatmapDifficulty, BeatmapRecord, BeatmapScoreEntry, BeatmapSearchRow, ChannelRecord,
+    ClanMemberEntry, ClanSummary, FriendEntry, GradeCounts, LeaderboardEntry, MatchGameEntry,
+    MatchHistoryEntry, MatchScoreEntry, NewMatchScore, NewScoreInput, RankHistoryPoint,
     RecentScoreActivity, ReplayScoreMetadata, ScoreDetail, ScoreSubmissionOutcome,
     ServerOverviewStats, UserRecord, UserScoreEntry, UserStatsRecord, PRIV_FULL_OWNER, PRIV_PLAYER,
 };
@@ -580,6 +581,7 @@ impl Database {
         let user_eligible_sql = format!(
             "SELECT EXISTS(
                 SELECT 1 FROM scores s
+                JOIN users ru ON ru.id = s.user_id AND ru.restricted = 0
                 WHERE s.user_id = ?1 AND s.mode = ?2 AND {pred_s}
             )"
         );
@@ -608,7 +610,7 @@ impl Database {
              FROM {stats_table} s
              JOIN users u ON u.id = s.user_id
              WHERE {mode_filter}
-               AND u.id != 1
+               AND u.id != 1 AND u.restricted = 0
                {country_filter}
                AND EXISTS (
                  SELECT 1 FROM scores es
@@ -947,7 +949,7 @@ impl Database {
                     ) AS ranking_eligible
                 FROM {stats_table} s
                 JOIN users u ON u.id = s.user_id
-                WHERE {mode_filter} AND u.id != 1
+                WHERE {mode_filter} AND u.id != 1 AND u.restricted = 0
                   AND (?3 IS NULL OR UPPER(u.country) = ?3)
             )
             SELECT
@@ -1045,10 +1047,69 @@ impl Database {
         Ok(rows)
     }
 
+    /// Re-select Personal Bests on one beatmap for every player, separately
+    /// for Vanilla (score DESC, id ASC) and RX (pp DESC, score DESC, id ASC).
+    /// Only scores that would be ranking-eligible as PBs are candidates;
+    /// failed/unverified/unranked-mod scores are never promoted.
+    async fn reselect_personal_bests_on_conn(
+        conn: &mut sqlx::SqliteConnection,
+        md5: &str,
+    ) -> Result<(), CoreError> {
+        let players: Vec<(i64, i64)> = sqlx::query_as(
+            "SELECT DISTINCT user_id, mode FROM scores
+             WHERE beatmap_md5 = ? AND status IN (1, 2)",
+        )
+        .bind(md5)
+        .fetch_all(&mut *conn)
+        .await?;
+        for (user_id, mode) in players {
+            for rx in [false, true] {
+                if rx && mode != 0 {
+                    continue;
+                }
+                // Candidate predicate = LOCAL_PB / LOCAL_RX_PB without the
+                // status=2 requirement (status 1 = passed non-PB).
+                let candidate = if rx {
+                    "(s.mode = 0 AND (s.mods & 128) != 0 AND (s.mods & 549464064) = 0 \
+                      AND s.verification_status = 'cursor_simulated')"
+                } else {
+                    "((s.mods & 549464192) = 0 AND (s.verification_status = 'simulated_verified' \
+                      OR (s.mode != 0 AND s.verification_status = 'structural_only')))"
+                };
+                let order = if rx {
+                    "s.pp DESC, s.score DESC, s.id ASC"
+                } else {
+                    "s.score DESC, s.id ASC"
+                };
+                let sql = format!(
+                    "SELECT s.id FROM scores s
+                     WHERE s.user_id = ?1 AND s.beatmap_md5 = ?2 AND s.mode = ?3
+                       AND s.status IN (1, 2) AND {candidate}
+                     ORDER BY {order}"
+                );
+                let ids: Vec<(i64,)> = sqlx::query_as(&sql)
+                    .bind(user_id)
+                    .bind(md5)
+                    .bind(mode)
+                    .fetch_all(&mut *conn)
+                    .await?;
+                for (index, (score_id,)) in ids.iter().enumerate() {
+                    sqlx::query("UPDATE scores SET status = ?2 WHERE id = ?1")
+                        .bind(score_id)
+                        .bind(if index == 0 { 2 } else { 1 })
+                        .execute(&mut *conn)
+                        .await?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     async fn refresh_map_players(
         conn: &mut sqlx::SqliteConnection,
         md5: &str,
     ) -> Result<(), CoreError> {
+        Self::reselect_personal_bests_on_conn(conn, md5).await?;
         let players: Vec<(i64, i64)> = sqlx::query_as(
             "SELECT DISTINCT user_id, mode FROM scores WHERE beatmap_md5 = ? AND status = 2",
         )
@@ -1127,14 +1188,16 @@ impl Database {
             SELECT st.user_id, ROW_NUMBER() OVER (
                 ORDER BY st.pp DESC, st.ranked_score DESC, st.user_id ASC
             ) AS global_rank FROM user_stats st
-            WHERE st.mode=0 AND st.user_id != 1 AND EXISTS (
+            WHERE st.mode=0 AND st.user_id != 1
+              AND st.user_id NOT IN (SELECT id FROM users WHERE restricted != 0)
+              AND EXISTS (
                 SELECT 1 FROM scores s WHERE s.user_id=st.user_id AND s.mode=0 AND {}
             )
         )
         SELECT u.id,u.username,u.country,u.privileges,CASE WHEN r.global_rank IS NULL THEN 0.0 ELSE COALESCE(st.pp,0.0) END AS pp,r.global_rank
         FROM users u LEFT JOIN user_stats st ON st.user_id=u.id AND st.mode=0
         LEFT JOIN ranks r ON r.user_id=u.id
-        WHERE u.id != 1 AND (u.username LIKE ?1 ESCAPE '\' OR u.safe_name LIKE ?1 ESCAPE '\')
+        WHERE u.id != 1 AND u.restricted = 0 AND (u.username LIKE ?1 ESCAPE '\' OR u.safe_name LIKE ?1 ESCAPE '\')
         ORDER BY u.username COLLATE NOCASE,u.id LIMIT ?2",
             VANILLA_SQL.as_str()
         );
@@ -1172,7 +1235,9 @@ impl Database {
                 SELECT s.id, s.user_id,
                        ROW_NUMBER() OVER (ORDER BY {order_clause}) AS map_rank
                 FROM scores s
-                WHERE s.beatmap_md5 = ?1 AND s.mode = ?2 AND s.user_id != 1 AND {predicate}
+                WHERE s.beatmap_md5 = ?1 AND s.mode = ?2 AND s.user_id != 1
+                  AND s.user_id NOT IN (SELECT id FROM users WHERE restricted != 0)
+                  AND {predicate}
                   AND (?3 IS NULL OR s.mods = ?3)
                   AND (?6 IS NULL OR s.user_id = ?6 OR EXISTS (
                         SELECT 1 FROM user_friends uf
@@ -1647,7 +1712,7 @@ impl Database {
              FROM scores s
              JOIN users u ON u.id = s.user_id
              LEFT JOIN beatmaps b ON b.md5 = s.beatmap_md5
-             WHERE u.id != 1 AND {pred}
+             WHERE u.id != 1 AND u.restricted = 0 AND {pred}
              ORDER BY s.id DESC
              LIMIT ?1"
         );
@@ -1717,6 +1782,7 @@ impl Database {
             c.owner_id, ou.username AS owner_username,
             (SELECT COUNT(*) FROM clan_members cm WHERE cm.clan_id = c.id) AS member_count,
             COALESCE((SELECT SUM(COALESCE(st.pp, 0)) FROM clan_members cm2
+                      JOIN users mu ON mu.id = cm2.user_id AND mu.restricted = 0
                       LEFT JOIN user_stats st ON st.user_id = cm2.user_id AND st.mode = 0
                       WHERE cm2.clan_id = c.id), 0) AS total_pp,
             c.created_at
@@ -2091,6 +2157,15 @@ impl Database {
                 .bind(new_privileges)
                 .execute(&mut *conn)
                 .await?;
+            Self::insert_audit_log_on_conn(
+                &mut conn,
+                actor_id,
+                "update_role",
+                "user",
+                &target_id.to_string(),
+                &format!("privileges {} -> {}", target.privileges, new_privileges),
+            )
+            .await?;
 
             let updated = sqlx::query_as::<_, UserRecord>("SELECT * FROM users WHERE id = ?1")
                 .bind(target_id)
@@ -2118,18 +2193,45 @@ impl Database {
         md5: &str,
         status: i64,
     ) -> Result<Option<BeatmapRecord>, CoreError> {
+        self.update_beatmap_status_with_audit(md5, status, None)
+            .await
+    }
+
+    /// Same as `update_beatmap_status`, but the audit log row (when an
+    /// actor is given) is written in the same transaction: if the audit
+    /// insert fails, the status change rolls back too.
+    pub async fn update_beatmap_status_with_audit(
+        &self,
+        md5: &str,
+        status: i64,
+        actor_id: Option<i64>,
+    ) -> Result<Option<BeatmapRecord>, CoreError> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let previous: Option<i64> = sqlx::query_scalar("SELECT status FROM beatmaps WHERE md5 = ?")
             .bind(md5)
             .fetch_optional(&mut *tx)
             .await?;
+        let Some(previous_status) = previous else {
+            return Ok(None);
+        };
         sqlx::query("UPDATE beatmaps SET status = ?2 WHERE md5 = ?1")
             .bind(md5)
             .bind(status)
             .execute(&mut *tx)
             .await?;
-        if previous != Some(status) {
+        if previous_status != status {
             Self::refresh_map_players(&mut tx, md5).await?;
+        }
+        if let Some(actor_id) = actor_id {
+            Self::insert_audit_log_on_conn(
+                &mut tx,
+                actor_id,
+                "update_beatmap_status",
+                "beatmap",
+                md5,
+                &format!("status {previous_status} -> {status}"),
+            )
+            .await?;
         }
         tx.commit().await?;
         self.get_beatmap_by_md5(md5).await
@@ -2266,6 +2368,397 @@ impl Database {
             total_scores,
             total_beatmaps,
         })
+    }
+    // ---- Moderation: restrict + audit log ----
+
+    pub async fn set_user_restricted(
+        &self,
+        user_id: i64,
+        restricted: bool,
+    ) -> Result<Option<UserRecord>, CoreError> {
+        sqlx::query("UPDATE users SET restricted = ?2 WHERE id = ?1 AND id != 1")
+            .bind(user_id)
+            .bind(i64::from(restricted))
+            .execute(&self.pool)
+            .await?;
+        self.get_user_by_id(user_id).await
+    }
+
+    async fn insert_audit_log_on_conn(
+        conn: &mut sqlx::SqliteConnection,
+        actor_id: i64,
+        action: &str,
+        target_type: &str,
+        target_id: &str,
+        details: &str,
+    ) -> Result<(), CoreError> {
+        sqlx::query(
+            "INSERT INTO admin_audit_logs (actor_id, action, target_type, target_id, details)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+        )
+        .bind(actor_id)
+        .bind(action)
+        .bind(target_type)
+        .bind(target_id)
+        .bind(details)
+        .execute(&mut *conn)
+        .await?;
+        Ok(())
+    }
+
+    /// Restrict/unrestrict with permission checks and the audit row in one
+    /// transaction. Validation messages are stable for API status mapping.
+    pub async fn set_user_restricted_atomic(
+        &self,
+        actor_id: i64,
+        target_id: i64,
+        restricted: bool,
+        reason: &str,
+    ) -> Result<Option<UserRecord>, CoreError> {
+        use crate::models::is_owner;
+        let mut conn = self.pool.acquire().await?;
+        sqlx::query("BEGIN IMMEDIATE").execute(&mut *conn).await?;
+        let result: Result<Option<UserRecord>, CoreError> = async {
+            if target_id == 1 {
+                return Err(CoreError::Validation(
+                    "cannot restrict BanchoBot".to_string(),
+                ));
+            }
+            if target_id == actor_id {
+                return Err(CoreError::Validation(
+                    "cannot restrict yourself".to_string(),
+                ));
+            }
+            let target = sqlx::query_as::<_, UserRecord>("SELECT * FROM users WHERE id = ?1")
+                .bind(target_id)
+                .fetch_optional(&mut *conn)
+                .await?;
+            let Some(target) = target else {
+                return Ok(None);
+            };
+            if is_owner(target.privileges) {
+                return Err(CoreError::Validation(
+                    "cannot restrict an owner".to_string(),
+                ));
+            }
+            sqlx::query("UPDATE users SET restricted = ?2 WHERE id = ?1 AND id != 1")
+                .bind(target_id)
+                .bind(i64::from(restricted))
+                .execute(&mut *conn)
+                .await?;
+            Self::insert_audit_log_on_conn(
+                &mut conn,
+                actor_id,
+                if restricted {
+                    "restrict_user"
+                } else {
+                    "unrestrict_user"
+                },
+                "user",
+                &target_id.to_string(),
+                &format!(
+                    "restricted {} -> {}{}",
+                    target.restricted,
+                    i64::from(restricted),
+                    if reason.is_empty() {
+                        String::new()
+                    } else {
+                        format!(": {reason}")
+                    }
+                ),
+            )
+            .await?;
+            let updated = sqlx::query_as::<_, UserRecord>("SELECT * FROM users WHERE id = ?1")
+                .bind(target_id)
+                .fetch_optional(&mut *conn)
+                .await?;
+            Ok(updated)
+        }
+        .await;
+        match result {
+            Ok(val) => {
+                sqlx::query("COMMIT").execute(&mut *conn).await?;
+                Ok(val)
+            }
+            Err(e) => {
+                let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+                Err(e)
+            }
+        }
+    }
+
+    pub async fn insert_audit_log(
+        &self,
+        actor_id: i64,
+        action: &str,
+        target_type: &str,
+        target_id: &str,
+        details: &str,
+    ) -> Result<(), CoreError> {
+        sqlx::query(
+            "INSERT INTO admin_audit_logs (actor_id, action, target_type, target_id, details)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+        )
+        .bind(actor_id)
+        .bind(action)
+        .bind(target_type)
+        .bind(target_id)
+        .bind(details)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn list_audit_logs(&self, limit: i64) -> Result<Vec<AdminAuditEntry>, CoreError> {
+        let rows = sqlx::query_as::<_, AdminAuditEntry>(
+            "SELECT a.id, a.actor_id, u.username AS actor_username, a.action,
+                    a.target_type, a.target_id, a.details, a.created_at
+             FROM admin_audit_logs a JOIN users u ON u.id = a.actor_id
+             ORDER BY a.created_at DESC, a.id DESC LIMIT ?1",
+        )
+        .bind(limit.clamp(1, 200))
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows)
+    }
+
+    // ---- Multiplayer match history ----
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn record_match_game(
+        &self,
+        existing_match_id: Option<i64>,
+        room_id: i64,
+        name: &str,
+        mode: i64,
+        team_type: i64,
+        win_condition: i64,
+        beatmap_id: i64,
+        beatmap_md5: &str,
+        beatmap_name: &str,
+        mods: i64,
+        freemods: bool,
+        scores: &[NewMatchScore],
+    ) -> Result<i64, CoreError> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let match_id = match existing_match_id {
+            Some(id) => id,
+            None => sqlx::query(
+                "INSERT INTO multiplayer_matches (room_id, name, mode, team_type, win_condition)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+            )
+            .bind(room_id)
+            .bind(name)
+            .bind(mode)
+            .bind(team_type)
+            .bind(win_condition)
+            .execute(&mut *tx)
+            .await?
+            .last_insert_rowid(),
+        };
+        let game_id = sqlx::query(
+            "INSERT INTO multiplayer_match_games
+                 (match_id, beatmap_id, beatmap_md5, beatmap_name, mode, mods, freemods)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        )
+        .bind(match_id)
+        .bind(beatmap_id)
+        .bind(beatmap_md5)
+        .bind(beatmap_name)
+        .bind(mode)
+        .bind(mods)
+        .bind(i64::from(freemods))
+        .execute(&mut *tx)
+        .await?
+        .last_insert_rowid();
+        for score in scores {
+            sqlx::query(
+                "INSERT INTO multiplayer_match_scores
+                     (game_id, user_id, slot, team, mods, score, max_combo,
+                      count_300, count_100, count_50, count_miss, passed)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            )
+            .bind(game_id)
+            .bind(score.user_id)
+            .bind(score.slot)
+            .bind(score.team)
+            .bind(score.mods)
+            .bind(score.score)
+            .bind(score.max_combo)
+            .bind(score.count_300)
+            .bind(score.count_100)
+            .bind(score.count_50)
+            .bind(score.count_miss)
+            .bind(i64::from(score.passed))
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(match_id)
+    }
+
+    pub async fn end_match_history(&self, match_id: i64) -> Result<(), CoreError> {
+        sqlx::query(
+            "UPDATE multiplayer_matches SET ended_at = datetime('now')
+             WHERE id = ?1 AND ended_at IS NULL",
+        )
+        .bind(match_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn list_match_history(
+        &self,
+        limit: i64,
+        offset: i64,
+    ) -> Result<Vec<MatchHistoryEntry>, CoreError> {
+        let rows = sqlx::query_as::<_, MatchHistoryEntry>(
+            "SELECT m.id, m.room_id, m.name, m.mode, m.team_type, m.win_condition,
+                    (SELECT COUNT(*) FROM multiplayer_match_games g WHERE g.match_id = m.id)
+                        AS game_count,
+                    m.started_at, m.ended_at
+             FROM multiplayer_matches m
+             ORDER BY m.id DESC LIMIT ?1 OFFSET ?2",
+        )
+        .bind(limit.clamp(1, 100))
+        .bind(offset.max(0))
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows)
+    }
+
+    pub async fn get_match_history(
+        &self,
+        match_id: i64,
+    ) -> Result<Option<(MatchHistoryEntry, Vec<MatchGameEntry>, Vec<MatchScoreEntry>)>, CoreError>
+    {
+        let entry = sqlx::query_as::<_, MatchHistoryEntry>(
+            "SELECT m.id, m.room_id, m.name, m.mode, m.team_type, m.win_condition,
+                    (SELECT COUNT(*) FROM multiplayer_match_games g WHERE g.match_id = m.id)
+                        AS game_count,
+                    m.started_at, m.ended_at
+             FROM multiplayer_matches m WHERE m.id = ?1",
+        )
+        .bind(match_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some(entry) = entry else {
+            return Ok(None);
+        };
+        let games = sqlx::query_as::<_, MatchGameEntry>(
+            "SELECT * FROM multiplayer_match_games WHERE match_id = ?1 ORDER BY id ASC",
+        )
+        .bind(match_id)
+        .fetch_all(&self.pool)
+        .await?;
+        let scores = sqlx::query_as::<_, MatchScoreEntry>(
+            "SELECT ms.id, ms.game_id, ms.user_id, u.username, u.country, ms.slot,
+                    ms.team, ms.mods, ms.score, ms.max_combo, ms.count_300,
+                    ms.count_100, ms.count_50, ms.count_miss, ms.passed
+             FROM multiplayer_match_scores ms
+             JOIN multiplayer_match_games g ON g.id = ms.game_id
+             JOIN users u ON u.id = ms.user_id
+             WHERE g.match_id = ?1
+             ORDER BY ms.game_id ASC, ms.score DESC, ms.slot ASC",
+        )
+        .bind(match_id)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(Some((entry, games, scores)))
+    }
+
+    // ---- Background PP recalculation support ----
+
+    /// Scores on one beatmap that may need PP recomputed after ranking:
+    /// (score_id, user_id, mode, mods, max_combo, accuracy, count_miss).
+    #[allow(clippy::type_complexity)]
+    pub async fn scores_for_pp_recalc(
+        &self,
+        beatmap_md5: &str,
+    ) -> Result<Vec<(i64, i64, i64, i64, i64, f64, i64)>, CoreError> {
+        let rows = sqlx::query_as(
+            "SELECT id, user_id, mode, mods, max_combo, accuracy, count_miss
+             FROM scores
+             WHERE beatmap_md5 = ?1 AND status IN (1, 2)
+               AND verification_status IN ('simulated_verified', 'cursor_simulated', 'structural_only')
+             ORDER BY id ASC",
+        )
+        .bind(beatmap_md5)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows)
+    }
+
+    pub async fn update_score_pp(&self, score_id: i64, pp: f64) -> Result<(), CoreError> {
+        sqlx::query("UPDATE scores SET pp = ?2 WHERE id = ?1")
+            .bind(score_id)
+            .bind(pp)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Recompute stats for every player with a score on this beatmap
+    /// (vanilla modes present + RX for mode 0).
+    pub async fn refresh_beatmap_players(&self, beatmap_md5: &str) -> Result<(), CoreError> {
+        let mut conn = self.pool.acquire().await?;
+        sqlx::query("BEGIN IMMEDIATE").execute(&mut *conn).await?;
+        let result = Self::refresh_map_players(&mut conn, beatmap_md5).await;
+        match result {
+            Ok(()) => {
+                sqlx::query("COMMIT").execute(&mut *conn).await?;
+                Ok(())
+            }
+            Err(e) => {
+                let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+                Err(e)
+            }
+        }
+    }
+
+    /// Atomically apply background PP recalculation: re-checks the beatmap
+    /// is still Ranked/Approved inside the write transaction, updates PP,
+    /// re-selects Personal Bests and refreshes affected stats. Returns
+    /// false (writing nothing) if the status changed meanwhile.
+    pub async fn apply_pp_recalc(
+        &self,
+        beatmap_md5: &str,
+        updates: &[(i64, f64)],
+    ) -> Result<bool, CoreError> {
+        let mut conn = self.pool.acquire().await?;
+        sqlx::query("BEGIN IMMEDIATE").execute(&mut *conn).await?;
+        let result: Result<bool, CoreError> = async {
+            let status: Option<i64> =
+                sqlx::query_scalar("SELECT status FROM beatmaps WHERE md5 = ?")
+                    .bind(beatmap_md5)
+                    .fetch_optional(&mut *conn)
+                    .await?;
+            if !matches!(status, Some(2) | Some(3)) {
+                return Ok(false);
+            }
+            for (score_id, pp) in updates {
+                sqlx::query("UPDATE scores SET pp = ?3 WHERE id = ?1 AND beatmap_md5 = ?2")
+                    .bind(score_id)
+                    .bind(beatmap_md5)
+                    .bind(pp)
+                    .execute(&mut *conn)
+                    .await?;
+            }
+            Self::refresh_map_players(&mut conn, beatmap_md5).await?;
+            Ok(true)
+        }
+        .await;
+        match result {
+            Ok(applied) => {
+                sqlx::query("COMMIT").execute(&mut *conn).await?;
+                Ok(applied)
+            }
+            Err(e) => {
+                let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+                Err(e)
+            }
+        }
     }
 }
 
@@ -3237,6 +3730,241 @@ mod tests {
         assert_eq!(db.get_global_rank(user.id, 0).await.unwrap(), None);
         assert_eq!(db.get_global_rank_rx(user.id).await.unwrap(), None);
 
+        db.pool.close().await;
+        let _ = std::fs::remove_file(&tmp_db);
+        let _ = std::fs::remove_file(format!("{}-wal", tmp_db.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", tmp_db.display()));
+    }
+
+    #[tokio::test]
+    async fn pp_recalc_reselects_rx_pb_and_audit_is_atomic() {
+        let tmp_db = std::env::temp_dir().join(format!(
+            "osu_aio_recalc_{}_{}.db",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let db = Database::connect(&format!("sqlite://{}", tmp_db.display()))
+            .await
+            .unwrap();
+        let user = db
+            .create_user("RecalcQA", "recalc@example.com", "password123", "TH", false)
+            .await
+            .unwrap();
+        let admin = db
+            .create_user(
+                "RecalcAdmin",
+                "recalc-admin@example.com",
+                "password123",
+                "TH",
+                false,
+            )
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO beatmaps (id,set_id,md5,title,artist,version,creator,mode,status)
+             VALUES (9101,9100,'recalc-md5','Song','Artist','Insane','Mapper',0,4)",
+        )
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        // RX: A higher score, B higher PP after recalc. Vanilla: raw score wins.
+        // Unverified C must never become PB.
+        for (score, mods, status, verification) in [
+            (900_000_i64, 128_i64, 2_i64, "cursor_simulated"),
+            (800_000, 128, 1, "cursor_simulated"),
+            (950_000, 0, 1, "simulated_verified"),
+            (940_000, 0, 2, "simulated_verified"),
+            (999_999, 128, 1, "unverified"),
+        ] {
+            sqlx::query(
+                "INSERT INTO scores (user_id,beatmap_md5,mode,score,max_combo,count_300,
+                 count_100,count_50,count_miss,mods,grade,accuracy,pp,status,verification_status)
+                 VALUES (?1,'recalc-md5',0,?2,100,100,0,0,0,?3,'X',100,0,?4,?5)",
+            )
+            .bind(user.id)
+            .bind(score)
+            .bind(mods)
+            .bind(status)
+            .bind(verification)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        }
+        db.update_beatmap_status("recalc-md5", 2).await.unwrap();
+        let ids: Vec<(i64, i64)> = sqlx::query_as("SELECT id, score FROM scores ORDER BY id")
+            .fetch_all(&db.pool)
+            .await
+            .unwrap();
+        let updates = vec![
+            (ids[0].0, 150.0),
+            (ids[1].0, 230.0),
+            (ids[2].0, 100.0),
+            (ids[3].0, 300.0),
+        ];
+        assert!(db.apply_pp_recalc("recalc-md5", &updates).await.unwrap());
+        // Idempotent re-apply.
+        assert!(db.apply_pp_recalc("recalc-md5", &updates).await.unwrap());
+        let statuses: Vec<(i64,)> = sqlx::query_as("SELECT status FROM scores ORDER BY id")
+            .fetch_all(&db.pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            statuses,
+            vec![(1,), (2,), (2,), (1,), (1,)],
+            "RX PB by PP, Vanilla PB by score, unverified never promoted"
+        );
+        // Status changed away from ranked: recalc writes nothing.
+        db.update_beatmap_status("recalc-md5", 5).await.unwrap();
+        assert!(!db.apply_pp_recalc("recalc-md5", &updates).await.unwrap());
+
+        // Audit failure rolls back restrict.
+        sqlx::query(
+            "CREATE TRIGGER fail_audit BEFORE INSERT ON admin_audit_logs
+             BEGIN SELECT RAISE(ABORT, 'audit blocked'); END",
+        )
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        assert!(db
+            .set_user_restricted_atomic(admin.id, user.id, true, "qa")
+            .await
+            .is_err());
+        let after = db.get_user_by_id(user.id).await.unwrap().unwrap();
+        assert_eq!(after.restricted, 0, "restrict rolled back with audit");
+        sqlx::query("DROP TRIGGER fail_audit")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        db.set_user_restricted_atomic(admin.id, user.id, true, "qa")
+            .await
+            .unwrap();
+        assert_eq!(
+            db.get_user_by_id(user.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .restricted,
+            1
+        );
+        db.pool.close().await;
+        let _ = std::fs::remove_file(&tmp_db);
+        let _ = std::fs::remove_file(format!("{}-wal", tmp_db.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", tmp_db.display()));
+    }
+
+    #[tokio::test]
+    async fn concurrent_recalc_and_submissions_keep_pb_invariants() {
+        let tmp_db = std::env::temp_dir().join(format!(
+            "osu_aio_conc_{}_{}.db",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let db = Database::connect(&format!("sqlite://{}", tmp_db.display()))
+            .await
+            .unwrap();
+        let mut users = Vec::new();
+        for i in 0..4 {
+            users.push(
+                db.create_user(
+                    &format!("ConcQA{i}"),
+                    &format!("conc{i}@example.com"),
+                    "password123",
+                    "TH",
+                    false,
+                )
+                .await
+                .unwrap(),
+            );
+        }
+        sqlx::query(
+            "INSERT INTO beatmaps (id,set_id,md5,title,artist,version,creator,mode,status)
+             VALUES (9201,9200,'conc-md5','Song','Artist','Insane','Mapper',0,2)",
+        )
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        // Concurrent submissions (Vanilla + RX, several users) racing
+        // repeated PP recalcs of the same map.
+        let mut handles = Vec::new();
+        for (index, user) in users.iter().enumerate() {
+            for round in 0..3 {
+                let db = db.clone();
+                let user_id = user.id;
+                let rx = (index + round) % 2 == 0;
+                handles.push(tokio::spawn(async move {
+                    let input = crate::models::NewScoreInput {
+                        user_id,
+                        beatmap_md5: "conc-md5".to_string(),
+                        mode: 0,
+                        score: 500_000 + (round as i64) * 10_000,
+                        max_combo: 100,
+                        count_300: 100,
+                        count_100: 0,
+                        count_50: 0,
+                        count_miss: 0,
+                        count_katu: 0,
+                        count_geki: 0,
+                        perfect: false,
+                        mods: if rx { 128 } else { 0 },
+                        grade: "X".to_string(),
+                        accuracy: 100.0,
+                        pp: 100.0 + (round as f64) * 50.0,
+                        passed: true,
+                        beatmap_ranked: true,
+                        verification_status: if rx {
+                            "cursor_simulated".to_string()
+                        } else {
+                            "simulated_verified".to_string()
+                        },
+                    };
+                    db.save_score_and_update_stats(&input).await.unwrap();
+                }));
+            }
+        }
+        for _ in 0..3 {
+            let db = db.clone();
+            handles.push(tokio::spawn(async move {
+                let scores = db.scores_for_pp_recalc("conc-md5").await.unwrap();
+                let updates: Vec<(i64, f64)> = scores.iter().map(|s| (s.0, 200.0)).collect();
+                db.apply_pp_recalc("conc-md5", &updates).await.unwrap();
+            }));
+        }
+        for handle in handles {
+            handle.await.unwrap();
+        }
+        // Invariant: at most one eligible PB per user+ruleset on the map.
+        let dupes: Vec<(i64, i64)> = sqlx::query_as(
+            "SELECT user_id, COUNT(*) FROM scores
+             WHERE beatmap_md5='conc-md5' AND status=2
+               AND ((mods & 128) != 0)
+             GROUP BY user_id HAVING COUNT(*) > 1",
+        )
+        .fetch_all(&db.pool)
+        .await
+        .unwrap();
+        assert!(dupes.is_empty(), "duplicate RX PBs: {dupes:?}");
+        let dupes_vanilla: Vec<(i64, i64)> = sqlx::query_as(
+            "SELECT user_id, COUNT(*) FROM scores
+             WHERE beatmap_md5='conc-md5' AND status=2
+               AND ((mods & 128) = 0)
+             GROUP BY user_id HAVING COUNT(*) > 1",
+        )
+        .fetch_all(&db.pool)
+        .await
+        .unwrap();
+        assert!(dupes_vanilla.is_empty(), "duplicate Vanilla PBs");
+        let total: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM scores WHERE beatmap_md5='conc-md5'")
+                .fetch_one(&db.pool)
+                .await
+                .unwrap();
+        assert_eq!(total, 12, "no submission lost");
         db.pool.close().await;
         let _ = std::fs::remove_file(&tmp_db);
         let _ = std::fs::remove_file(format!("{}-wal", tmp_db.display()));

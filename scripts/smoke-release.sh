@@ -205,6 +205,26 @@ STATUS="$(curl -sS -o "$WORK/multiplayer.json" -w '%{http_code}' "http://127.0.0
 jq -e 'type == "array"' "$WORK/multiplayer.json" >/dev/null \
   || fail "multiplayer room list did not return a JSON array"
 
+STATUS="$(curl -sS -o "$WORK/matches.json" -w '%{http_code}' "http://127.0.0.1:$PORT/api/matches")"
+[ "$STATUS" = "200" ] || fail "match history list returned HTTP $STATUS instead of 200"
+jq -e 'type == "array"' "$WORK/matches.json" >/dev/null \
+  || fail "match history list did not return a JSON array"
+
+STATUS="$(curl -sS -o "$WORK/match-not-found.json" -w '%{http_code}' "http://127.0.0.1:$PORT/api/matches/999999")"
+[ "$STATUS" = "404" ] || fail "missing match returned HTTP $STATUS instead of 404"
+jq -e '.error' "$WORK/match-not-found.json" >/dev/null \
+  || fail "missing match did not return a JSON error body"
+
+STATUS="$(curl -sS -o "$WORK/audit-unauthorized.json" -w '%{http_code}' "http://127.0.0.1:$PORT/api/admin/audit")"
+[ "$STATUS" = "401" ] || fail "audit log without a token returned HTTP $STATUS instead of 401"
+jq -e '.error' "$WORK/audit-unauthorized.json" >/dev/null \
+  || fail "unauthorized audit log did not return a JSON error body"
+
+STATUS="$(curl -sS -X PATCH -H 'Content-Type: application/json' -d '{"restricted":true}' -o "$WORK/restrict-unauthorized.json" -w '%{http_code}' "http://127.0.0.1:$PORT/api/admin/users/2/restrict")"
+[ "$STATUS" = "401" ] || fail "restrict without a token returned HTTP $STATUS instead of 401"
+jq -e '.error' "$WORK/restrict-unauthorized.json" >/dev/null \
+  || fail "unauthorized restrict did not return a JSON error body"
+
 STATUS="$(curl -sS -o "$WORK/clans.json" -w '%{http_code}' "http://127.0.0.1:$PORT/api/clans")"
 [ "$STATUS" = "200" ] || fail "clan list returned HTTP $STATUS instead of 200"
 jq -e 'type == "array"' "$WORK/clans.json" >/dev/null \
