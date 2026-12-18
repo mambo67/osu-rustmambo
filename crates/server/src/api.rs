@@ -206,6 +206,7 @@ pub async fn server_stats(State(state): State<AppState>) -> Response {
                 "total_scores": overview.total_scores,
                 "total_beatmaps": overview.total_beatmaps,
                 "registration_enabled": state.config.registration_enabled,
+                "require_invite": state.config.require_invite,
                 "discord_url": discord_url,
                 "announcements": state.config.announcements,
             }))
@@ -834,6 +835,8 @@ pub struct RegisterRequest {
     pub password: String,
     #[serde(default = "default_country")]
     pub country: String,
+    #[serde(default)]
+    pub invite_code: Option<String>,
 }
 
 fn default_country() -> String {
@@ -875,19 +878,37 @@ pub async fn register(
         );
     }
 
+    let invite_code = if state.config.require_invite {
+        let Some(code) = req
+            .invite_code
+            .as_deref()
+            .map(str::trim)
+            .filter(|c| !c.is_empty())
+        else {
+            return json_error(StatusCode::BAD_REQUEST, "invite code required");
+        };
+        match state.db.has_valid_invite(code).await {
+            Ok(true) => Some(code.to_string()),
+            Ok(false) => return json_error(StatusCode::BAD_REQUEST, "invalid invite code"),
+            Err(e) => return internal_error("invite check failed", e),
+        }
+    } else {
+        None
+    };
     let password_hash = match hash_password_blocking(&state, req.password.clone()).await {
         Ok(hash) => hash,
         Err(e) => return internal_error("register hash failed", e),
     };
     match state
         .db
-        .create_user_with_hash(
+        .create_user_with_hash_and_invite(
             &req.username,
             &req.email,
             &password_hash,
             req.password.chars().count(),
             &req.country,
             state.config.auto_owner_first_user,
+            invite_code.as_deref(),
         )
         .await
     {
@@ -2021,4 +2042,180 @@ async fn pp_recalc_inner(state: &AppState, beatmap_md5: &str) -> Result<(), Stri
         return Err("beatmap status changed during recalc".to_string());
     }
     Ok(())
+}
+
+#[derive(serde::Deserialize)]
+pub struct CreateInviteRequest {
+    #[serde(default)]
+    pub max_uses: Option<i64>,
+    #[serde(default)]
+    pub expires_in_hours: Option<i64>,
+}
+
+pub async fn admin_create_invite(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<CreateInviteRequest>,
+) -> Response {
+    let actor = match require_staff(&state, &headers, false).await {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    let max_uses = req.max_uses.unwrap_or(1);
+    let hours = req.expires_in_hours.unwrap_or(168);
+    if !(1..=100).contains(&max_uses) || !(1..=720).contains(&hours) {
+        return json_error(StatusCode::BAD_REQUEST, "invalid invite parameters");
+    }
+    let code = uuid::Uuid::new_v4().to_string();
+    match state
+        .db
+        .create_invite(&code, actor.id, max_uses, hours)
+        .await
+    {
+        Ok(expires_at) => {
+            let _ = state
+                .db
+                .insert_audit_log(actor.id, "create_invite", "invite", &code, "")
+                .await;
+            Json(serde_json::json!({
+                "code": code,
+                "max_uses": max_uses,
+                "expires_at": expires_at,
+            }))
+            .into_response()
+        }
+        Err(e) => internal_error("create invite failed", e),
+    }
+}
+
+pub async fn admin_list_invites(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(r) = require_staff(&state, &headers, false).await {
+        return r;
+    }
+    match state.db.list_invites().await {
+        Ok(rows) => Json(serde_json::json!({"invites": rows.iter().map(|r| serde_json::json!({"code":r.0,"max_uses":r.1,"uses":r.2,"expires_at":r.3,"revoked":r.4!=0,"created_at":r.5})).collect::<Vec<_>>()})).into_response(),
+        Err(e) => internal_error("list invites failed", e),
+    }
+}
+
+pub async fn admin_revoke_invite(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(code): Path<String>,
+) -> Response {
+    let actor = match require_staff(&state, &headers, false).await {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    match state.db.revoke_invite(&code).await {
+        Ok(true) => {
+            let _ = state
+                .db
+                .insert_audit_log(actor.id, "revoke_invite", "invite", &code, "")
+                .await;
+            Json(serde_json::json!({"ok":true})).into_response()
+        }
+        Ok(false) => json_error(StatusCode::NOT_FOUND, "invite not found"),
+        Err(e) => internal_error("revoke invite failed", e),
+    }
+}
+
+pub async fn admin_reset_token(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> Response {
+    let actor = match require_staff(&state, &headers, false).await {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    if id == 1 {
+        return json_error(StatusCode::BAD_REQUEST, "cannot reset bot account");
+    }
+    let target = match state.db.get_user_by_id(id).await {
+        Ok(Some(u)) => u,
+        _ => return json_error(StatusCode::NOT_FOUND, "user not found"),
+    };
+    if !is_owner(actor.privileges) && is_admin_or_owner(target.privileges) {
+        return json_error(StatusCode::FORBIDDEN, "admin cannot reset admin or owner");
+    }
+    let token_id = uuid::Uuid::new_v4().to_string();
+    let secret = uuid::Uuid::new_v4().to_string();
+    let hash = match hash_password_blocking(&state, secret.clone()).await {
+        Ok(h) => h,
+        Err(e) => return internal_error("reset token hash failed", e),
+    };
+    match state
+        .db
+        .create_reset_token(&token_id, &hash, id, actor.id)
+        .await
+    {
+        Ok(expires_at) => {
+            let _ = state
+                .db
+                .insert_audit_log(actor.id, "create_reset_token", "user", &id.to_string(), "")
+                .await;
+            Json(serde_json::json!({"token": format!("{token_id}.{secret}"), "expires_at": expires_at})).into_response()
+        }
+        Err(e) => internal_error("create reset token failed", e),
+    }
+}
+
+#[derive(serde::Deserialize)]
+pub struct ResetPasswordRequest {
+    pub token: String,
+    pub new_password: String,
+}
+
+pub async fn reset_password(
+    State(state): State<AppState>,
+    ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(req): Json<ResetPasswordRequest>,
+) -> Response {
+    let client_key = extract_client_ip(peer_addr.ip(), &headers, &state.config.trusted_proxies);
+    if !state.allow_auth_request(&client_key) {
+        return json_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many authentication attempts, please wait a minute",
+        );
+    }
+    if !(8..=128).contains(&req.new_password.chars().count()) {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "new password must be between 8 and 128 characters",
+        );
+    }
+    let Some((token_id, secret)) = req.token.trim().split_once('.') else {
+        return json_error(StatusCode::BAD_REQUEST, "invalid reset token");
+    };
+    let row = match state.db.get_reset_token(token_id).await {
+        Ok(Some(r)) => r,
+        _ => return json_error(StatusCode::BAD_REQUEST, "invalid reset token"),
+    };
+    if row.3.is_some() {
+        return json_error(StatusCode::BAD_REQUEST, "invalid reset token");
+    }
+    if !verify_password_blocking(&state, secret.to_string(), row.0.clone()).await {
+        return json_error(StatusCode::BAD_REQUEST, "invalid reset token");
+    }
+    let hash = match hash_password_blocking(&state, req.new_password.clone()).await {
+        Ok(h) => h,
+        Err(e) => return internal_error("reset password hash failed", e),
+    };
+    match state
+        .db
+        .consume_reset_token_and_update_password(token_id, row.1, &hash)
+        .await
+    {
+        Ok(true) => {
+            state
+                .web_tokens
+                .retain(|_, session| session.user_id != row.1);
+            state.disconnect_user(row.1 as i32);
+            Json(serde_json::json!({"ok": true})).into_response()
+        }
+        Ok(false) => json_error(StatusCode::BAD_REQUEST, "invalid or expired reset token"),
+        Err(e) => internal_error("reset password failed", e),
+    }
 }

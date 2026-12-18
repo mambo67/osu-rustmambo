@@ -18,7 +18,8 @@ use crate::CoreError;
 
 // Preserve legacy PBs without cached metadata. Known maps require Ranked or Approved
 // for competitive results. Map-local PBs on Qualified/Loved remain visible.
-const LOCAL_PB: &str = "(s.status = 2 AND (s.mods & 549464192) = 0 AND (s.verification_status = 'simulated_verified' OR (s.mode != 0 AND s.verification_status = 'structural_only')))";
+const LOCAL_PB: &str =
+    "(s.status = 2 AND (s.mods & 549464192) = 0 AND s.verification_status = 'simulated_verified')";
 const LOCAL_RX_PB: &str = "(s.mode = 0 AND s.status = 2 AND (s.mods & 128) != 0 AND (s.mods & 549464064) = 0 AND s.verification_status = 'cursor_simulated')";
 
 fn competitive_predicate(local: &str, alias: &str) -> String {
@@ -120,7 +121,7 @@ impl Database {
     }
 
     /// Stats schema version recorded in `server_meta` after a boot rebuild.
-    pub const STATS_SCHEMA_VERSION: &'static str = "5";
+    pub const STATS_SCHEMA_VERSION: &'static str = "6";
 
     /// Rebuilds stats only when `server_meta` does not yet record the
     /// current stats schema version, so restarts are fast. Use
@@ -393,6 +394,29 @@ impl Database {
         country: &str,
         auto_owner_first_user: bool,
     ) -> Result<UserRecord, CoreError> {
+        self.create_user_with_hash_and_invite(
+            username,
+            email,
+            password_hash,
+            password_len,
+            country,
+            auto_owner_first_user,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_user_with_hash_and_invite(
+        &self,
+        username: &str,
+        email: &str,
+        password_hash: &str,
+        password_len: usize,
+        country: &str,
+        auto_owner_first_user: bool,
+        invite_code: Option<&str>,
+    ) -> Result<UserRecord, CoreError> {
         let username = username.trim();
         let email = email.trim();
         if !(2..=15).contains(&username.chars().count()) {
@@ -416,7 +440,7 @@ impl Database {
             "TH".to_string()
         };
 
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
 
         let existing: Option<(i64,)> = sqlx::query_as(
             "SELECT id FROM users WHERE username = ?1 OR safe_name = ?2 OR email = ?3 LIMIT 1",
@@ -429,6 +453,21 @@ impl Database {
 
         if existing.is_some() {
             return Err(CoreError::UserAlreadyExists);
+        }
+
+        if let Some(code) = invite_code {
+            let updated = sqlx::query(
+                "UPDATE invite_codes SET uses = uses + 1
+                 WHERE code = ?1 AND revoked = 0 AND uses < max_uses
+                   AND (expires_at IS NULL OR expires_at > datetime('now'))",
+            )
+            .bind(code)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+            if updated == 0 {
+                return Err(CoreError::Validation("invalid invite code".to_string()));
+            }
         }
 
         let initial_privileges = if auto_owner_first_user {
@@ -1063,7 +1102,7 @@ impl Database {
                       AND s.verification_status = 'cursor_simulated')"
                 } else {
                     "((s.mods & 549464192) = 0 AND (s.verification_status = 'simulated_verified' \
-                      OR (s.mode != 0 AND s.verification_status = 'structural_only')))"
+                      ))"
                 };
                 let order = if rx {
                     "s.pp DESC, s.score DESC, s.id ASC"
@@ -2476,6 +2515,110 @@ impl Database {
         }
     }
 
+    pub async fn create_invite(
+        &self,
+        code: &str,
+        created_by: i64,
+        max_uses: i64,
+        expires_hours: i64,
+    ) -> Result<String, CoreError> {
+        let expires: (String,) = sqlx::query_as("SELECT datetime('now', ?1)")
+            .bind(format!("+{expires_hours} hours"))
+            .fetch_one(&self.pool)
+            .await?;
+        sqlx::query(
+            "INSERT INTO invite_codes (code, created_by, max_uses, expires_at) VALUES (?1,?2,?3,?4)",
+        )
+        .bind(code)
+        .bind(created_by)
+        .bind(max_uses)
+        .bind(&expires.0)
+        .execute(&self.pool)
+        .await?;
+        Ok(expires.0)
+    }
+    pub async fn has_valid_invite(&self, code: &str) -> Result<bool, CoreError> {
+        let row: Option<(i64,)> = sqlx::query_as(
+            "SELECT 1 FROM invite_codes
+             WHERE code = ?1 AND revoked = 0 AND uses < max_uses
+               AND (expires_at IS NULL OR expires_at > datetime('now'))
+             LIMIT 1",
+        )
+        .bind(code)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.is_some())
+    }
+    pub async fn list_invites(
+        &self,
+    ) -> Result<Vec<(String, i64, i64, Option<String>, i64, String)>, CoreError> {
+        Ok(sqlx::query_as("SELECT code, max_uses, uses, expires_at, revoked, created_at FROM invite_codes ORDER BY created_at DESC")
+            .fetch_all(&self.pool).await?)
+    }
+    pub async fn revoke_invite(&self, code: &str) -> Result<bool, CoreError> {
+        Ok(
+            sqlx::query("UPDATE invite_codes SET revoked=1 WHERE code=?1")
+                .bind(code)
+                .execute(&self.pool)
+                .await?
+                .rows_affected()
+                > 0,
+        )
+    }
+    pub async fn create_reset_token(
+        &self,
+        token_id: &str,
+        token_hash: &str,
+        user_id: i64,
+        created_by: i64,
+    ) -> Result<String, CoreError> {
+        sqlx::query("UPDATE password_reset_tokens SET used_at=datetime('now') WHERE user_id=?1 AND used_at IS NULL").bind(user_id).execute(&self.pool).await?;
+        let expires: (String,) = sqlx::query_as("SELECT datetime('now','+1 hour')")
+            .fetch_one(&self.pool)
+            .await?;
+        sqlx::query("INSERT INTO password_reset_tokens (token_id, token_hash, user_id, created_by, expires_at) VALUES (?1,?2,?3,?4,?5)")
+            .bind(token_id).bind(token_hash).bind(user_id).bind(created_by).bind(&expires.0).execute(&self.pool).await?;
+        Ok(expires.0)
+    }
+    pub async fn get_reset_token(
+        &self,
+        token_id: &str,
+    ) -> Result<Option<(String, i64, String, Option<String>)>, CoreError> {
+        Ok(sqlx::query_as("SELECT token_hash, user_id, expires_at, used_at FROM password_reset_tokens WHERE token_id=?1")
+            .bind(token_id).fetch_optional(&self.pool).await?)
+    }
+    pub async fn consume_reset_token_and_update_password(
+        &self,
+        token_id: &str,
+        user_id: i64,
+        new_password_hash: &str,
+    ) -> Result<bool, CoreError> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let token_rows = sqlx::query(
+            "UPDATE password_reset_tokens SET used_at = datetime('now')
+             WHERE token_id = ?1 AND user_id = ?2 AND used_at IS NULL AND expires_at > datetime('now')",
+        )
+        .bind(token_id)
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        if token_rows == 0 {
+            return Ok(false);
+        }
+        let user_rows = sqlx::query("UPDATE users SET password_hash = ?1 WHERE id = ?2")
+            .bind(new_password_hash)
+            .bind(user_id)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+        if user_rows == 0 {
+            return Ok(false);
+        }
+        tx.commit().await?;
+        Ok(true)
+    }
+
     pub async fn insert_audit_log(
         &self,
         actor_id: i64,
@@ -2902,7 +3045,7 @@ mod tests {
         assert!(!is_score_ranking_eligible(0, 2, 128, "cursor_simulated"));
         assert!(!is_score_ranking_eligible(0, 2, 128, "simulated_verified"));
         assert!(!is_score_ranking_eligible(0, 1, 0, "simulated_verified"));
-        assert!(is_score_ranking_eligible(1, 2, 0, "structural_only"));
+        assert!(!is_score_ranking_eligible(1, 2, 0, "structural_only"));
         assert!(!is_score_ranking_eligible(1, 2, 0, "unverified"));
 
         let tmp_db = std::env::temp_dir().join(format!(
@@ -3653,23 +3796,24 @@ mod tests {
             .get_user_recent_scores_for_ruleset(user.id, 1, false, 20)
             .await
             .unwrap();
-        assert!(eligible(&taiko_recent, clean_md5));
+        assert!(!eligible(&taiko_recent, clean_md5));
         assert!(!eligible(&taiko_recent, relax_md5));
         let taiko_top = db.get_user_top_scores(user.id, 1, 20).await.unwrap();
-        assert!(taiko_top.iter().any(|s| s.beatmap_md5 == clean_md5));
+        assert!(!taiko_top.iter().any(|s| s.beatmap_md5 == clean_md5));
         assert!(!taiko_top.iter().any(|s| s.beatmap_md5 == relax_md5));
-        assert_eq!(
-            db.get_beatmap_scores(clean_md5, 1, 10).await.unwrap().len(),
-            1
-        );
+        assert!(db
+            .get_beatmap_scores(clean_md5, 1, 10)
+            .await
+            .unwrap()
+            .is_empty());
         assert!(db
             .get_beatmap_scores(relax_md5, 1, 10)
             .await
             .unwrap()
             .is_empty());
         let taiko_stats = db.get_user_stats(user.id, 1).await.unwrap().unwrap();
-        assert_eq!(taiko_stats.ranked_score, 100_000);
-        assert_eq!(db.get_global_rank(user.id, 1).await.unwrap(), Some(1));
+        assert_eq!(taiko_stats.ranked_score, 0);
+        assert_eq!(db.get_global_rank(user.id, 1).await.unwrap(), None);
 
         // Catch (mode 2): unverified (no replay) never counts.
         let catch_recent = db

@@ -31,6 +31,7 @@ import type {
   AuditLogEntry,
   AuthUser,
   BeatmapRow,
+  InviteCodeRow,
   LeaderboardRow,
   OnlinePlayer,
   RecentScoreActivity,
@@ -164,8 +165,17 @@ export default function App() {
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [country, setCountry] = useState("TH");
+  const [inviteCode, setInviteCode] = useState("");
+  const [showResetForm, setShowResetForm] = useState(false);
+  const [resetToken, setResetToken] = useState("");
+  const [resetNewPassword, setResetNewPassword] = useState("");
   const [authBusy, setAuthBusy] = useState(false);
   const [statusMsg, setStatusMsg] = useState<{ ok: boolean; text: string } | null>(null);
+  const [invites, setInvites] = useState<InviteCodeRow[]>([]);
+  const [issuedResetToken, setIssuedResetToken] = useState<{
+    username: string;
+    token: string;
+  } | null>(null);
 
   const [adminUsers, setAdminUsers] = useState<AuthUser[]>([]);
   const [auditLog, setAuditLog] = useState<AuditLogEntry[]>([]);
@@ -363,6 +373,13 @@ export default function App() {
         }
         const audit = await fetchAuditLog(activeToken);
         if (audit.ok) setAuditLog(audit.data);
+        const invRes = await fetch("/api/admin/invites", {
+          headers: { Authorization: `Bearer ${activeToken}` },
+        });
+        if (invRes.ok) {
+          const body = await readResponseJson<{ invites?: InviteCodeRow[] }>(invRes);
+          if (Array.isArray(body?.invites)) setInvites(body.invites);
+        }
       } catch {
         // Ignore transient staff panel error
       }
@@ -474,7 +491,7 @@ export default function App() {
       const endpoint = authTab === "register" ? "/api/auth/register" : "/api/auth/login";
       const payload =
         authTab === "register"
-          ? { username, email, password, country }
+          ? { username, email, password, country, invite_code: inviteCode || undefined }
           : { username, password };
 
       const res = await fetch(endpoint, {
@@ -587,6 +604,94 @@ export default function App() {
         tone: "error",
         text: "Network error while updating role. Please try again.",
       });
+    } finally {
+      setAdminBusy(null);
+    }
+  }
+
+  async function handleCreateInvite() {
+    if (adminBusy !== null) return;
+    setAdminBusy("role");
+    try {
+      const res = await fetch("/api/admin/invites", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({}),
+      });
+      if (isExpiredSessionStatus(res.status)) {
+        clearSession("Your session expired. Please log in again.");
+        return;
+      }
+      if (!res.ok) {
+        setAdminStatus({ tone: "error", text: "Failed to create invite code" });
+        return;
+      }
+      const data = await readResponseJson<{ code?: string }>(res);
+      setAdminStatus({
+        tone: "success",
+        text: data?.code ? `Created invite: ${data.code}` : "Invite created",
+      });
+      await loadStaffData(token);
+    } catch {
+      setAdminStatus({ tone: "error", text: "Network error while creating invite." });
+    } finally {
+      setAdminBusy(null);
+    }
+  }
+
+  async function handleRevokeInvite(code: string) {
+    if (adminBusy !== null) return;
+    setAdminBusy("role");
+    try {
+      const res = await fetch(`/api/admin/invites/${encodeURIComponent(code)}`, {
+        method: "DELETE",
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (isExpiredSessionStatus(res.status)) {
+        clearSession("Your session expired. Please log in again.");
+        return;
+      }
+      setAdminStatus(
+        res.ok
+          ? { tone: "success", text: `Revoked invite ${code}` }
+          : { tone: "error", text: "Failed to revoke invite code" },
+      );
+      await loadStaffData(token);
+    } catch {
+      setAdminStatus({ tone: "error", text: "Network error while revoking invite." });
+    } finally {
+      setAdminBusy(null);
+    }
+  }
+
+  async function handleIssueResetToken(userId: number, username: string) {
+    if (adminBusy !== null) return;
+    setAdminBusy("role");
+    try {
+      const res = await fetch(`/api/admin/users/${userId}/reset-token`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (isExpiredSessionStatus(res.status)) {
+        clearSession("Your session expired. Please log in again.");
+        return;
+      }
+      const data = await readResponseJson<{ token?: string; error?: string }>(res);
+      if (!res.ok || !data?.token) {
+        setAdminStatus({
+          tone: "error",
+          text: data?.error ?? "Failed to issue reset token",
+        });
+        return;
+      }
+      setIssuedResetToken({ username, token: data.token });
+      setAdminStatus({ tone: "success", text: `Issued reset token for ${username}` });
+      await loadStaffData(token);
+    } catch {
+      setAdminStatus({ tone: "error", text: "Network error while issuing reset token." });
     } finally {
       setAdminBusy(null);
     }
@@ -1040,9 +1145,8 @@ export default function App() {
                     Full replay simulation applies to <code>osu!standard</code> only (
                     <code>simulated_verified</code>), while Relax uses <code>cursor_simulated</code>{" "}
                     on the RX board. Verification in this mode currently checks LZMA/.osr structure
-                    (<code>structural_only</code>): clean plays on Ranked/Approved maps may count
-                    toward this Beta leaderboard, but they should not be treated as fully
-                    anti-cheat verified.
+                    (<code>structural_only</code>): plays are saved in history as unranked and do
+                    not count toward competitive leaderboards until frame simulation is added.
                   </div>
                 )}
 
@@ -1260,6 +1364,12 @@ export default function App() {
               onRoleChange={handleRoleChange}
               onBeatmapStatusChange={handleBeatmapStatusChange}
               onSyncAllBeatmaps={handleSyncAllBeatmaps}
+              invites={invites}
+              issuedResetToken={issuedResetToken}
+              onCreateInvite={handleCreateInvite}
+              onRevokeInvite={handleRevokeInvite}
+              onIssueResetToken={handleIssueResetToken}
+              onDismissResetToken={() => setIssuedResetToken(null)}
             />
           )}
         </main>
@@ -1319,6 +1429,14 @@ export default function App() {
                   onChange={(e) => setPassword(e.target.value)}
                   required
                 />
+                {authTab === "register" && stats?.require_invite && (
+                  <input
+                    placeholder="Invite Code"
+                    value={inviteCode}
+                    onChange={(e) => setInviteCode(e.target.value)}
+                    required
+                  />
+                )}
                 {authTab === "register" && (
                   <input
                     placeholder="Country (e.g. TH)"
@@ -1338,6 +1456,63 @@ export default function App() {
                   <div className={`msg ${statusMsg.ok ? "ok" : "err"}`}>{statusMsg.text}</div>
                 )}
               </form>
+              {authTab === "login" && (
+                <div style={{ marginTop: 10 }}>
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={() => setShowResetForm((v) => !v)}
+                  >
+                    {showResetForm ? "Hide password reset" : "Reset password with token"}
+                  </button>
+                  {showResetForm && (
+                    <form
+                      className="form"
+                      style={{ marginTop: 8 }}
+                      onSubmit={async (e) => {
+                        e.preventDefault();
+                        const res = await fetch("/api/auth/reset-password", {
+                          method: "POST",
+                          headers: { "Content-Type": "application/json" },
+                          body: JSON.stringify({
+                            token: resetToken,
+                            new_password: resetNewPassword,
+                          }),
+                        });
+                        const data = await readResponseJson<{ error?: string }>(res);
+                        if (res.ok) {
+                          setResetToken("");
+                          setResetNewPassword("");
+                          setShowResetForm(false);
+                          setStatusMsg({ ok: true, text: "Password reset. Please log in." });
+                        } else {
+                          setStatusMsg({
+                            ok: false,
+                            text: data?.error ?? "Reset failed.",
+                          });
+                        }
+                      }}
+                    >
+                      <input
+                        placeholder="Reset token"
+                        value={resetToken}
+                        onChange={(e) => setResetToken(e.target.value)}
+                        required
+                      />
+                      <input
+                        type="password"
+                        placeholder="New password (8–128 chars)"
+                        value={resetNewPassword}
+                        onChange={(e) => setResetNewPassword(e.target.value)}
+                        required
+                      />
+                      <button className="btn" type="submit">
+                        Apply new password
+                      </button>
+                    </form>
+                  )}
+                </div>
+              )}
             </section>
           )}
 

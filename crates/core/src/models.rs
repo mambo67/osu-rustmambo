@@ -52,10 +52,10 @@ pub fn is_relax_mod(mods: i64) -> bool {
 /// - Personal best status must be ranked (`status == 2`)
 /// - Unranked mods (`UNRANKED_MODS_MASK`) are never ranking-eligible
 /// - `osu!standard` (`mode == 0`) requires full `.osu` replay simulation (`"simulated_verified"`)
-/// - Other modes (`Taiko`/`Catch`/`Mania`) allow `"simulated_verified"` or `"structural_only"`
+/// - Subsidiary modes are unranked: `"structural_only"` is never ranking-eligible
 /// - Legacy `"unverified"` and Relax `"cursor_simulated"` scores are NEVER ranking-eligible
 pub fn is_score_ranking_eligible(
-    mode: i64,
+    _mode: i64,
     status: i64,
     mods: i64,
     verification_status: &str,
@@ -65,7 +65,7 @@ pub fn is_score_ranking_eligible(
     }
     match verification_status {
         "simulated_verified" => true,
-        "structural_only" => mode != 0,
+        "structural_only" => false,
         _ => false,
     }
 }
@@ -764,8 +764,8 @@ mod tests {
             // Current Beta policy: a clean structural_only play in a
             // subsidiary mode (Taiko/Catch/Mania) remains eligible.
             assert!(
-                is_score_ranking_eligible(mode, 2, 0, "structural_only"),
-                "mode={mode} clean structural_only must stay Beta-eligible"
+                !is_score_ranking_eligible(mode, 2, 0, "structural_only"),
+                "mode={mode} structural_only must be unranked"
             );
             // No replay at all (`unverified`) or a non-structural tier that is
             // not a full simulation for Vanilla must never count.
