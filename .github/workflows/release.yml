@@ -341,7 +341,7 @@ jobs:
           fetch-depth: 0
 
       - name: Download release bundle
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: release-bundle
           path: dist-release
@@ -453,7 +453,7 @@ jobs:
           }
 
       - name: Download verified release bundle
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: release-bundle
           path: dist-release
