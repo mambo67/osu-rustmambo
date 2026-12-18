@@ -2777,6 +2777,24 @@ async fn community_social_features() {
         .unwrap();
     let second_token = second_login["token"].as_str().unwrap().to_string();
 
+    let old_cho_res = client
+        .post(format!("{}/", env.base_url))
+        .header("user-agent", "osu!")
+        .body(format!(
+            "AliceQA\n{}\nb20250101|420|0|deadbeef|\n",
+            md5_hex(b"password123")
+        ))
+        .send()
+        .await
+        .unwrap();
+    let old_cho_token = old_cho_res
+        .headers()
+        .get("cho-token")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .to_string();
+    assert!(!old_cho_token.is_empty() && old_cho_token != "no");
+
     let wrong = client
         .post(format!("{base}/users/me/password"))
         .bearer_auth(&alice_token)
@@ -2787,6 +2805,21 @@ async fn community_social_features() {
         .await
         .unwrap();
     assert_eq!(wrong.status(), 401);
+    let still_alive_cho = client
+        .post(format!("{}/", env.base_url))
+        .header("user-agent", "osu!")
+        .header("osu-token", &old_cho_token)
+        .body("")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        still_alive_cho
+            .headers()
+            .get("cho-token")
+            .and_then(|v| v.to_str().ok()),
+        Some(old_cho_token.as_str())
+    );
     let short = client
         .post(format!("{base}/users/me/password"))
         .bearer_auth(&alice_token)
@@ -2806,6 +2839,21 @@ async fn community_social_features() {
         .await
         .unwrap();
     assert_eq!(changed["ok"], true);
+    let kicked_cho = client
+        .post(format!("{}/", env.base_url))
+        .header("user-agent", "osu!")
+        .header("osu-token", &old_cho_token)
+        .body("")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        kicked_cho
+            .headers()
+            .get("cho-token")
+            .and_then(|v| v.to_str().ok()),
+        Some("no")
+    );
     // Other session revoked, current session still works.
     let revoked = client
         .get(format!("{base}/auth/me"))

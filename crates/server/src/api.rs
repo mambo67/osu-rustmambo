@@ -7,7 +7,7 @@ use axum::{
     response::{IntoResponse, Response},
     Json,
 };
-use osu_aio_core::auth::{hash_plaintext_password_async, verify_plaintext_password_async};
+use osu_aio_core::auth::{hash_plaintext_password, verify_plaintext_password};
 use osu_aio_core::{
     encode_osr_file, is_admin_or_owner, is_owner, privileges_for_role, role_from_privileges,
     CoreError, UserRecord, UserScoreEntry,
@@ -37,6 +37,32 @@ fn serialize_public_user(user: &UserRecord) -> serde_json::Value {
         "bio": user.bio,
         "created_at": user.created_at,
     })
+}
+
+/// Logs the real error server-side and returns a generic 500 body so
+/// internal details never leak to clients.
+fn internal_error(context: &str, err: impl std::fmt::Display) -> Response {
+    tracing::error!(error = %err, "{context}");
+    json_error(StatusCode::INTERNAL_SERVER_ERROR, "internal server error")
+}
+
+async fn hash_password_blocking(state: &AppState, plaintext: String) -> Result<String, String> {
+    let _cpu = state.cpu_semaphore.clone().acquire_owned().await.ok();
+    tokio::task::spawn_blocking(move || hash_plaintext_password(&plaintext))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())
+}
+
+async fn verify_password_blocking(
+    state: &AppState,
+    plaintext: String,
+    stored_hash: String,
+) -> bool {
+    let _cpu = state.cpu_semaphore.clone().acquire_owned().await.ok();
+    tokio::task::spawn_blocking(move || verify_plaintext_password(&plaintext, &stored_hash))
+        .await
+        .unwrap_or(false)
 }
 
 /// Private user projection for authenticated self/staff responses only.
@@ -185,7 +211,7 @@ pub async fn server_stats(State(state): State<AppState>) -> Response {
             }))
             .into_response()
         }
-        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        Err(e) => internal_error("request failed", e),
     }
 }
 
@@ -270,7 +296,7 @@ pub async fn recent_scores(
                 .collect();
             Json(enriched).into_response()
         }
-        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        Err(e) => internal_error("request failed", e),
     }
 }
 
@@ -285,7 +311,7 @@ pub async fn download_replay(State(state): State<AppState>, Path(score_id): Path
     let meta = match state.db.get_score_for_replay_download(score_id).await {
         Ok(Some(m)) => m,
         Ok(None) => return json_error(StatusCode::NOT_FOUND, "score not found"),
-        Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        Err(e) => return internal_error("request failed", e),
     };
 
     let replay_path = PathBuf::from(&state.config.data_dir)
@@ -394,7 +420,7 @@ pub async fn leaderboard(
                 .collect();
             Json(enriched).into_response()
         }
-        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        Err(e) => internal_error("request failed", e),
     }
 }
 
@@ -416,7 +442,7 @@ pub async fn get_user(
     let user = match state.db.get_user_by_id(id).await {
         Ok(Some(u)) if u.id != 1 => u,
         Ok(_) => return json_error(StatusCode::NOT_FOUND, "user not found"),
-        Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        Err(e) => return internal_error("request failed", e),
     };
     // Restricted profiles are hidden from the public; only the account
     // owner or Admin/Owner (authenticated) may view them.
@@ -586,7 +612,7 @@ pub async fn update_my_profile(
             .into_response()
         }
         Ok(None) => json_error(StatusCode::NOT_FOUND, "user not found"),
-        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        Err(e) => internal_error("request failed", e),
     }
 }
 
@@ -615,9 +641,12 @@ pub async fn change_my_password(
         Ok(u) => u,
         Err(err_res) => return err_res,
     };
-    let _cpu = state.cpu_semaphore.clone().acquire_owned().await.ok();
-    if !verify_plaintext_password_async(req.current_password.clone(), me.password_hash.clone())
-        .await
+    if !verify_password_blocking(
+        &state,
+        req.current_password.clone(),
+        me.password_hash.clone(),
+    )
+    .await
     {
         return json_error(StatusCode::UNAUTHORIZED, "current password is incorrect");
     }
@@ -628,9 +657,9 @@ pub async fn change_my_password(
             "new password must be between 8 and 128 characters",
         );
     }
-    let password_hash = match hash_plaintext_password_async(req.new_password.clone()).await {
+    let password_hash = match hash_password_blocking(&state, req.new_password.clone()).await {
         Ok(hash) => hash,
-        Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        Err(e) => return internal_error("request failed", e),
     };
     match state
         .db
@@ -642,10 +671,11 @@ pub async fn change_my_password(
             state.web_tokens.retain(|token, session| {
                 session.user_id != me.id || Some(token) == current_token.as_ref()
             });
+            state.disconnect_user(me.id as i32);
             Json(serde_json::json!({ "ok": true })).into_response()
         }
         Ok(false) => json_error(StatusCode::NOT_FOUND, "user not found"),
-        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        Err(e) => internal_error("request failed", e),
     }
 }
 
@@ -657,7 +687,7 @@ pub async fn score_detail(State(state): State<AppState>, Path(id): Path<i64>) ->
     let detail = match state.db.get_score_detail(id).await {
         Ok(Some(d)) => d,
         Ok(None) => return json_error(StatusCode::NOT_FOUND, "score not found"),
-        Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        Err(e) => return internal_error("request failed", e),
     };
     let rx = detail.mode == 0 && (detail.mods & 128) != 0;
     let map_ok = detail
@@ -736,7 +766,7 @@ pub async fn my_friends(State(state): State<AppState>, headers: HeaderMap) -> Re
                 .collect::<Vec<_>>(),
         )
         .into_response(),
-        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        Err(e) => internal_error("request failed", e),
     }
 }
 
@@ -762,7 +792,7 @@ pub async fn add_friend(
     match state.db.get_user_by_id(id).await {
         Ok(Some(_)) => {}
         Ok(None) => return json_error(StatusCode::NOT_FOUND, "user not found"),
-        Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        Err(e) => return internal_error("request failed", e),
     }
     match state.db.add_friend(me.id, id).await {
         Ok(mutual) => {
@@ -770,7 +800,7 @@ pub async fn add_friend(
             Json(serde_json::json!({ "ok": true, "friend": true, "mutual": mutual }))
                 .into_response()
         }
-        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        Err(e) => internal_error("request failed", e),
     }
 }
 
@@ -793,7 +823,7 @@ pub async fn remove_friend(
             Json(serde_json::json!({ "ok": true, "friend": false, "mutual": false }))
                 .into_response()
         }
-        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        Err(e) => internal_error("request failed", e),
     }
 }
 
@@ -829,13 +859,33 @@ pub async fn register(
         return json_error(StatusCode::FORBIDDEN, "registration is currently disabled");
     }
 
-    let _cpu = state.cpu_semaphore.clone().acquire_owned().await.ok();
+    if !(2..=15).contains(&req.username.trim().chars().count()) {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "username must be between 2 and 15 characters",
+        );
+    }
+    if !osu_aio_core::db::is_valid_email(req.email.trim()) {
+        return json_error(StatusCode::BAD_REQUEST, "invalid email address");
+    }
+    if !(8..=128).contains(&req.password.chars().count()) {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "password must be between 8 and 128 characters",
+        );
+    }
+
+    let password_hash = match hash_password_blocking(&state, req.password.clone()).await {
+        Ok(hash) => hash,
+        Err(e) => return internal_error("register hash failed", e),
+    };
     match state
         .db
-        .create_user(
+        .create_user_with_hash(
             &req.username,
             &req.email,
-            &req.password,
+            &password_hash,
+            req.password.chars().count(),
             &req.country,
             state.config.auto_owner_first_user,
         )
@@ -857,7 +907,7 @@ pub async fn register(
             json_error(StatusCode::CONFLICT, "username or email already exists")
         }
         Err(CoreError::Validation(msg)) => json_error(StatusCode::BAD_REQUEST, msg),
-        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        Err(e) => internal_error("request failed", e),
     }
 }
 
@@ -882,12 +932,7 @@ pub async fn login(
         );
     }
 
-    let _cpu = state.cpu_semaphore.clone().acquire_owned().await.ok();
-    match state
-        .db
-        .authenticate_web(&req.username, &req.password)
-        .await
-    {
+    match state.authenticate_web(&req.username, &req.password).await {
         Ok(user) => {
             let token = state.create_web_session(user.id);
             let stats = state.db.get_user_stats(user.id, 0).await.ok().flatten();
@@ -901,7 +946,7 @@ pub async fn login(
         Err(CoreError::InvalidCredentials) => {
             json_error(StatusCode::UNAUTHORIZED, "invalid username or password")
         }
-        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        Err(e) => internal_error("request failed", e),
     }
 }
 
@@ -932,7 +977,7 @@ pub struct BeatmapSyncQuery {
 pub async fn list_beatmaps(State(state): State<AppState>) -> Response {
     match state.db.list_beatmaps(100).await {
         Ok(rows) => Json(rows).into_response(),
-        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        Err(e) => internal_error("request failed", e),
     }
 }
 
@@ -1058,7 +1103,7 @@ pub async fn sync_beatmaps(
 
     let existing = match state.db.list_beatmaps(500).await {
         Ok(rows) => rows,
-        Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        Err(e) => return internal_error("request failed", e),
     };
 
     let mut synced = 0usize;
@@ -1085,7 +1130,7 @@ pub async fn admin_list_users(State(state): State<AppState>, headers: HeaderMap)
             let list: Vec<serde_json::Value> = users.iter().map(serialize_private_user).collect();
             Json(list).into_response()
         }
-        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        Err(e) => internal_error("request failed", e),
     }
 }
 
@@ -1132,7 +1177,7 @@ pub async fn admin_update_user_role(
         }
         Ok(None) => json_error(StatusCode::NOT_FOUND, "user not found"),
         Err(CoreError::Validation(msg)) => json_error(StatusCode::BAD_REQUEST, msg),
-        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        Err(e) => internal_error("request failed", e),
     }
 }
 
@@ -1176,7 +1221,7 @@ pub async fn admin_update_beatmap_status(
             Json(serde_json::json!({ "beatmap": bm })).into_response()
         }
         Ok(None) => json_error(StatusCode::NOT_FOUND, "beatmap not found"),
-        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        Err(e) => internal_error("request failed", e),
     }
 }
 
@@ -1530,7 +1575,7 @@ fn serialize_clan(c: &osu_aio_core::ClanSummary) -> serde_json::Value {
 pub async fn list_clans(State(state): State<AppState>) -> Response {
     match state.db.list_clans().await {
         Ok(rows) => Json(rows.iter().map(serialize_clan).collect::<Vec<_>>()).into_response(),
-        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        Err(e) => internal_error("request failed", e),
     }
 }
 
@@ -1539,7 +1584,7 @@ pub async fn get_clan(State(state): State<AppState>, Path(id): Path<i64>) -> Res
     let clan = match state.db.get_clan(id).await {
         Ok(Some(c)) => c,
         Ok(None) => return json_error(StatusCode::NOT_FOUND, "clan not found"),
-        Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        Err(e) => return internal_error("request failed", e),
     };
     let members: Vec<serde_json::Value> = state
         .db
@@ -1610,7 +1655,7 @@ pub async fn create_clan(
             StatusCode::CONFLICT,
             "clan name/tag already taken or you already belong to a clan",
         ),
-        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        Err(e) => internal_error("request failed", e),
     }
 }
 
@@ -1630,7 +1675,7 @@ pub async fn join_clan(
         Err(CoreError::Validation(msg)) if msg == "conflict" => {
             json_error(StatusCode::CONFLICT, "you already belong to a clan")
         }
-        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        Err(e) => internal_error("request failed", e),
     }
 }
 
@@ -1645,7 +1690,7 @@ pub async fn leave_clan(State(state): State<AppState>, headers: HeaderMap) -> Re
             Json(serde_json::json!({ "ok": true, "clan_id": clan_id })).into_response()
         }
         Ok(None) => json_error(StatusCode::BAD_REQUEST, "you do not belong to a clan"),
-        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        Err(e) => internal_error("request failed", e),
     }
 }
 
@@ -1666,7 +1711,7 @@ pub async fn delete_clan(
             StatusCode::FORBIDDEN,
             "only the clan owner can disband the clan",
         ),
-        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        Err(e) => internal_error("request failed", e),
     }
 }
 
@@ -1755,7 +1800,7 @@ pub async fn list_matches(
         .await
     {
         Ok(rows) => Json(rows).into_response(),
-        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        Err(e) => internal_error("request failed", e),
     }
 }
 
@@ -1814,7 +1859,7 @@ pub async fn get_match(State(state): State<AppState>, Path(id): Path<i64>) -> Re
             .into_response()
         }
         Ok(None) => json_error(StatusCode::NOT_FOUND, "match not found"),
-        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        Err(e) => internal_error("request failed", e),
     }
 }
 
@@ -1887,7 +1932,7 @@ pub async fn admin_restrict_user(
             },
             msg,
         ),
-        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        Err(e) => internal_error("request failed", e),
     }
 }
 
@@ -1907,7 +1952,7 @@ pub async fn admin_audit_log(
     }
     match state.db.list_audit_logs(q.limit.unwrap_or(50)).await {
         Ok(rows) => Json(rows).into_response(),
-        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        Err(e) => internal_error("request failed", e),
     }
 }
 
