@@ -140,6 +140,7 @@ async fn handle_login(
             .map(|s| s.pp.round().clamp(0.0, u16::MAX as f64) as u16)
             .unwrap_or(0),
     );
+    session.restricted = user.restricted != 0;
 
     let mut writer = PacketWriter::new();
     writer.write_user_id(user_id);
@@ -254,6 +255,15 @@ async fn handle_packets(state: AppState, token: &str, body: &[u8]) -> Response {
             }
             ClientPacket::SendPublicMessage { channel, content } => {
                 debug!(%username, %channel, %content, "public chat message");
+                let is_restricted = state.sessions.get(token).is_some_and(|s| s.restricted);
+                if is_restricted {
+                    let mut w = PacketWriter::new();
+                    w.write_notification(
+                        "Your account is restricted: public chat is disabled. You can still PM BanchoBot.",
+                    );
+                    state.enqueue_for_user(user_id, &w.finish());
+                    continue;
+                }
                 let mut w = PacketWriter::new();
                 w.write_send_message(&username, &content, &channel, user_id);
                 let bytes = w.finish();
@@ -266,7 +276,7 @@ async fn handle_packets(state: AppState, token: &str, body: &[u8]) -> Response {
                             }
                         }
                         if content.trim().starts_with("!mp") {
-                            handle_mp_command(&state, token, user_id, &content);
+                            handle_mp_command(&state, token, user_id, &content).await;
                         }
                     }
                 } else if channel == "#spectator" {
@@ -317,9 +327,25 @@ async fn handle_packets(state: AppState, token: &str, body: &[u8]) -> Response {
             }
             ClientPacket::LobbyJoin => state.mp_lobby_join(user_id),
             ClientPacket::LobbyPart => state.mp_lobby_part(user_id),
-            ClientPacket::MatchCreate(data) => state.mp_create(user_id, *data),
+            ClientPacket::MatchCreate(data) => {
+                if state.sessions.get(token).is_some_and(|s| s.restricted) {
+                    let mut w = PacketWriter::new();
+                    w.write_match_join_fail();
+                    w.write_notification("Restricted accounts cannot create multiplayer rooms.");
+                    state.enqueue_for_user(user_id, &w.finish());
+                } else {
+                    state.mp_create(user_id, *data);
+                }
+            }
             ClientPacket::MatchJoin { match_id, password } => {
-                state.mp_join(user_id, match_id, &password)
+                if state.sessions.get(token).is_some_and(|s| s.restricted) {
+                    let mut w = PacketWriter::new();
+                    w.write_match_join_fail();
+                    w.write_notification("Restricted accounts cannot join multiplayer rooms.");
+                    state.enqueue_for_user(user_id, &w.finish());
+                } else {
+                    state.mp_join(user_id, match_id, &password);
+                }
             }
             ClientPacket::MatchPart => state.mp_leave(user_id),
             ClientPacket::MatchChangeSlot(slot) => state.mp_change_slot(user_id, slot),
@@ -502,11 +528,24 @@ async fn handle_chat_command(
                 match new_status {
                     Some(st) => {
                         let _ = crate::beatmap_cache::ensure_beatmap(state, &current_md5).await;
-                        match state.db.update_beatmap_status(&current_md5, st).await {
-                            Ok(Some(bm)) => format!(
-                                "Updated {} - {} [{}] status to {status_arg} ({st}).",
-                                bm.artist, bm.title, bm.version
-                            ),
+                        match state
+                            .db
+                            .update_beatmap_status_with_audit(
+                                &current_md5,
+                                st,
+                                Some(user_id as i64),
+                            )
+                            .await
+                        {
+                            Ok(Some(bm)) => {
+                                if matches!(st, 2 | 3) {
+                                    crate::api::spawn_pp_recalc(state.clone(), current_md5.clone());
+                                }
+                                format!(
+                                    "Updated {} - {} [{}] status to {status_arg} ({st}).",
+                                    bm.artist, bm.title, bm.version
+                                )
+                            }
                             _ => "Beatmap must be cached first before changing status.".to_string(),
                         }
                     }
@@ -1004,11 +1043,24 @@ fn bancho_error_response(code: i32, message: &str) -> Response {
     bancho_ok_response("no", writer.finish())
 }
 
-/// `!mp` commands inside `#multiplayer` (settings / abort / host).
-fn handle_mp_command(state: &AppState, token: &str, user_id: i32, content: &str) {
+/// `!mp` referee commands inside `#multiplayer`.
+async fn handle_mp_command(state: &AppState, token: &str, user_id: i32, content: &str) {
     let mut parts = content.split_whitespace();
     let _ = parts.next(); // !mp
-    let reply = match parts.next().unwrap_or("").to_ascii_lowercase().as_str() {
+    let cmd = parts.next().unwrap_or("").to_ascii_lowercase();
+    let args: Vec<String> = parts.map(str::to_string).collect();
+    let privileges = state
+        .sessions
+        .get(token)
+        .map(|s| s.privileges as i64)
+        .unwrap_or(0);
+    let is_admin = is_admin_or_owner(privileges);
+    let denied = "Host or admin only (and not while a game is in progress).".to_string();
+    let reply = match cmd.as_str() {
+        "help" => Some(
+            "Commands: !mp settings | !mp map <beatmap_id> | !mp mods <mods|freemod> | !mp freemod <on|off> | !mp kick <username> | !mp start [seconds] | !mp timer <seconds> | !mp aborttimer | !mp abort | !mp host <username> | !mp hostrotate <on|off>"
+                .to_string(),
+        ),
         "settings" => state.mp_settings_text(user_id),
         "abort" => Some(if state.mp_abort(user_id) {
             "Match aborted.".to_string()
@@ -1016,16 +1068,9 @@ fn handle_mp_command(state: &AppState, token: &str, user_id: i32, content: &str)
             "Only the host can abort an in-progress match.".to_string()
         }),
         "host" => {
-            let target = parts.collect::<Vec<_>>().join(" ");
-            let privileges = state
-                .sessions
-                .get(token)
-                .map(|s| s.privileges as i64)
-                .unwrap_or(0);
+            let target = args.join(" ");
             Some(
-                if !target.is_empty()
-                    && state.mp_host_by_name(user_id, is_admin_or_owner(privileges), &target)
-                {
+                if !target.is_empty() && state.mp_host_by_name(user_id, is_admin, &target) {
                     format!("Host transferred to {target}.")
                 } else {
                     "Usage: !mp host <username> (host/admin only, player must be in the room)"
@@ -1033,7 +1078,119 @@ fn handle_mp_command(state: &AppState, token: &str, user_id: i32, content: &str)
                 },
             )
         }
-        _ => Some("Commands: !mp settings | !mp abort | !mp host <username>".to_string()),
+        "map" => {
+            let beatmap_id = args.first().and_then(|a| a.parse::<i64>().ok());
+            match beatmap_id {
+                Some(id) => match crate::beatmap_cache::ensure_beatmap_by_id(state, id).await {
+                    Some((bm, _)) => {
+                        let name = format!("{} - {} [{}]", bm.artist, bm.title, bm.version);
+                        if state.mp_set_map(
+                            user_id,
+                            is_admin,
+                            bm.id,
+                            name.clone(),
+                            bm.md5,
+                            bm.mode,
+                        ) {
+                            Some(format!("Beatmap changed to {name}."))
+                        } else {
+                            Some(denied)
+                        }
+                    }
+                    None => Some(format!("Beatmap {id} not found.")),
+                },
+                None => Some("Usage: !mp map <beatmap_id>".to_string()),
+            }
+        }
+        "mods" => {
+            let arg = args.first().map(|a| a.to_ascii_lowercase());
+            match arg.as_deref() {
+                Some("freemod") => Some(if state.mp_set_mods_cmd(user_id, is_admin, None) {
+                    "Freemods enabled.".to_string()
+                } else {
+                    denied
+                }),
+                Some(mods_str) => {
+                    let mods = parse_mods_str(mods_str);
+                    Some(if state.mp_set_mods_cmd(user_id, is_admin, Some(mods)) {
+                        format!("Mods set to {}.", format_mods(mods))
+                    } else {
+                        denied
+                    })
+                }
+                None => Some("Usage: !mp mods <mods|freemod> (e.g. !mp mods HDHR)".to_string()),
+            }
+        }
+        "freemod" => match args.first().map(|a| a.to_ascii_lowercase()).as_deref() {
+            Some("on") => Some(if state.mp_set_freemod(user_id, is_admin, true) {
+                "Freemods on.".to_string()
+            } else {
+                denied
+            }),
+            Some("off") => Some(if state.mp_set_freemod(user_id, is_admin, false) {
+                "Freemods off.".to_string()
+            } else {
+                denied
+            }),
+            _ => Some("Usage: !mp freemod <on|off>".to_string()),
+        },
+        "kick" => {
+            let target = args.join(" ");
+            match state.mp_kick_by_name(user_id, is_admin, &target) {
+                Some(name) => Some(format!("{name} was kicked from the room.")),
+                None => Some("Usage: !mp kick <username> (host/admin only)".to_string()),
+            }
+        }
+        "start" => {
+            let seconds = args.first().and_then(|a| a.parse::<u64>().ok());
+            match seconds {
+                None => Some(if state.mp_start_referee(user_id, is_admin) {
+                    "Match started.".to_string()
+                } else {
+                    denied
+                }),
+                Some(secs) if (1..=120).contains(&secs) => {
+                    Some(if state.mp_timer(user_id, is_admin, secs, true) {
+                        format!("Match will start in {secs} second(s). !mp aborttimer to cancel.")
+                    } else {
+                        denied
+                    })
+                }
+                Some(_) => Some("Usage: !mp start [1-120 seconds]".to_string()),
+            }
+        }
+        "timer" => {
+            let seconds = args.first().and_then(|a| a.parse::<u64>().ok());
+            match seconds {
+                Some(secs) if (1..=300).contains(&secs) => {
+                    Some(if state.mp_timer(user_id, is_admin, secs, false) {
+                        format!("Timer set for {secs} second(s).")
+                    } else {
+                        denied
+                    })
+                }
+                _ => Some("Usage: !mp timer <1-300 seconds>".to_string()),
+            }
+        }
+        "aborttimer" => Some(if state.mp_abort_timer(user_id, is_admin) {
+            "Timer aborted.".to_string()
+        } else {
+            denied
+        }),
+        "hostrotate" => match args.first().map(|a| a.to_ascii_lowercase()).as_deref() {
+            Some("on") => Some(if state.mp_set_hostrotate(user_id, is_admin, true) {
+                "Auto-host rotate on.".to_string()
+            } else {
+                denied
+            }),
+            Some("off") => Some(if state.mp_set_hostrotate(user_id, is_admin, false) {
+                "Auto-host rotate off.".to_string()
+            } else {
+                denied
+            }),
+            _ => Some("Usage: !mp hostrotate <on|off>".to_string()),
+        },
+        _ => Some("Unknown command. Try !mp help.".to_string()),
     };
     if let (Some(text), Some(members)) = (reply, state.mp_members(user_id)) {
         let mut w = PacketWriter::new();

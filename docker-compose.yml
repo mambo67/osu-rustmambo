@@ -1,0 +1,22 @@
+services:
+  osu-rustmambo:
+    build: .
+    # Host side binds localhost by default; set OSU_BIND=0.0.0.0 and/or
+    # OSU_PORT to expose differently. Inside the container the server
+    # binds 0.0.0.0 via OSU_HOST (see Dockerfile).
+    ports:
+      - "${OSU_BIND:-127.0.0.1}:${OSU_PORT:-8080}:8080"
+    environment:
+      OSU_DOMAIN: "${OSU_DOMAIN:-localhost}"
+    volumes:
+      # Named volume inherits the image's non-root ownership, avoiding
+      # bind-mount permission problems. Database, replays, avatars and
+      # banners persist across container restarts/recreation.
+      - osu-data:/app/data
+      # Optional: uncomment after `cp config.example.toml config.toml`.
+      # - ./config.toml:/app/config.toml:ro
+    stop_grace_period: 45s
+    restart: unless-stopped
+
+volumes:
+  osu-data:

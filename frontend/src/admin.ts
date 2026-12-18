@@ -1,6 +1,6 @@
 import type { AdminStatus } from "./types";
 
-export type AdminOperation = "role" | "beatmap" | "sync";
+export type AdminOperation = "role" | "beatmap" | "sync" | "restrict";
 
 export function adminStatusMessageClass(status: AdminStatus): string {
   switch (status.tone) {
@@ -39,6 +39,8 @@ export function adminBusyLabel(operation: AdminOperation | null): string {
       return "Updating beatmap status…";
     case "sync":
       return "Syncing beatmaps with Bancho…";
+    case "restrict":
+      return "Updating restriction…";
     default:
       return "";
   }

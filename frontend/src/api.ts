@@ -311,9 +311,14 @@ export function dashboardViewFromResults(
 export async function fetchUserProfile(
   userId: number,
   mode: number,
-  options: ApiRequestOptions & { rx?: boolean } = {},
+  options: ApiRequestOptions & { rx?: boolean; token?: string } = {},
 ): Promise<UserProfile> {
-  const { rx = false, ...requestOptions } = options;
+  const { rx = false, token, ...requestOptions } = options;
+  if (token) {
+    const headers = new Headers(requestOptions.init?.headers);
+    headers.set("Authorization", `Bearer ${token}`);
+    requestOptions.init = { ...requestOptions.init, headers };
+  }
   const rxParam = rx && mode === 0 ? "&rx=1" : "";
   const result = await fetchApiJson<UserProfile>(
     `/api/users/${userId}?mode=${mode}${rxParam}`,
@@ -484,4 +489,38 @@ export function deleteClan(token: string, clanId: number, fetcher?: Fetcher) {
 
 export function fetchMultiplayerRooms(fetcher?: Fetcher) {
   return fetchApiJson<import("./types").MultiplayerRoom[]>("/api/multiplayer", { fetcher });
+}
+
+export function fetchMatches(fetcher?: Fetcher) {
+  return fetchApiJson<import("./types").MatchHistoryEntry[]>("/api/matches?limit=20", {
+    fetcher,
+  });
+}
+
+export function fetchMatch(matchId: number, fetcher?: Fetcher) {
+  return fetchApiJson<import("./types").MatchHistoryDetail>(`/api/matches/${matchId}`, {
+    fetcher,
+  });
+}
+
+export function fetchAuditLog(token: string, fetcher?: Fetcher) {
+  return fetchApiJson<import("./types").AuditLogEntry[]>("/api/admin/audit?limit=50", {
+    fetcher,
+    init: authJsonInit(token, "GET"),
+  });
+}
+
+export function restrictUser(
+  token: string,
+  userId: number,
+  restricted: boolean,
+  fetcher?: Fetcher,
+) {
+  return fetchApiJson<{ user: import("./types").AuthUser }>(
+    `/api/admin/users/${userId}/restrict`,
+    {
+      fetcher,
+      init: authJsonInit(token, "PATCH", { restricted }),
+    },
+  );
 }

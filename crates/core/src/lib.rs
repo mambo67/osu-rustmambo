@@ -14,9 +14,10 @@ pub use db::{Database, StandingsScope};
 pub use medals::{evaluate_medals, medal_by_id, MedalEntry, MedalScoreInput, MEDAL_CATALOG};
 pub use models::{
     is_admin_or_owner, is_owner, is_relax_mod, is_score_ranking_eligible,
-    is_score_rx_ranking_eligible, privileges_for_role, role_from_privileges, BeatmapDifficulty,
-    BeatmapRecord, BeatmapScoreEntry, BeatmapSearchRow, ChannelRecord, ClanMemberEntry,
-    ClanSummary, FriendEntry, GradeCounts, LeaderboardEntry, NewScoreInput, RankHistoryPoint,
+    is_score_rx_ranking_eligible, privileges_for_role, role_from_privileges, AdminAuditEntry,
+    BeatmapDifficulty, BeatmapRecord, BeatmapScoreEntry, BeatmapSearchRow, ChannelRecord,
+    ClanMemberEntry, ClanSummary, FriendEntry, GradeCounts, LeaderboardEntry, MatchGameEntry,
+    MatchHistoryEntry, MatchScoreEntry, NewMatchScore, NewScoreInput, RankHistoryPoint,
     RecentScoreActivity, ReplayScoreMetadata, ScoreDetail, ScoreSubmissionOutcome,
     ServerOverviewStats, UserRecord, UserScoreEntry, UserStatsRecord, MOD_RELAX, PRIV_ADMIN,
     PRIV_BAT, PRIV_DEVELOPER, PRIV_FULL_OWNER, PRIV_MOD, PRIV_OWNER, PRIV_PLAYER, PRIV_SUPPORTER,

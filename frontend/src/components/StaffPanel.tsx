@@ -2,6 +2,7 @@ import { adminStatusMessageClass } from "../admin";
 import type {
   AdminBusy,
   AdminStatus,
+  AuditLogEntry,
   AuthUser,
   BeatmapRow,
   RoleName,
@@ -20,7 +21,10 @@ const BEATMAP_STATUSES = [
 
 interface StaffPanelProps {
   isOwner: boolean;
+  currentUserId: number | null;
   adminUsers: AuthUser[];
+  auditLog: AuditLogEntry[];
+  onRestrictChange: (userId: number, restricted: boolean) => void;
   beatmaps: BeatmapRow[];
   adminStatus: AdminStatus | null;
   adminBusy: AdminBusy;
@@ -31,7 +35,10 @@ interface StaffPanelProps {
 
 export function StaffPanel({
   isOwner,
+  currentUserId,
   adminUsers,
+  auditLog,
+  onRestrictChange,
   beatmaps,
   adminStatus,
   adminBusy,
@@ -80,6 +87,7 @@ export function StaffPanel({
               <th>ID</th>
               <th>Username</th>
               <th>Role</th>
+              <th>Restriction</th>
             </tr>
           </thead>
           <tbody>
@@ -89,6 +97,9 @@ export function StaffPanel({
                 <td>
                   <CountryChip code={u.country} /> {u.username}
                   <RoleBadge role={u.role} />
+                  {u.restricted && (
+                    <span className="mp-team mp-team-red">Restricted</span>
+                  )}
                 </td>
                 <td>
                   {isOwner ? (
@@ -106,6 +117,20 @@ export function StaffPanel({
                     </select>
                   ) : (
                     u.role.toUpperCase()
+                  )}
+                </td>
+                <td>
+                  {u.role !== "owner" && u.id !== currentUserId ? (
+                    <button
+                      type="button"
+                      className="btn"
+                      disabled={busy}
+                      onClick={() => onRestrictChange(u.id, !u.restricted)}
+                    >
+                      {u.restricted ? "Unrestrict" : "Restrict"}
+                    </button>
+                  ) : (
+                    <span className="muted">—</span>
                   )}
                 </td>
               </tr>
@@ -150,6 +175,38 @@ export function StaffPanel({
                       ))}
                     </select>
                   </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+
+      <h3 style={{ margin: "18px 0 8px", fontSize: 15 }}>Audit Log</h3>
+      {auditLog.length === 0 ? (
+        <div className="empty-state">No admin actions recorded yet.</div>
+      ) : (
+        <div className="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>When</th>
+                <th>Actor</th>
+                <th>Action</th>
+                <th>Target</th>
+                <th>Details</th>
+              </tr>
+            </thead>
+            <tbody>
+              {auditLog.map((entry) => (
+                <tr key={entry.id}>
+                  <td>{entry.created_at}</td>
+                  <td>{entry.actor_username}</td>
+                  <td>{entry.action}</td>
+                  <td>
+                    {entry.target_type} {entry.target_id}
+                  </td>
+                  <td>{entry.details}</td>
                 </tr>
               ))}
             </tbody>
