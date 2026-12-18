@@ -65,19 +65,24 @@ async fn handle_login(
 
     let client_ip =
         crate::api::extract_client_ip(peer_addr.ip(), headers, &state.config.trusted_proxies);
-    if state.failed_auth_limited(&client_ip, &payload.username) {
-        return bancho_error_response(-1, "Too many failed login attempts. Please wait a minute.");
-    }
     let user = match state
-        .authenticate_bancho(&payload.username, &payload.password_md5)
+        .authenticate_bancho(&client_ip, &payload.username, &payload.password_md5)
         .await
     {
         Ok(u) => u,
-        Err(CoreError::InvalidCredentials) => {
-            state.record_failed_auth(&client_ip, &payload.username);
-            return bancho_error_response(-1, "Invalid username or password");
+        Err(crate::state::BanchoAuthError::RateLimited) => {
+            return bancho_error_response(
+                -1,
+                "Too many failed login attempts. Please wait a minute.",
+            )
         }
-        Err(e) => {
+        Err(crate::state::BanchoAuthError::Busy) => {
+            return bancho_error_response(-5, "Server is busy, please try again shortly.")
+        }
+        Err(crate::state::BanchoAuthError::InvalidCredentials) => {
+            return bancho_error_response(-1, "Invalid username or password")
+        }
+        Err(crate::state::BanchoAuthError::Core(e)) => {
             warn!("database error during Bancho login: {e}");
             return bancho_error_response(-5, "Internal server error");
         }

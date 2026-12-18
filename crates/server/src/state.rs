@@ -11,6 +11,13 @@ use osu_aio_core::{Database, ServerConfig};
 use serde::Serialize;
 use tokio::sync::Mutex;
 
+pub enum BanchoAuthError {
+    RateLimited,
+    Busy,
+    InvalidCredentials,
+    Core(osu_aio_core::CoreError),
+}
+
 /// Public summary of an online player exposed to the Web API.
 #[derive(Debug, Clone, Serialize)]
 pub struct OnlinePlayerSummary {
@@ -266,7 +273,7 @@ impl AppState {
             matches: Arc::new(DashMap::new()),
             user_match: Arc::new(DashMap::new()),
             next_match_id: Arc::new(AtomicI32::new(1)),
-            cpu_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
+            cpu_semaphore: Arc::new(tokio::sync::Semaphore::new(8)),
             failed_auth_ip_limits: Arc::new(DashMap::new()),
             failed_auth_user_limits: Arc::new(DashMap::new()),
             mp_rate_limits: Arc::new(DashMap::new()),
@@ -569,23 +576,39 @@ impl AppState {
 
     pub async fn authenticate_bancho(
         &self,
+        client_ip: &str,
         username: &str,
         password_md5: &str,
-    ) -> Result<osu_aio_core::models::UserRecord, osu_aio_core::CoreError> {
-        let user = self
-            .db
-            .get_user_by_name(username)
-            .await?
-            .ok_or(osu_aio_core::CoreError::InvalidCredentials)?;
+    ) -> Result<osu_aio_core::models::UserRecord, BanchoAuthError> {
+        if self.failed_auth_limited(client_ip, username) {
+            return Err(BanchoAuthError::RateLimited);
+        }
+        let user = match self.db.get_user_by_name(username).await {
+            Ok(Some(u)) => u,
+            Ok(None) => {
+                self.record_failed_auth(client_ip, username);
+                return Err(BanchoAuthError::InvalidCredentials);
+            }
+            Err(e) => return Err(BanchoAuthError::Core(e)),
+        };
+        let _cpu = match tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            self.cpu_semaphore.clone().acquire_owned(),
+        )
+        .await
+        {
+            Ok(Ok(p)) => p,
+            _ => return Err(BanchoAuthError::Busy),
+        };
         let md5 = password_md5.to_string();
         let hash = user.password_hash.clone();
-        let _cpu = self.cpu_semaphore.clone().acquire_owned().await.ok();
         let ok =
             tokio::task::spawn_blocking(move || osu_aio_core::auth::verify_osu_md5(&md5, &hash))
                 .await
                 .unwrap_or(false);
         if user.id == 1 || !ok {
-            return Err(osu_aio_core::CoreError::InvalidCredentials);
+            self.record_failed_auth(client_ip, username);
+            return Err(BanchoAuthError::InvalidCredentials);
         }
         Ok(user)
     }
@@ -661,7 +684,7 @@ impl AppState {
         Self::window_count(&self.failed_auth_ip_limits, client_ip, window) >= 15
             || Self::window_count(
                 &self.failed_auth_user_limits,
-                &username.trim().to_lowercase(),
+                &format!("{client_ip}|{}", username.trim().to_lowercase()),
                 window,
             ) >= 10
     }
@@ -673,7 +696,7 @@ impl AppState {
             .or_default()
             .push_back(now);
         self.failed_auth_user_limits
-            .entry(username.trim().to_lowercase())
+            .entry(format!("{client_ip}|{}", username.trim().to_lowercase()))
             .or_default()
             .push_back(now);
     }
@@ -897,7 +920,8 @@ mod tests {
         for _ in 0..10 {
             state.record_failed_auth("1.2.3.4", "SomeUser");
         }
-        assert!(state.failed_auth_limited("9.9.9.9", "someuser"));
+        assert!(state.failed_auth_limited("1.2.3.4", "someuser"));
+        assert!(!state.failed_auth_limited("9.9.9.9", "someuser"));
         assert!(!state.failed_auth_limited("1.2.3.4", "other"));
         for _ in 0..5 {
             state.record_failed_auth("1.2.3.4", "another");

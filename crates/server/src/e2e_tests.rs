@@ -1105,14 +1105,24 @@ async fn stress_concurrent_login_score_submit_and_owner_role_updates() {
                 0,
                 Some(&lzma),
             );
-            let res = c
-                .post(url)
-                .header("content-type", ct)
-                .body(body)
-                .send()
-                .await
-                .unwrap();
-            (res.status(), res.text().await.unwrap())
+            // Busy (503) is retryable, as a real client would.
+            let mut attempt = 0;
+            loop {
+                let res = c
+                    .post(&url)
+                    .header("content-type", &ct)
+                    .body(body.clone())
+                    .send()
+                    .await
+                    .unwrap();
+                let status = res.status();
+                let text = res.text().await.unwrap();
+                if status != reqwest::StatusCode::SERVICE_UNAVAILABLE || attempt >= 20 {
+                    break (status, text);
+                }
+                attempt += 1;
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            }
         }));
     }
     for t in submit_tasks {
@@ -4497,10 +4507,60 @@ async fn security_headers_present_on_web_and_api() {
             "fonts.gstatic.com",
             "assets.ppy.sh",
             "b.ppy.sh",
+            "style-src-elem",
+            "style-src-attr 'unsafe-inline'",
         ] {
             assert!(csp.contains(needed), "CSP missing {needed}: {csp}");
         }
+        assert!(!csp.contains("style-src 'self' 'unsafe-inline'"));
     }
+    let res = client
+        .request(
+            reqwest::Method::OPTIONS,
+            format!("{}/api/health", env.base_url),
+        )
+        .header("Origin", "https://example.com")
+        .header("Access-Control-Request-Method", "GET")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        res.headers()
+            .get("x-content-type-options")
+            .and_then(|v| v.to_str().ok()),
+        Some("nosniff")
+    );
+    assert!(res.headers().get("content-security-policy").is_some());
+}
+
+#[tokio::test]
+async fn web_endpoints_rate_limit_failed_auth_per_ip() {
+    let env = spawn_test_server("webauthlimit").await;
+    let client = reqwest::Client::new();
+    let mut last = 0;
+    for _ in 0..11 {
+        let res = client
+            .get(format!(
+                "{}/web/osu-getfriends.php?u=NoSuchUser&h=deadbeef",
+                env.base_url
+            ))
+            .header("cf-connecting-ip", "198.51.100.77")
+            .send()
+            .await
+            .unwrap();
+        last = res.status().as_u16();
+    }
+    assert_eq!(last, 429);
+    let res = client
+        .get(format!(
+            "{}/web/osu-osz2-getscores.php?c=abc&us=NoSuchUser&ha=deadbeef",
+            env.base_url
+        ))
+        .header("cf-connecting-ip", "198.51.100.78")
+        .send()
+        .await
+        .unwrap();
+    assert_ne!(res.status().as_u16(), 429);
 }
 
 #[tokio::test]

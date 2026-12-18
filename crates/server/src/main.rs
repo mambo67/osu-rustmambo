@@ -210,7 +210,7 @@ async fn security_headers(
         ));
     h.entry(header::CONTENT_SECURITY_POLICY)
         .or_insert(HeaderValue::from_static(
-            "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data: https://assets.ppy.sh; media-src 'self' https://b.ppy.sh; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'",
+            "default-src 'self'; script-src 'self'; style-src-elem 'self' https://fonts.googleapis.com; style-src-attr 'unsafe-inline'; font-src 'self' https://fonts.gstatic.com; img-src 'self' data: https://assets.ppy.sh; media-src 'self' https://b.ppy.sh; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'",
         ));
     res
 }
@@ -307,8 +307,8 @@ fn build_router(state: AppState) -> Router {
         .route("/a/{id}", get(assets::serve_avatar))
         .route("/b/{id}", get(assets::serve_banner))
         .fallback(assets::serve_spa)
-        .layer(axum::middleware::from_fn(security_headers))
         .layer(cors)
+        .layer(axum::middleware::from_fn(security_headers))
         .layer(TraceLayer::new_for_http())
         .with_state(state)
 }

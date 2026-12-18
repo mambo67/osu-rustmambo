@@ -2584,7 +2584,7 @@ impl Database {
         &self,
         token_id: &str,
     ) -> Result<Option<(String, i64, String, Option<String>)>, CoreError> {
-        Ok(sqlx::query_as("SELECT token_hash, user_id, expires_at, used_at FROM password_reset_tokens WHERE token_id=?1")
+        Ok(sqlx::query_as("SELECT token_hash, user_id, expires_at, used_at FROM password_reset_tokens WHERE token_id=?1 AND expires_at > datetime('now')")
             .bind(token_id).fetch_optional(&self.pool).await?)
     }
     pub async fn consume_reset_token_and_update_password(
