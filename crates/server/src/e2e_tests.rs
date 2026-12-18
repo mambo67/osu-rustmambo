@@ -4461,3 +4461,333 @@ async fn admin_restrict_audit_match_history_and_pp_recalc() {
         "audit: {audit}"
     );
 }
+
+#[tokio::test]
+async fn security_headers_present_on_web_and_api() {
+    let env = spawn_test_server("sec_headers").await;
+    let client = reqwest::Client::new();
+    for path in ["/", "/api/health"] {
+        let res = client
+            .get(format!("{}{}", env.base_url, path))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 200, "{path}");
+        let h = res.headers();
+        assert_eq!(
+            h.get("x-content-type-options")
+                .and_then(|v| v.to_str().ok()),
+            Some("nosniff")
+        );
+        assert_eq!(
+            h.get("x-frame-options").and_then(|v| v.to_str().ok()),
+            Some("DENY")
+        );
+        assert_eq!(
+            h.get("referrer-policy").and_then(|v| v.to_str().ok()),
+            Some("strict-origin-when-cross-origin")
+        );
+        assert!(h.get("permissions-policy").is_some());
+        let csp = h
+            .get("content-security-policy")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default();
+        for needed in [
+            "fonts.googleapis.com",
+            "fonts.gstatic.com",
+            "assets.ppy.sh",
+            "b.ppy.sh",
+        ] {
+            assert!(csp.contains(needed), "CSP missing {needed}: {csp}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn invites_and_password_reset_lifecycle() {
+    let env = spawn_test_server("invites_reset").await;
+    let client = reqwest::Client::new();
+
+    let stats: Value = client
+        .get(format!("{}/api/stats", env.base_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(stats["require_invite"], false);
+
+    let owner = env
+        .db
+        .create_user(
+            "InvOwner",
+            "invowner@example.org",
+            "password123",
+            "TH",
+            false,
+        )
+        .await
+        .unwrap();
+    env.db
+        .update_user_privileges(owner.id, PRIV_FULL_OWNER)
+        .await
+        .unwrap();
+    let target = env
+        .db
+        .create_user(
+            "ResetTarget",
+            "reset@example.org",
+            "password123",
+            "TH",
+            false,
+        )
+        .await
+        .unwrap();
+
+    let owner_tok = client
+        .post(format!("{}/api/auth/login", env.base_url))
+        .json(&serde_json::json!({"username": "InvOwner", "password": "password123"}))
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap()["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let target_tok = client
+        .post(format!("{}/api/auth/login", env.base_url))
+        .json(&serde_json::json!({"username": "ResetTarget", "password": "password123"}))
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap()["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Non-staff player cannot create invites or issue reset tokens.
+    let forbid_inv = client
+        .post(format!("{}/api/admin/invites", env.base_url))
+        .bearer_auth(&target_tok)
+        .json(&serde_json::json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(forbid_inv.status(), 403);
+    let forbid_rst = client
+        .post(format!(
+            "{}/api/admin/users/{}/reset-token",
+            env.base_url, owner.id
+        ))
+        .bearer_auth(&target_tok)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(forbid_rst.status(), 403);
+
+    // Create, list, revoke invite; test atomic invite consumption.
+    let inv: Value = client
+        .post(format!("{}/api/admin/invites", env.base_url))
+        .bearer_auth(&owner_tok)
+        .json(&serde_json::json!({"max_uses": 1, "expires_in_hours": 24}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let code1 = inv["code"].as_str().unwrap().to_string();
+    assert!(inv["expires_at"].as_str().is_some());
+
+    let listed: Value = client
+        .get(format!("{}/api/admin/invites", env.base_url))
+        .bearer_auth(&owner_tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(listed["invites"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r["code"] == code1));
+
+    let rev = client
+        .delete(format!("{}/api/admin/invites/{}", env.base_url, code1))
+        .bearer_auth(&owner_tok)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rev.status(), 200);
+
+    let hash = osu_aio_core::auth::hash_plaintext_password("password123").unwrap();
+    assert!(env
+        .db
+        .create_user_with_hash_and_invite(
+            "RevokedUser",
+            "revoked@example.org",
+            &hash,
+            11,
+            "TH",
+            false,
+            Some(&code1),
+        )
+        .await
+        .is_err());
+
+    let code2 = client
+        .post(format!("{}/api/admin/invites", env.base_url))
+        .bearer_auth(&owner_tok)
+        .json(&serde_json::json!({"max_uses": 1}))
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap()["code"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Duplicate user failure must NOT consume the 1-use invite.
+    assert!(env
+        .db
+        .create_user_with_hash_and_invite(
+            "ResetTarget",
+            "dup@example.org",
+            &hash,
+            11,
+            "TH",
+            false,
+            Some(&code2),
+        )
+        .await
+        .is_err());
+    assert!(env.db.has_valid_invite(&code2).await.unwrap());
+    assert!(env
+        .db
+        .create_user_with_hash_and_invite(
+            "InvitedFriend",
+            "friend@example.org",
+            &hash,
+            11,
+            "TH",
+            false,
+            Some(&code2),
+        )
+        .await
+        .is_ok());
+    assert!(!env.db.has_valid_invite(&code2).await.unwrap());
+
+    // Cannot reset BanchoBot (id=1).
+    let bot_rst = client
+        .post(format!("{}/api/admin/users/1/reset-token", env.base_url))
+        .bearer_auth(&owner_tok)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bot_rst.status(), 400);
+
+    // Log ResetTarget into Bancho before resetting password.
+    let cho_login = client
+        .post(format!("{}/", env.base_url))
+        .header("user-agent", "osu!")
+        .body(format!(
+            "ResetTarget\n{}\nb20250101|420|0|deadbeef|\n",
+            md5_hex(b"password123")
+        ))
+        .send()
+        .await
+        .unwrap();
+    let old_cho = cho_login
+        .headers()
+        .get("cho-token")
+        .and_then(|v| v.to_str().ok())
+        .unwrap()
+        .to_string();
+    assert!(!old_cho.is_empty() && old_cho != "no");
+
+    let rst: Value = client
+        .post(format!(
+            "{}/api/admin/users/{}/reset-token",
+            env.base_url, target.id
+        ))
+        .bearer_auth(&owner_tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let reset_token = rst["token"].as_str().unwrap().to_string();
+
+    // Wrong secret rejected without burning token.
+    let bad_secret = format!(
+        "{}.00000000-0000-0000-0000-000000000000",
+        reset_token.split('.').next().unwrap()
+    );
+    let wrong_res = client
+        .post(format!("{}/api/auth/reset-password", env.base_url))
+        .json(&serde_json::json!({"token": bad_secret, "new_password": "newpassword789"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(wrong_res.status(), 400);
+
+    // Valid token resets password, revokes web + Bancho sessions, and is single-use.
+    let ok_res = client
+        .post(format!("{}/api/auth/reset-password", env.base_url))
+        .json(&serde_json::json!({"token": reset_token, "new_password": "newpassword789"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_res.status(), 200);
+
+    let reuse_res = client
+        .post(format!("{}/api/auth/reset-password", env.base_url))
+        .json(&serde_json::json!({"token": reset_token, "new_password": "otherpassword789"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reuse_res.status(), 400);
+
+    let old_web = client
+        .get(format!("{}/api/auth/me", env.base_url))
+        .bearer_auth(&target_tok)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(old_web.status(), 401);
+
+    let kicked_cho = client
+        .post(format!("{}/", env.base_url))
+        .header("user-agent", "osu!")
+        .header("osu-token", &old_cho)
+        .body("")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        kicked_cho
+            .headers()
+            .get("cho-token")
+            .and_then(|v| v.to_str().ok()),
+        Some("no")
+    );
+
+    let new_login = client
+        .post(format!("{}/api/auth/login", env.base_url))
+        .json(&serde_json::json!({"username": "ResetTarget", "password": "newpassword789"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(new_login.status(), 200);
+}

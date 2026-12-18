@@ -30,7 +30,7 @@ osu!RustMambo/
 
 ## Prerequisites
 
-- **Rust toolchain** (`rustup` / `cargo` 1.88+)
+- **Rust toolchain** (`rustup` / `cargo` 1.89+)
 - **C compiler / linker** (`build-essential` / `gcc` on Ubuntu/Debian for compiling `libsqlite3-sys` and linking)
 - **Node.js 22+ & npm** (for rebuilding the React UI in `frontend/` — prebuilt assets are included in `frontend/dist/`)
 - **cloudflared** (optional, for exposing the server over HTTPS via Cloudflare Tunnel)
@@ -114,7 +114,7 @@ Full osu!stable multiplayer (Bancho v19) runs in memory on the server: lobby lis
 
 - Every submitted replay (`.osr` header or raw osu!stable LZMA stream) is decompressed safely via `lzma-rs` (16 MiB cap) and validated against `bmk` beatmap MD5 (full `.osr` headers also cross-check mode byte, player name, hit counts, score, max combo, and mods; raw LZMA carries no header to cross-check). For `osu!standard` (`simulated_verified`) and standard Relax (`cursor_simulated`) the replay is additionally simulated against the `.osu` file (`rosu-pp` / `rosu-map`) covering **Hit Circles, Slider Heads/Ticks/Repeats/LastTick, Spinners, OD hit windows, achievable combo, and ScoreV1 bounds** (keeping `mod_score_multiplier = 0.0` for `MOD_RELAX` to match real `osu!stable` Relax scoring). Taiko/Catch/Mania replays currently receive only structural verification (`structural_only`: LZMA/.osr structure and frame syntax, plus a submitted-mode vs difficulty-mode check where osu!standard difficulties may convert) with no frame-by-frame simulation.
 - Scores record explicit verification tiers (`simulated_verified`, `cursor_simulated`, `structural_only`, `unverified`) and follow strict, ruleset-isolated ranking eligibility policies:
-  - **Vanilla Competitive Ranking (`is_score_ranking_eligible`):** Competitive PP, `ranked_score`, `top_scores`, `/api/leaderboard`, `global_rank`, and Bancho rankings include *only* personal-best ranked plays (`status = 2`) with no unranked mods (`Relax`, `Autoplay`, `Autopilot`, `Cinema`, `Target`, `ScoreV2`) and `verification_status = 'simulated_verified'` for `osu!standard` (`mode = 0`), or `'simulated_verified' | 'structural_only'` for non-standard modes (`Taiko`/`Catch`/`Mania`).
+  - **Vanilla Competitive Ranking (`is_score_ranking_eligible`):** Competitive PP, `ranked_score`, `top_scores`, `/api/leaderboard`, `global_rank`, and Bancho rankings include *only* personal-best ranked plays (`status = 2`) with no unranked mods (`Relax`, `Autoplay`, `Autopilot`, `Cinema`, `Target`, `ScoreV2`) and `verification_status = 'simulated_verified'` (currently `osu!standard` `mode = 0`; subsidiary modes `Taiko`/`Catch`/`Mania` are unranked until frame simulation is implemented).
   - **Standalone `osu!standard (RX)` Leaderboard (`is_score_rx_ranking_eligible`, `user_stats_rx`):** Personal-best ranked `osu!standard` plays with `MOD_RELAX` (`mods & 128 != 0`), excluding `Autoplay`/`Autopilot`/`Cinema`/`Target`/`ScoreV2`, and verified via `cursor_simulated` earn `rosu-pp` Relax PP in a dedicated `user_stats_rx` table exposed via `?rx=1` (`/api/leaderboard?mode=0&rx=1`, `/api/users/{id}?mode=0&rx=1`, `/api/scores/recent?rx=1`), keeping Vanilla stats and Bancho Vanilla sessions isolated. RX plays submitted without a replay payload are saved as `'unverified'` history with `ranking_eligible: false` and `0` PP.
   - **Unranked & History Preservation:** Players with zero ranking-eligible scores in a ruleset receive `global_rank: null` (`Unranked`) and are omitted from competitive leaderboards. Legacy `'unverified'` and non-eligible plays remain preserved in `recent_scores` and score history — never deleted, never reclassified, and never allowed to inflate competitive stats.
 - **Map Status Rules:** Qualified and Loved maps can retain local personal bests (`pp = 0.0`), while only Ranked and Approved cached maps count toward global rank, competitive PP, ranked score, and eligible activity. Legacy PBs with no cached metadata retain their prior classification until a map is cached. Updating a map's status recalculates the affected players in the same transaction; when a map is promoted to Ranked/Approved (admin panel or `!rank`), a background task recomputes PP from the cached `.osu` for existing scores on that map and refreshes the affected players' Vanilla/RX stats without blocking the admin response.
@@ -130,7 +130,7 @@ Full osu!stable multiplayer (Bancho v19) runs in memory on the server: lobby lis
 
 - Beatmap stack offsets (`+8.0px` tolerance), ScoreV1 notelock overlaps, and sub-frame spinner bonus spin precision use conservative tolerances.
 - `Relax` only checks cursor/slider reachability (`cursor_simulated`).
-- `Taiko`, `Catch`, `Mania`, and `Autopilot` are not frame-simulated. Subsidiary-mode `structural_only` plays on Ranked/Approved maps may count toward the Beta leaderboards described above (clean mods only; `osu!standard` still requires `simulated_verified`), but they are not fully anti-cheat verified — raw LZMA frames cannot be bound to the claimed hit counts/score the way osu!standard simulation binds them.
+- `Taiko`, `Catch`, `Mania`, and `Autopilot` are not frame-simulated. Subsidiary-mode `structural_only` plays are saved in score history as unranked (excluded from competitive leaderboards and global rank until frame simulation is implemented), because raw LZMA frames cannot be bound to the claimed hit counts/score the way `osu!standard` simulation binds them.
 - Behavioral heuristics (aim-assist, timewarp, replay-stealing) are not yet implemented.
 
 ## Web API
@@ -167,8 +167,9 @@ Send the web session token as `Authorization: Bearer <token>`.
 
 | Endpoint | Auth | Description |
 | --- | --- | --- |
-| `POST /api/auth/register` | — | Register an account and receive a session token |
+| `POST /api/auth/register` | — | Register an account and receive a session token (requires `invite_code` when `require_invite = true`) |
 | `POST /api/auth/login` | — | Log in and receive a session token |
+| `POST /api/auth/reset-password` | — | Consume a single-use admin-issued reset token (`new_password` 8–128 chars, rate-limited); revokes all web sessions and disconnects Bancho |
 | `GET /api/auth/me` | User | Current account (includes the account's own email) |
 | `POST /api/auth/logout` | User | Invalidate the current session token |
 | `POST /api/users/me/avatar` | User | Upload a custom avatar (multipart field `avatar` or raw body). Accepts PNG/JPEG/WebP up to 2 MiB; the image is decoded with allocation/dimension limits, center-cropped to a square, resized to **256×256**, encoded as **PNG** (preserving transparency) and stored atomically. Returns a versioned `avatar_url` |
@@ -189,6 +190,10 @@ Send the web session token as `Authorization: Bearer <token>`.
 | `PATCH /api/admin/users/{id}/role` | Owner | Change a user's role |
 | `PATCH /api/admin/users/{id}/restrict` | Admin/Owner | Restrict or unrestrict a player (cannot target BanchoBot, yourself, or Owners); kicks active Bancho/multiplayer/spectator sessions |
 | `GET /api/admin/audit` | Admin/Owner | List recent admin audit log entries (role changes, restrict/unrestrict, beatmap status overrides) |
+| `POST /api/admin/users/{id}/reset-token` | Admin/Owner | Issue a single-use 1-hour password reset token for a user (disallows BanchoBot; Admins cannot reset Admins/Owners; audited) |
+| `POST /api/admin/invites` | Admin/Owner | Create an invite code (`max_uses` 1..=100, `expires_in_hours` 1..=720; audited) |
+| `GET /api/admin/invites` | Admin/Owner | List invite codes and their usage/revocation status |
+| `DELETE /api/admin/invites/{code}` | Admin/Owner | Revoke an invite code (audited) |
 | `PATCH /api/admin/beatmaps/{md5}/status` | Admin/Owner | Override a cached beatmap's ranked status |
 
 ### Mirror negative cache
@@ -203,7 +208,7 @@ See [SECURITY.md](SECURITY.md) for reporting vulnerabilities.
 
 - `config.example.toml` and `ServerConfig::default()` bind to `127.0.0.1:8080` by default when running behind a local Cloudflare Tunnel / reverse proxy.
 - Public user endpoints strip private emails; auth rate limiting (`/api/auth/login`, `/api/auth/register`, `/api/users/me/password`, Bancho login `POST /`, and `/web/osu-getreplay.php`) only honors `CF-Connecting-IP` / `X-Forwarded-For` when the TCP peer matches `trusted_proxies` (loopback by default). Unexpected `500` responses log details server-side and return a generic `"internal server error"` JSON body.
-- Web bearer sessions expire after 24h, CORS enforces exact `allowed_origins` (no wildcard subdomains), and role edits use `BEGIN IMMEDIATE` atomic transactions (`update_user_role_atomic`) preventing concurrent self-demotion or removing the last Owner.
+- Web bearer sessions expire after 24h, CORS enforces exact `allowed_origins` (no wildcard subdomains), responses include security headers (`X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy`, `Permissions-Policy`, and `Content-Security-Policy` allowlisting Google Fonts, `assets.ppy.sh`, and `b.ppy.sh`), `require_invite` can restrict registration to admin-issued invite codes, and role edits use `BEGIN IMMEDIATE` atomic transactions (`update_user_role_atomic`) preventing concurrent self-demotion or removing the last Owner.
 
 ### SQLite WAL Concurrency, Backup & Restore
 
@@ -350,8 +355,9 @@ The `.github/workflows/ci.yml` workflow is configured to run on pushes to `main`
 
 - **Frontend job:** installs with `npm ci`, runs `npm test`, type-checks with `npx tsc --noEmit -p tsconfig.json`, builds `frontend/dist`, and uploads the result for `rust-embed`.
 - **Rust job:** downloads the frontend artifact, verifies version consistency, runs `cargo fmt --all --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo test --workspace --locked`, and `cargo build --release --locked --bin osu-aio-server`.
-- The Rust job then runs the frontend integration suite with `scripts/ci-integration.sh`, which starts a **temporary** server on loopback with a temporary database and config, and stops only the process it created.
+- The Rust job then runs the frontend integration suite with `scripts/ci-integration.sh` and a real-binary backup/restore drill against a temporary loopback server.
 - **Docker job (`ubuntu-24.04`):** runs the workflow mock suite (`python3 -B scripts/test-docker-workflow.py`) and `scripts/docker-runtime-gate.sh` (builds the image once, tests health/commit, non-root user, registration, avatar/banner/replay persistence across restart and container recreation, graceful shutdown, and offline SQLite/migration-ledger verification; never pushes).
+- **Supply chain (`audit` / `msrv` / Dependabot):** runs `rustsec/audit-check@v2`, checks MSRV (`1.89.0`) against `frontend-dist`, and keeps Cargo, npm, and GitHub Actions updated weekly via `.github/dependabot.yml`.
 
 CI does not use production secrets, the production VPS, or the production database. The workflow results should be checked in the GitHub Actions run; a local pass does not by itself prove the hosted workflow passed.
 
