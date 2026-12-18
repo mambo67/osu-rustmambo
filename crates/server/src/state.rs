@@ -567,6 +567,53 @@ impl AppState {
         Some(members)
     }
 
+    pub async fn authenticate_bancho(
+        &self,
+        username: &str,
+        password_md5: &str,
+    ) -> Result<osu_aio_core::models::UserRecord, osu_aio_core::CoreError> {
+        let user = self
+            .db
+            .get_user_by_name(username)
+            .await?
+            .ok_or(osu_aio_core::CoreError::InvalidCredentials)?;
+        let md5 = password_md5.to_string();
+        let hash = user.password_hash.clone();
+        let _cpu = self.cpu_semaphore.clone().acquire_owned().await.ok();
+        let ok =
+            tokio::task::spawn_blocking(move || osu_aio_core::auth::verify_osu_md5(&md5, &hash))
+                .await
+                .unwrap_or(false);
+        if user.id == 1 || !ok {
+            return Err(osu_aio_core::CoreError::InvalidCredentials);
+        }
+        Ok(user)
+    }
+
+    pub async fn authenticate_web(
+        &self,
+        username: &str,
+        password_plaintext: &str,
+    ) -> Result<osu_aio_core::models::UserRecord, osu_aio_core::CoreError> {
+        let user = self
+            .db
+            .get_user_by_name(username)
+            .await?
+            .ok_or(osu_aio_core::CoreError::InvalidCredentials)?;
+        let plain = password_plaintext.to_string();
+        let hash = user.password_hash.clone();
+        let _cpu = self.cpu_semaphore.clone().acquire_owned().await.ok();
+        let ok = tokio::task::spawn_blocking(move || {
+            osu_aio_core::auth::verify_plaintext_password(&plain, &hash)
+        })
+        .await
+        .unwrap_or(false);
+        if user.id == 1 || !ok {
+            return Err(osu_aio_core::CoreError::InvalidCredentials);
+        }
+        Ok(user)
+    }
+
     /// Disconnects any existing session for `user_id` and notifies peers.
     pub fn disconnect_user(&self, user_id: i32) {
         // Multiplayer cleanup: leave room (host transfer / disband) + lobby.

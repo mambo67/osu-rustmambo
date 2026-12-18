@@ -4,10 +4,7 @@ use std::str::FromStr;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
 use sqlx::SqlitePool;
 
-use crate::auth::{
-    hash_plaintext_password_async, to_safe_name, verify_osu_md5_async,
-    verify_plaintext_password_async,
-};
+use crate::auth::{hash_plaintext_password, to_safe_name};
 use crate::medals::{evaluate_medals, medal_by_id, MedalEntry, MedalScoreInput};
 use crate::models::{
     is_relax_mod, is_score_ranking_eligible, is_score_rx_ranking_eligible, AdminAuditEntry,
@@ -70,6 +67,22 @@ pub struct PlayerMatch {
     pub privileges: i64,
     pub pp: f64,
     pub global_rank: Option<i64>,
+}
+
+pub fn is_valid_email(email: &str) -> bool {
+    if email.len() > 254 || email.chars().any(char::is_whitespace) {
+        return false;
+    }
+    let mut parts = email.split('@');
+    let (Some(local), Some(domain), None) = (parts.next(), parts.next(), parts.next()) else {
+        return false;
+    };
+    if local.is_empty() || domain.is_empty() || !domain.contains('.') {
+        return false;
+    }
+    domain
+        .split('.')
+        .all(|label| !label.is_empty() && !label.starts_with('.') && !label.ends_with('.'))
 }
 
 /// Async SQLite database wrapper with embedded migrations.
@@ -359,24 +372,44 @@ impl Database {
         country: &str,
         auto_owner_first_user: bool,
     ) -> Result<UserRecord, CoreError> {
+        let password_hash = hash_plaintext_password(password_plaintext)?;
+        self.create_user_with_hash(
+            username,
+            email,
+            &password_hash,
+            password_plaintext.chars().count(),
+            country,
+            auto_owner_first_user,
+        )
+        .await
+    }
+
+    pub async fn create_user_with_hash(
+        &self,
+        username: &str,
+        email: &str,
+        password_hash: &str,
+        password_len: usize,
+        country: &str,
+        auto_owner_first_user: bool,
+    ) -> Result<UserRecord, CoreError> {
         let username = username.trim();
         let email = email.trim();
-        if username.len() < 2 || username.len() > 15 {
+        if !(2..=15).contains(&username.chars().count()) {
             return Err(CoreError::Validation(
                 "username must be between 2 and 15 characters".to_string(),
             ));
         }
-        if !email.contains('@') {
+        if !is_valid_email(email) {
             return Err(CoreError::Validation("invalid email address".to_string()));
         }
-        if !(8..=128).contains(&password_plaintext.chars().count()) {
+        if !(8..=128).contains(&password_len) {
             return Err(CoreError::Validation(
                 "password must be between 8 and 128 characters".to_string(),
             ));
         }
 
         let safe_name = to_safe_name(username);
-        let password_hash = hash_plaintext_password_async(password_plaintext.to_string()).await?;
         let country = if country.trim().len() == 2 {
             country.trim().to_uppercase()
         } else {
@@ -419,7 +452,7 @@ impl Database {
         .bind(username)
         .bind(&safe_name)
         .bind(email)
-        .bind(&password_hash)
+        .bind(password_hash)
         .bind(initial_privileges)
         .bind(&country)
         .execute(&mut *tx)
@@ -445,50 +478,6 @@ impl Database {
             .await?;
 
         tx.commit().await?;
-        Ok(user)
-    }
-
-    /// Authenticates a Bancho client login using the MD5 password digest sent by osu!stable.
-    pub async fn authenticate_bancho(
-        &self,
-        username: &str,
-        password_md5: &str,
-    ) -> Result<UserRecord, CoreError> {
-        let user = self
-            .get_user_by_name(username)
-            .await?
-            .ok_or(CoreError::InvalidCredentials)?;
-
-        if user.id == 1
-            || !verify_osu_md5_async(password_md5.to_string(), user.password_hash.clone()).await
-        {
-            return Err(CoreError::InvalidCredentials);
-        }
-
-        Ok(user)
-    }
-
-    /// Authenticates a Web UI login using a plaintext password.
-    pub async fn authenticate_web(
-        &self,
-        username: &str,
-        password_plaintext: &str,
-    ) -> Result<UserRecord, CoreError> {
-        let user = self
-            .get_user_by_name(username)
-            .await?
-            .ok_or(CoreError::InvalidCredentials)?;
-
-        if user.id == 1
-            || !verify_plaintext_password_async(
-                password_plaintext.to_string(),
-                user.password_hash.clone(),
-            )
-            .await
-        {
-            return Err(CoreError::InvalidCredentials);
-        }
-
         Ok(user)
     }
 
@@ -3969,5 +3958,38 @@ mod tests {
         let _ = std::fs::remove_file(&tmp_db);
         let _ = std::fs::remove_file(format!("{}-wal", tmp_db.display()));
         let _ = std::fs::remove_file(format!("{}-shm", tmp_db.display()));
+    }
+}
+
+#[cfg(test)]
+mod validation_tests {
+    use super::is_valid_email;
+
+    #[test]
+    fn email_validation_cases() {
+        for ok in ["docker@example.org", "user+tag@example.com", "a@b.co"] {
+            assert!(is_valid_email(ok), "{ok}");
+        }
+        for bad in [
+            "no-at.example.com",
+            "a@@example.com",
+            "@example.com",
+            "a@",
+            "a@example",
+            "a@.example.com",
+            "a@example..com",
+            "a b@example.com",
+            "a@example.com ",
+        ] {
+            assert!(!is_valid_email(bad), "{bad}");
+        }
+        let long = format!("{}@example.com", "a".repeat(250));
+        assert!(!is_valid_email(&long));
+    }
+
+    #[test]
+    fn username_unicode_length() {
+        assert_eq!("เหมียว".chars().count(), 6);
+        assert!((2..=15).contains(&"เหมียว".chars().count()));
     }
 }

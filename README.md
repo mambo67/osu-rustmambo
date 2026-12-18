@@ -27,7 +27,7 @@ osu!RustMambo/
 
 ## Prerequisites
 
-- **Rust toolchain** (`rustup` / `cargo` 1.80+)
+- **Rust toolchain** (`rustup` / `cargo` 1.88+)
 - **C compiler / linker** (`build-essential` / `gcc` on Ubuntu/Debian for compiling `libsqlite3-sys` and linking)
 - **Node.js 22+ & npm** (for rebuilding the React UI in `frontend/` — prebuilt assets are included in `frontend/dist/`)
 - **cloudflared** (optional, for exposing the server over HTTPS via Cloudflare Tunnel)
@@ -171,7 +171,7 @@ Send the web session token as `Authorization: Bearer <token>`.
 | `POST /api/users/me/banner` | User | Upload a custom profile banner (multipart field `banner` or raw body). Accepts PNG/JPEG/WebP up to 4 MiB; decoded with allocation/dimension limits, center-cropped, resized to **1200×320**, encoded as **PNG** and stored atomically under `data/banners/` (included in backup snapshots). Returns a versioned `banner_url` |
 | `DELETE /api/users/me/banner` | User | Remove the custom profile banner |
 | `PATCH /api/users/me/profile` | User | Edit own `bio` (plain text, ≤ 500 chars, no control characters except newlines) and/or `country` (2-letter code, not `XX`); syncs the Bancho session country when online |
-| `POST /api/users/me/password` | User | Change password (`current_password` verified, `new_password` 6–128 chars, rate-limited); revokes the account's other web sessions |
+| `POST /api/users/me/password` | User | Change password (`current_password` verified, `new_password` 8–128 chars, rate-limited); revokes the account's other web sessions |
 | `GET /api/users/me/friends` | User | Own friends (`id`, `username`, `country`, `role`, `online`, `mutual`; never `email`) |
 | `POST /api/users/{id}/friend` | User | Add a friend; syncs the Bancho `FriendsList` packet when online. Returns `{ok, friend: true, mutual}` |
 | `DELETE /api/users/{id}/friend` | User | Remove a friend; syncs Bancho when online. Returns `{ok, friend: false, mutual: false}` |
