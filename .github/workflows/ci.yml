@@ -231,5 +231,5 @@ jobs:
         with:
           name: frontend-dist
           path: frontend/dist
-      - uses: dtolnay/rust-toolchain@1.90.0
+      - uses: dtolnay/rust-toolchain@1.120.0
       - run: cargo check --workspace --locked
