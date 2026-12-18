@@ -416,6 +416,39 @@ tbody tr:hover {
   color: var(--muted);
 }
 
+.announcement-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 14px;
+  margin-bottom: 12px;
+  border-radius: 8px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+  border-left: 4px solid var(--accent);
+  color: var(--text);
+  font-size: 14px;
+}
+
+.announcement-text {
+  word-break: break-word;
+}
+
+.announcement-dismiss {
+  background: transparent;
+  border: none;
+  color: var(--muted);
+  font-size: 18px;
+  line-height: 1;
+  cursor: pointer;
+  padding: 0 4px;
+}
+
+.announcement-dismiss:hover {
+  color: var(--text);
+}
+
 .rank-num {
   font-weight: 800;
   font-size: 14px;

@@ -10,6 +10,18 @@ pub fn md5_hex(bytes: &[u8]) -> String {
     format!("{:x}", md5::compute(bytes))
 }
 
+/// Computes the lowercase hex SHA-256 digest of `bytes`.
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
 /// Normalizes a username into a lowercase, underscore-joined safe name.
 pub fn to_safe_name(username: &str) -> String {
     username.trim().to_lowercase().replace(' ', "_")
@@ -47,4 +59,21 @@ pub fn verify_osu_md5(password_md5: &str, stored_hash: &str) -> bool {
 /// Verifies a plaintext password (from Web UI) against a stored Argon2id PHC string.
 pub fn verify_plaintext_password(plaintext: &str, stored_hash: &str) -> bool {
     verify_osu_md5(&plaintext_to_osu_md5(plaintext), stored_hash)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sha256_hex;
+
+    #[test]
+    fn sha256_hex_known_vectors() {
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
 }

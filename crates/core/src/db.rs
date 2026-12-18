@@ -2619,6 +2619,103 @@ impl Database {
         Ok(true)
     }
 
+    pub async fn create_web_session(
+        &self,
+        token_hash: &str,
+        user_id: i64,
+        ttl_secs: i64,
+    ) -> Result<(), CoreError> {
+        sqlx::query(
+            "INSERT OR REPLACE INTO web_sessions (token_hash, user_id, expires_at)
+             VALUES (?1, ?2, datetime('now', '+' || ?3 || ' seconds'))",
+        )
+        .bind(token_hash)
+        .bind(user_id)
+        .bind(ttl_secs)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn get_web_session(&self, token_hash: &str) -> Result<Option<(i64, i64)>, CoreError> {
+        let row: Option<(i64, i64)> = sqlx::query_as(
+            "SELECT user_id, CAST(strftime('%s', expires_at) - strftime('%s', 'now') AS INTEGER)
+             FROM web_sessions
+             WHERE token_hash = ?1 AND expires_at > datetime('now')",
+        )
+        .bind(token_hash)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row)
+    }
+
+    pub async fn delete_web_session(&self, token_hash: &str) -> Result<(), CoreError> {
+        sqlx::query("DELETE FROM web_sessions WHERE token_hash = ?1")
+            .bind(token_hash)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn delete_user_web_sessions(
+        &self,
+        user_id: i64,
+        keep_token_hash: Option<&str>,
+    ) -> Result<(), CoreError> {
+        match keep_token_hash {
+            Some(keep) => {
+                sqlx::query("DELETE FROM web_sessions WHERE user_id = ?1 AND token_hash != ?2")
+                    .bind(user_id)
+                    .bind(keep)
+                    .execute(&self.pool)
+                    .await?;
+            }
+            None => {
+                sqlx::query("DELETE FROM web_sessions WHERE user_id = ?1")
+                    .bind(user_id)
+                    .execute(&self.pool)
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn delete_expired_web_sessions(&self) -> Result<u64, CoreError> {
+        let res = sqlx::query("DELETE FROM web_sessions WHERE expires_at <= datetime('now')")
+            .execute(&self.pool)
+            .await?;
+        Ok(res.rows_affected())
+    }
+
+    pub async fn get_live_announcement(&self) -> Result<Option<String>, CoreError> {
+        let row: Option<(String,)> =
+            sqlx::query_as("SELECT value FROM server_meta WHERE key = 'live_announcement'")
+                .fetch_optional(&self.pool)
+                .await?;
+        Ok(row.map(|(v,)| v).filter(|v| !v.trim().is_empty()))
+    }
+
+    pub async fn set_live_announcement(&self, text: Option<&str>) -> Result<(), CoreError> {
+        let trimmed = text.map(str::trim).filter(|s| !s.is_empty());
+        match trimmed {
+            Some(msg) => {
+                sqlx::query(
+                    "INSERT INTO server_meta (key, value) VALUES ('live_announcement', ?1)
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                )
+                .bind(msg)
+                .execute(&self.pool)
+                .await?;
+            }
+            None => {
+                sqlx::query("DELETE FROM server_meta WHERE key = 'live_announcement'")
+                    .execute(&self.pool)
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
     pub async fn insert_audit_log(
         &self,
         actor_id: i64,

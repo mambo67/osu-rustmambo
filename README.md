@@ -98,6 +98,7 @@ Send commands in `#osu` (public channels) or via PM to **BanchoBot**:
 | `!help` | All | List available commands for your role |
 | `!sync` | Admin / Owner | Re-sync the selected beatmap's metadata and status from Bancho mirrors |
 | `!rank <status>` | Admin / Owner | Set beatmap status (`ranked`, `approved`, `qualified`, `loved`, `unranked`) |
+| `!announce <msg\|clear>` | Admin / Owner | Broadcast a live Bancho notification and pin/clear the homepage announcement banner |
 | `!setrole <user> <role>` | Owner | Assign a user's role (`owner`, `admin`, `mod`, `bat`, `supporter`, `player`) |
 
 ### Spectator Mode
@@ -191,6 +192,7 @@ Send the web session token as `Authorization: Bearer <token>`.
 | `PATCH /api/admin/users/{id}/restrict` | Admin/Owner | Restrict or unrestrict a player (cannot target BanchoBot, yourself, or Owners); kicks active Bancho/multiplayer/spectator sessions |
 | `GET /api/admin/audit` | Admin/Owner | List recent admin audit log entries (role changes, restrict/unrestrict, beatmap status overrides) |
 | `POST /api/admin/users/{id}/reset-token` | Admin/Owner | Issue a single-use 1-hour password reset token for a user (disallows BanchoBot; Admins cannot reset Admins/Owners; audited) |
+| `PUT /api/admin/announcement` | Admin/Owner | Set (`message`) or clear (`null`/empty) the live homepage announcement banner and broadcast via Bancho (audited) |
 | `POST /api/admin/invites` | Admin/Owner | Create an invite code (`max_uses` 1..=100, `expires_in_hours` 1..=720; audited) |
 | `GET /api/admin/invites` | Admin/Owner | List invite codes and their usage/revocation status |
 | `DELETE /api/admin/invites/{code}` | Admin/Owner | Revoke an invite code (audited) |
@@ -207,8 +209,9 @@ See [SECURITY.md](SECURITY.md) for reporting vulnerabilities.
 ### Network, Auth & Role Safety
 
 - `config.example.toml` and `ServerConfig::default()` bind to `127.0.0.1:8080` by default when running behind a local Cloudflare Tunnel / reverse proxy.
-- Public user endpoints strip private emails; auth rate limiting (`/api/auth/login`, `/api/auth/register`, `/api/users/me/password`, Bancho login `POST /`, and `/web/osu-getreplay.php`) only honors `CF-Connecting-IP` / `X-Forwarded-For` when the TCP peer matches `trusted_proxies` (loopback by default). Unexpected `500` responses log details server-side and return a generic `"internal server error"` JSON body.
-- Web bearer sessions expire after 24h, CORS enforces exact `allowed_origins` (no wildcard subdomains), responses include security headers (`X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy`, `Permissions-Policy`, and `Content-Security-Policy` allowlisting Google Fonts, `assets.ppy.sh`, and `b.ppy.sh`), `require_invite` can restrict registration to admin-issued invite codes, and role edits use `BEGIN IMMEDIATE` atomic transactions (`update_user_role_atomic`) preventing concurrent self-demotion or removing the last Owner.
+- Public user endpoints strip private emails; auth rate limiting (`/api/auth/login`, `/api/auth/register`, `/api/users/me/password`, `/api/auth/reset-password`, Bancho login `POST /`, and `/web/osu-*.php` Bancho auth endpoints) only honors `CF-Connecting-IP` / `X-Forwarded-For` when the TCP peer matches `trusted_proxies` (supports exact IPs and IPv4/IPv6 CIDR ranges; loopback by default). Unexpected `500` responses log details server-side and return a generic `"internal server error"` JSON body.
+- Web bearer sessions expire after 24h and are persisted (SHA-256 hashed) in SQLite (`0009_web_sessions.sql`), CORS enforces exact `allowed_origins` (no wildcard subdomains), responses include security headers (`X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy`, `Permissions-Policy`, and `Content-Security-Policy` allowlisting Google Fonts, `assets.ppy.sh`, and `b.ppy.sh`), `require_invite` can restrict registration to admin-issued invite codes, and role edits use `BEGIN IMMEDIATE` atomic transactions (`update_user_role_atomic`) preventing concurrent self-demotion or removing the last Owner.
+- In-game Bancho user stats automatically switch between Vanilla and `osu!standard (RX)` when toggling the Relax mod (`ChangeAction`), and `docker-compose.yml` drops all Linux capabilities (`cap_drop: [ALL]`) with `no-new-privileges:true`.
 
 ### SQLite WAL Concurrency, Backup & Restore
 
@@ -402,7 +405,7 @@ SANDBOX_API_BASE=http://127.0.0.1:18080 npm run test:integration
 Release tags must use `vX.Y.Z` or a prerelease form such as `vX.Y.Z-rc.1`. Before a tag is pushed, the workspace version in `Cargo.toml`, the locked workspace versions in `Cargo.lock`, `frontend/package.json`, and `frontend/package-lock.json` must all match:
 
 ```bash
-bash scripts/check-version-consistency.sh v0.4.1
+bash scripts/check-version-consistency.sh v0.4.5
 ```
 
 The `.github/workflows/release.yml` workflow:
@@ -421,7 +424,7 @@ The `.github/workflows/release.yml` workflow:
 Use an existing tag; the workflow does not create tags. Manual dispatch requires a tag that includes the release verification scripts (`v0.1.2` onward; earlier tags `v0.1.0` and `v0.1.1` predate them):
 
 ```bash
-gh workflow run release.yml -f tag=v0.4.1
+gh workflow run release.yml -f tag=v0.4.5
 ```
 
 To intentionally replace an existing release, add `-f overwrite=true`. Leave it unset for a normal release. The workflow re-checks the tag and commit immediately before publishing.
@@ -440,8 +443,8 @@ Download both the `.tar.gz` and the release `SHA256SUMS` asset, then verify the 
 
 ```bash
 sha256sum -c SHA256SUMS
-tar -xzf osu-rustmambo-v0.4.1-linux-x86_64.tar.gz
-cd osu-rustmambo-v0.4.1-linux-x86_64
+tar -xzf osu-rustmambo-v0.4.5-linux-x86_64.tar.gz
+cd osu-rustmambo-v0.4.5-linux-x86_64
 sha256sum -c SHA256SUMS
 ./osu-aio-server --version
 ```

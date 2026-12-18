@@ -470,9 +470,9 @@ async fn handle_chat_command(
     let reply = match cmd.as_str() {
         "!help" => {
             if is_owner(privileges) {
-                "Commands: !np [mods] | !rs [user] [rx] | !top [user] [rx] | !stats [user] [rx] | !with <mods> | !roll [max] | !sync | !rank <ranked|approved|qualified|loved|unranked> | !setrole <user> <role> (or /np in PM to BanchoBot)".to_string()
+                "Commands: !np [mods] | !rs [user] [rx] | !top [user] [rx] | !stats [user] [rx] | !with <mods> | !roll [max] | !sync | !rank <ranked|approved|qualified|loved|unranked> | !announce <msg|clear> | !setrole <user> <role> (or /np in PM to BanchoBot)".to_string()
             } else if is_admin_or_owner(privileges) {
-                "Commands: !np [mods] | !rs [user] [rx] | !top [user] [rx] | !stats [user] [rx] | !with <mods> | !roll [max] | !sync | !rank <ranked|approved|qualified|loved|unranked> (or /np in PM to BanchoBot)"
+                "Commands: !np [mods] | !rs [user] [rx] | !top [user] [rx] | !stats [user] [rx] | !with <mods> | !roll [max] | !sync | !rank <ranked|approved|qualified|loved|unranked> | !announce <msg|clear> (or /np in PM to BanchoBot)"
                     .to_string()
             } else {
                 "Commands: !help | !np [mods] | !rs [user] [rx] | !top [user] [rx] | !stats [user] [rx] | !with <mods> | !roll [max] (or send /np in PM to BanchoBot)"
@@ -553,6 +553,64 @@ async fn handle_chat_command(
                         }
                     }
                     None => "Usage: !rank <ranked|approved|qualified|loved|unranked>".to_string(),
+                }
+            }
+        }
+        "!announce" => {
+            if !is_admin_or_owner(privileges) {
+                "Permission denied: admin or owner required.".to_string()
+            } else {
+                let msg = content
+                    .split_once(char::is_whitespace)
+                    .map(|(_, r)| r.trim())
+                    .unwrap_or("");
+                if msg.is_empty() {
+                    "Usage: !announce <message> | !announce clear".to_string()
+                } else if msg.eq_ignore_ascii_case("clear") {
+                    match state.db.set_live_announcement(None).await {
+                        Ok(()) => {
+                            let _ = state
+                                .db
+                                .insert_audit_log(
+                                    user_id as i64,
+                                    "clear_announcement",
+                                    "server",
+                                    "live_announcement",
+                                    "",
+                                )
+                                .await;
+                            "Live announcement cleared.".to_string()
+                        }
+                        Err(e) => {
+                            warn!("failed to clear live announcement: {e}");
+                            "Failed to clear announcement.".to_string()
+                        }
+                    }
+                } else if msg.chars().count() > 300 || msg.chars().any(char::is_control) {
+                    "Announcement must be at most 300 printable characters.".to_string()
+                } else {
+                    match state.db.set_live_announcement(Some(msg)).await {
+                        Ok(()) => {
+                            let _ = state
+                                .db
+                                .insert_audit_log(
+                                    user_id as i64,
+                                    "set_announcement",
+                                    "server",
+                                    "live_announcement",
+                                    msg,
+                                )
+                                .await;
+                            let mut nw = PacketWriter::new();
+                            nw.write_notification(&format!("[Announcement] {msg}"));
+                            state.broadcast_except(None, &nw.finish());
+                            "Announcement broadcast and pinned to web banner.".to_string()
+                        }
+                        Err(e) => {
+                            warn!("failed to set live announcement: {e}");
+                            "Failed to save announcement.".to_string()
+                        }
+                    }
                 }
             }
         }
