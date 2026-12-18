@@ -16,6 +16,10 @@ services:
       # Optional: uncomment after `cp config.example.toml config.toml`.
       # - ./config.toml:/app/config.toml:ro
     stop_grace_period: 45s
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     restart: unless-stopped
 
 volumes:

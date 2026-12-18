@@ -332,27 +332,73 @@ impl AppState {
         self.beatmap_negative_cache.remove(key);
     }
 
-    /// Creates a new 24-hour web session token for `user_id`.
-    pub fn create_web_session(&self, user_id: i64) -> String {
+    /// Creates a new 24-hour web session token for `user_id` and persists its SHA-256 hash in SQLite.
+    pub async fn create_web_session(&self, user_id: i64) -> String {
         let token = uuid::Uuid::new_v4().to_string();
+        let hash = osu_aio_core::auth::sha256_hex(token.as_bytes());
+        let ttl_secs = 24 * 60 * 60;
         let session = WebSession {
             user_id,
-            expires_at: std::time::Instant::now() + std::time::Duration::from_secs(24 * 60 * 60),
+            expires_at: std::time::Instant::now() + std::time::Duration::from_secs(ttl_secs),
         };
-        self.web_tokens.insert(token.clone(), session);
+        self.web_tokens.insert(hash.clone(), session);
+        if let Err(e) = self
+            .db
+            .create_web_session(&hash, user_id, ttl_secs as i64)
+            .await
+        {
+            tracing::warn!(user_id, "failed to persist web session: {e}");
+        }
         token
     }
 
-    /// Resolves a bearer token if present and not expired; removes expired tokens.
-    pub fn resolve_web_session(&self, token: &str) -> Option<i64> {
+    /// Resolves a bearer token from cache or SQLite if present and not expired.
+    pub async fn resolve_web_session(&self, token: &str) -> Option<i64> {
+        let hash = osu_aio_core::auth::sha256_hex(token.as_bytes());
         let now = std::time::Instant::now();
-        if let Some(entry) = self.web_tokens.get(token) {
+        if let Some(entry) = self.web_tokens.get(&hash) {
             if entry.expires_at > now {
                 return Some(entry.user_id);
             }
         }
-        self.web_tokens.remove(token);
+        self.web_tokens.remove(&hash);
+
+        if let Ok(Some((user_id, remaining))) = self.db.get_web_session(&hash).await {
+            if remaining > 0 {
+                self.web_tokens.insert(
+                    hash,
+                    WebSession {
+                        user_id,
+                        expires_at: now + std::time::Duration::from_secs(remaining as u64),
+                    },
+                );
+                return Some(user_id);
+            }
+        }
         None
+    }
+
+    /// Revokes a single web session token from memory and SQLite.
+    pub async fn revoke_web_session(&self, token: &str) {
+        let hash = osu_aio_core::auth::sha256_hex(token.as_bytes());
+        self.web_tokens.remove(&hash);
+        if let Err(e) = self.db.delete_web_session(&hash).await {
+            tracing::warn!("failed to delete web session: {e}");
+        }
+    }
+
+    /// Revokes all web sessions for `user_id` except `keep_token` (if provided).
+    pub async fn revoke_user_web_sessions(&self, user_id: i64, keep_token: Option<&str>) {
+        let keep_hash = keep_token.map(|t| osu_aio_core::auth::sha256_hex(t.as_bytes()));
+        self.web_tokens
+            .retain(|hash, session| session.user_id != user_id || Some(hash) == keep_hash.as_ref());
+        if let Err(e) = self
+            .db
+            .delete_user_web_sessions(user_id, keep_hash.as_deref())
+            .await
+        {
+            tracing::warn!(user_id, "failed to revoke user web sessions: {e}");
+        }
     }
 
     /// Checks a per-user sliding-window rate limit (20 requests / 60s) and global cap (60 / 60s)
@@ -902,7 +948,8 @@ mod tests {
                 expires_at: std::time::Instant::now() - std::time::Duration::from_secs(1),
             },
         );
-        let token = state.create_web_session(3);
+        let token = state.create_web_session(1).await;
+        let token_hash = osu_aio_core::auth::sha256_hex(token.as_bytes());
         state
             .auth_rate_limits
             .entry("1.2.3.4".to_string())
@@ -910,8 +957,13 @@ mod tests {
             .push_back(std::time::Instant::now() - std::time::Duration::from_secs(120));
         state.sweep_expired_state();
         assert!(!state.web_tokens.contains_key("expired"));
-        assert!(state.web_tokens.contains_key(&token));
+        assert!(state.web_tokens.contains_key(&token_hash));
         assert!(state.auth_rate_limits.is_empty());
+
+        // Simulating server restart: clearing in-memory cache still resolves from SQLite.
+        state.web_tokens.clear();
+        assert_eq!(state.resolve_web_session(&token).await, Some(1));
+        assert!(state.web_tokens.contains_key(&token_hash));
     }
 
     #[tokio::test]

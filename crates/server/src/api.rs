@@ -162,7 +162,7 @@ async fn require_auth_user(state: &AppState, headers: &HeaderMap) -> Result<User
     let Some(token) = extract_bearer_token(headers) else {
         return Err(json_error(StatusCode::UNAUTHORIZED, "missing bearer token"));
     };
-    let Some(user_id) = state.resolve_web_session(token) else {
+    let Some(user_id) = state.resolve_web_session(token).await else {
         return Err(json_error(
             StatusCode::UNAUTHORIZED,
             "invalid or expired session",
@@ -225,6 +225,7 @@ pub async fn server_stats(State(state): State<AppState>) -> Response {
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
+            let live_announcement = state.db.get_live_announcement().await.ok().flatten();
             Json(serde_json::json!({
                 "server_name": state.config.server_name,
                 "domain": state.config.domain,
@@ -236,6 +237,7 @@ pub async fn server_stats(State(state): State<AppState>) -> Response {
                 "require_invite": state.config.require_invite,
                 "discord_url": discord_url,
                 "announcements": state.config.announcements,
+                "live_announcement": live_announcement,
             }))
             .into_response()
         }
@@ -695,10 +697,8 @@ pub async fn change_my_password(
         .await
     {
         Ok(true) => {
-            let current_token = extract_bearer_token(&headers).map(str::to_string);
-            state.web_tokens.retain(|token, session| {
-                session.user_id != me.id || Some(token) == current_token.as_ref()
-            });
+            let current_token = extract_bearer_token(&headers);
+            state.revoke_user_web_sessions(me.id, current_token).await;
             state.disconnect_user(me.id as i32);
             Json(serde_json::json!({ "ok": true })).into_response()
         }
@@ -940,7 +940,7 @@ pub async fn register(
         .await
     {
         Ok(user) => {
-            let token = state.create_web_session(user.id);
+            let token = state.create_web_session(user.id).await;
             (
                 StatusCode::CREATED,
                 Json(serde_json::json!({
@@ -982,7 +982,7 @@ pub async fn login(
 
     match state.authenticate_web(&req.username, &req.password).await {
         Ok(user) => {
-            let token = state.create_web_session(user.id);
+            let token = state.create_web_session(user.id).await;
             let stats = state.db.get_user_stats(user.id, 0).await.ok().flatten();
             Json(serde_json::json!({
                 "token": token,
@@ -1011,7 +1011,7 @@ pub async fn auth_me(State(state): State<AppState>, headers: HeaderMap) -> Respo
 /// `POST /api/auth/logout`
 pub async fn auth_logout(State(state): State<AppState>, headers: HeaderMap) -> Response {
     if let Some(token) = extract_bearer_token(&headers) {
-        state.web_tokens.remove(token);
+        state.revoke_web_session(token).await;
     }
     Json(serde_json::json!({ "ok": true })).into_response()
 }
@@ -2250,13 +2250,74 @@ pub async fn reset_password(
         .await
     {
         Ok(true) => {
-            state
-                .web_tokens
-                .retain(|_, session| session.user_id != row.1);
+            state.revoke_user_web_sessions(row.1, None).await;
             state.disconnect_user(row.1 as i32);
             Json(serde_json::json!({"ok": true})).into_response()
         }
         Ok(false) => json_error(StatusCode::BAD_REQUEST, "invalid or expired reset token"),
         Err(e) => internal_error("reset password failed", e),
     }
+}
+
+#[derive(serde::Deserialize)]
+pub struct SetAnnouncementRequest {
+    pub message: Option<String>,
+}
+
+/// `PUT /api/admin/announcement` — sets or clears the live server announcement banner and broadcasts via Bancho.
+pub async fn admin_set_announcement(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<SetAnnouncementRequest>,
+) -> Response {
+    let actor = match require_staff(&state, &headers, false).await {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    let trimmed = req
+        .message
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(msg) = trimmed {
+        if msg.chars().count() > 300 || msg.chars().any(char::is_control) {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                "announcement must be at most 300 printable characters",
+            );
+        }
+    }
+    if let Err(e) = state.db.set_live_announcement(trimmed).await {
+        return internal_error("failed to update announcement", e);
+    }
+    match trimmed {
+        Some(msg) => {
+            let _ = state
+                .db
+                .insert_audit_log(
+                    actor.id,
+                    "set_announcement",
+                    "server",
+                    "live_announcement",
+                    msg,
+                )
+                .await;
+            let mut nw = bancho_protocol::PacketWriter::new();
+            nw.write_notification(&format!("[Announcement] {msg}"));
+            state.broadcast_except(None, &nw.finish());
+        }
+        None => {
+            let _ = state
+                .db
+                .insert_audit_log(
+                    actor.id,
+                    "clear_announcement",
+                    "server",
+                    "live_announcement",
+                    "",
+                )
+                .await;
+        }
+    }
+    Json(serde_json::json!({ "ok": true, "live_announcement": trimmed })).into_response()
 }
