@@ -96,6 +96,7 @@ export interface ServerStats {
   total_scores: number;
   total_beatmaps: number;
   registration_enabled: boolean;
+  require_invite?: boolean;
   discord_url?: string | null;
   announcements?: string[];
 }
@@ -430,4 +431,13 @@ export interface MultiplayerRoom {
   player_count: number;
   open_slots: number;
   slots: MultiplayerSlot[];
+}
+
+export interface InviteCodeRow {
+  code: string;
+  max_uses: number;
+  uses: number;
+  expires_at: string | null;
+  revoked: boolean;
+  created_at: string;
 }

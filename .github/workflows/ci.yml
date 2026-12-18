@@ -133,6 +133,44 @@ jobs:
           SERVER_BIN: target/release/osu-aio-server
         run: bash scripts/ci-integration.sh
 
+      - name: Restore drill with real binary
+        run: |
+          set -euo pipefail
+          TMP=$(mktemp -d /tmp/restore-drill.XXXXXXXX)
+          trap 'kill ${PID:-} 2>/dev/null || true; rm -rf "$TMP"' EXIT
+          mkdir -p "$TMP/data"
+          cp -r "$GITHUB_WORKSPACE/scripts" "$TMP/scripts"
+          cat > "$TMP/config.toml" <<'CFG'
+          host = "127.0.0.1"
+          port = 18099
+          database_url = "sqlite://data/osu_aio.db"
+          data_dir = "data"
+          CFG
+          start_server() {
+            (cd "$TMP" && exec "$GITHUB_WORKSPACE/target/release/osu-aio-server" >server.log 2>&1) &
+            PID=$!
+            for i in $(seq 1 50); do curl -fsS http://127.0.0.1:18099/api/health >/dev/null && return 0; sleep 0.2; done
+            cat "$TMP/server.log"; return 1
+          }
+          stop_server() {
+            kill -TERM "$PID" 2>/dev/null || true
+            for i in $(seq 1 100); do kill -0 "$PID" 2>/dev/null || return 0; sleep 0.1; done
+            echo "Server did not exit"; return 1
+          }
+          register() {
+            curl -fsS -X POST http://127.0.0.1:18099/api/auth/register -H 'content-type: application/json' \
+              -d "{\"username\":\"$1\",\"email\":\"$1@example.com\",\"password\":\"password123\",\"country\":\"TH\"}"
+          }
+          start_server; register DrillUserA >/dev/null; stop_server
+          (cd "$TMP" && "$TMP/scripts/backup.sh")
+          SNAP=$(ls -d "$TMP"/backups/[0-9]* | head -1)
+          start_server; register DrillUserB >/dev/null; stop_server
+          (cd "$TMP" && "$TMP/scripts/restore.sh" "$SNAP" "$TMP")
+          start_server
+          curl -fsS "http://127.0.0.1:18099/api/users/search?q=DrillUserA" | grep -q DrillUserA
+          if curl -fsS "http://127.0.0.1:18099/api/users/search?q=DrillUserB" | grep -q DrillUserB; then echo "User B should be gone"; exit 1; fi
+          stop_server
+
   docker:
     name: Docker build and volume persistence (no push)
     runs-on: ubuntu-24.04
@@ -168,3 +206,31 @@ jobs:
           docker rm -f osu-ci-a osu-ci-b 2>/dev/null || true
           docker volume rm osu-ci-data 2>/dev/null || true
           docker rmi osu-rustmambo:ci 2>/dev/null || true
+
+  audit:
+    name: Cargo audit
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: rustsec/audit-check@v2
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+  msrv:
+    name: MSRV check
+    needs: [frontend]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: frontend-dist
+          path: frontend/dist
+      - uses: dtolnay/rust-toolchain@1.89.0
+      - run: cargo check --workspace --locked

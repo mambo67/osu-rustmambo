@@ -5,6 +5,7 @@ import type {
   AuditLogEntry,
   AuthUser,
   BeatmapRow,
+  InviteCodeRow,
   RoleName,
 } from "../types";
 import { CountryChip, RoleBadge } from "./Badges";
@@ -31,6 +32,12 @@ interface StaffPanelProps {
   onRoleChange: (userId: number, role: RoleName) => void;
   onBeatmapStatusChange: (md5: string, status: number) => void;
   onSyncAllBeatmaps: () => void;
+  invites?: InviteCodeRow[];
+  issuedResetToken?: { username: string; token: string } | null;
+  onCreateInvite?: () => void;
+  onRevokeInvite?: (code: string) => void;
+  onIssueResetToken?: (userId: number, username: string) => void;
+  onDismissResetToken?: () => void;
 }
 
 export function StaffPanel({
@@ -45,6 +52,12 @@ export function StaffPanel({
   onRoleChange,
   onBeatmapStatusChange,
   onSyncAllBeatmaps,
+  invites = [],
+  issuedResetToken = null,
+  onCreateInvite,
+  onRevokeInvite,
+  onIssueResetToken,
+  onDismissResetToken,
 }: StaffPanelProps) {
   const busy = adminBusy !== null;
 
@@ -76,6 +89,18 @@ export function StaffPanel({
           role={adminStatus.tone === "error" ? "alert" : "status"}
         >
           {adminStatus.text}
+        </div>
+      )}
+
+      {issuedResetToken && (
+        <div className="notice-banner" style={{ marginBottom: 12 }} role="status">
+          <strong>One-time reset token for {issuedResetToken.username}:</strong>{" "}
+          <code>{issuedResetToken.token}</code>{" "}
+          {onDismissResetToken && (
+            <button type="button" className="btn" onClick={onDismissResetToken}>
+              Dismiss
+            </button>
+          )}
         </div>
       )}
 
@@ -120,24 +145,97 @@ export function StaffPanel({
                   )}
                 </td>
                 <td>
-                  {u.role !== "owner" && u.id !== currentUserId ? (
-                    <button
-                      type="button"
-                      className="btn"
-                      disabled={busy}
-                      onClick={() => onRestrictChange(u.id, !u.restricted)}
-                    >
-                      {u.restricted ? "Unrestrict" : "Restrict"}
-                    </button>
-                  ) : (
-                    <span className="muted">—</span>
-                  )}
+                  <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                    {u.role !== "owner" && u.id !== currentUserId ? (
+                      <button
+                        type="button"
+                        className="btn"
+                        disabled={busy}
+                        onClick={() => onRestrictChange(u.id, !u.restricted)}
+                      >
+                        {u.restricted ? "Unrestrict" : "Restrict"}
+                      </button>
+                    ) : (
+                      <span className="muted">—</span>
+                    )}
+                    {onIssueResetToken &&
+                      u.id !== 1 &&
+                      (isOwner || (u.role !== "owner" && u.role !== "admin")) && (
+                        <button
+                          type="button"
+                          className="btn"
+                          disabled={busy}
+                          onClick={() => onIssueResetToken(u.id, u.username)}
+                        >
+                          Reset PW
+                        </button>
+                      )}
+                  </div>
                 </td>
               </tr>
             ))}
           </tbody>
         </table>
       </div>
+
+      <div className="header" style={{ margin: "18px 0 8px" }}>
+        <h3 style={{ margin: 0, fontSize: 15 }}>Invite Codes</h3>
+        {onCreateInvite && (
+          <button
+            type="button"
+            className="btn"
+            disabled={busy}
+            onClick={onCreateInvite}
+          >
+            Create Invite
+          </button>
+        )}
+      </div>
+      {invites.length === 0 ? (
+        <div className="empty-state">No invite codes created yet.</div>
+      ) : (
+        <div className="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Code</th>
+                <th>Uses</th>
+                <th>Expires</th>
+                <th>Status</th>
+                <th>Action</th>
+              </tr>
+            </thead>
+            <tbody>
+              {invites.map((inv) => (
+                <tr key={inv.code}>
+                  <td>
+                    <code>{inv.code}</code>
+                  </td>
+                  <td>
+                    {inv.uses}/{inv.max_uses}
+                  </td>
+                  <td>{inv.expires_at ?? "Never"}</td>
+                  <td>{inv.revoked ? "Revoked" : inv.uses >= inv.max_uses ? "Used" : "Active"}</td>
+                  <td>
+                    {!inv.revoked && onRevokeInvite ? (
+                      <button
+                        type="button"
+                        className="btn"
+                        disabled={busy}
+                        onClick={() => onRevokeInvite(inv.code)}
+                      >
+                        Revoke
+                      </button>
+                    ) : (
+                      <span className="muted">—</span>
+                    )}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
 
       <h3 style={{ margin: "18px 0 8px", fontSize: 15 }}>Cached Beatmaps</h3>
       {beatmaps.length === 0 ? (

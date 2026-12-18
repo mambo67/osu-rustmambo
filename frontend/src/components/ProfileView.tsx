@@ -306,8 +306,8 @@ export function ProfileView({
           </strong>{" "}
           Full frame-by-frame replay simulation is active for <code>osu!standard</code> only (
           <code>simulated_verified</code>); replays in this mode use structural LZMA verification (
-          <code>structural_only</code>) and clean plays on Ranked/Approved maps may count toward
-          this Beta leaderboard.
+          <code>structural_only</code>) and remain unranked in play history without affecting
+          competitive leaderboards.
         </div>
       )}
 

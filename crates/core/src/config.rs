@@ -15,6 +15,8 @@ pub struct ServerConfig {
     pub database_url: String,
     pub data_dir: String,
     pub registration_enabled: bool,
+    #[serde(default)]
+    pub require_invite: bool,
     pub auto_owner_first_user: bool,
     pub owner_username: Option<String>,
     /// Explicit CORS origins allowed to call the Web API in production.
@@ -57,6 +59,7 @@ impl Default for ServerConfig {
             database_url: "sqlite://data/osu_aio.db".to_string(),
             data_dir: "data".to_string(),
             registration_enabled: true,
+            require_invite: false,
             auto_owner_first_user: false,
             owner_username: None,
             allowed_origins: Vec::new(),
