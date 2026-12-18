@@ -13,15 +13,18 @@ An all-in-one **osu!stable** private server compiled into a **single binary**:
 ```text
 osu!RustMambo/
 ├── Cargo.toml
+├── Dockerfile               # Multi-stage build (Node 22 + Rust) -> non-root Debian runtime
 ├── LICENSE
+├── SECURITY.md              # Vulnerability reporting policy & scope
 ├── config.example.toml
+├── docker-compose.yml       # Localhost-bound Compose setup with named volume
 ├── start.sh                 # Helper script to run osu-aio-server + cloudflared
 ├── crates/
 │   ├── bancho-protocol/     # Binary packet reader/writer & Bancho packet codec
 │   ├── core/                # Config, Auth, Rijndael-256, SQLite (sqlx + migrations), rosu-pp, replay simulator
 │   └── server/              # Axum entrypoint, Bancho, /web/*, beatmap cache, /api/*, E2E/stress tests, rust-embed
 ├── deploy/                  # systemd unit templates for server and cloudflared
-├── scripts/                 # WAL backup/restore, healthcheck, and RX fallback/rollback helpers
+├── scripts/                 # WAL backup/restore, healthcheck, Docker gate, and rollback/preflight helpers
 └── frontend/                # React + TypeScript + Vite SPA (built into frontend/dist/)
 ```
 
@@ -150,6 +153,8 @@ All JSON error responses use the shape `{ "error": "..." }`. Public endpoints ne
 | `GET /api/clans` | Clan leaderboard by total member PP (`total_pp DESC, member_count DESC`); `GET /api/leaderboard` and `GET /api/scores/recent` rows also carry `clan_tag` |
 | `GET /api/clans/{id}` | Clan detail + members (`clan_role`, `pp`, `online`; never `email`) |
 | `GET /api/multiplayer` | Live multiplayer rooms (`has_password` only — never the room `password` or `email`), slots with status/team/user/mods |
+| `GET /api/matches` | Recent multiplayer match history (public summary; never room passwords or emails) |
+| `GET /api/matches/{id}` | Single multiplayer match detail including per-game scores (never room passwords or emails; `404` if unknown) |
 | `GET /api/beatmaps` | Cached beatmap list (used by the Staff panel) |
 | `GET /api/beatmaps/search?q=&mode=&status=&min_stars=&max_stars=&sort=&has_scores=&limit=&offset=` | Beatmap browser search over locally cached metadata only (never queries a mirror). `q` matches title/artist/version/creator as a case-insensitive substring (LIKE wildcards are escaped); `mode` is `0..=3`; `status` is `2`=Ranked, `3`=Approved, `4`=Qualified, `5`=Loved, `0`=Pending; `sort` is `default` (scores first, then Ranked → Approved → Qualified → Loved → Pending, then stars), `stars_desc`, `stars_asc`, `bpm_desc`, or `title_asc`; `has_scores=1` (or `true`) keeps only maps with real player scores on this server; `limit` defaults to 24 (clamped to `1..=50`), `offset` defaults to 0. Returns `{ "items": [...], "total": n, "limit": n, "offset": n }`, where each item has the public map fields plus `score_count` (scores stored on this server, excluding BanchoBot) |
 | `GET /api/beatmaps/{md5}?mode=0..3&rx=1&limit=` | Beatmap metadata plus its local leaderboard and `difficulties` (all cached difficulties of the same `set_id`, ordered by mode then stars, for the difficulty switcher; `[]` when `set_id <= 0`). Returns `404` when the map is not cached locally (never synced or unsubmitted); this public endpoint deliberately does not fetch from a mirror on demand |
@@ -171,7 +176,7 @@ Send the web session token as `Authorization: Bearer <token>`.
 | `POST /api/users/me/banner` | User | Upload a custom profile banner (multipart field `banner` or raw body). Accepts PNG/JPEG/WebP up to 4 MiB; decoded with allocation/dimension limits, center-cropped, resized to **1200×320**, encoded as **PNG** and stored atomically under `data/banners/` (included in backup snapshots). Returns a versioned `banner_url` |
 | `DELETE /api/users/me/banner` | User | Remove the custom profile banner |
 | `PATCH /api/users/me/profile` | User | Edit own `bio` (plain text, ≤ 500 chars, no control characters except newlines) and/or `country` (2-letter code, not `XX`); syncs the Bancho session country when online |
-| `POST /api/users/me/password` | User | Change password (`current_password` verified, `new_password` 8–128 chars, rate-limited); revokes the account's other web sessions |
+| `POST /api/users/me/password` | User | Change password (`current_password` verified, `new_password` 8–128 chars, rate-limited); revokes the account's other web sessions and disconnects any active Bancho session |
 | `GET /api/users/me/friends` | User | Own friends (`id`, `username`, `country`, `role`, `online`, `mutual`; never `email`) |
 | `POST /api/users/{id}/friend` | User | Add a friend; syncs the Bancho `FriendsList` packet when online. Returns `{ok, friend: true, mutual}` |
 | `DELETE /api/users/{id}/friend` | User | Remove a friend; syncs Bancho when online. Returns `{ok, friend: false, mutual: false}` |
@@ -182,6 +187,8 @@ Send the web session token as `Authorization: Bearer <token>`.
 | `POST /api/beatmaps/sync?md5=` | Admin/Owner | Re-sync one beatmap (with `md5`) or all cached beatmaps from the Bancho mirrors |
 | `GET /api/admin/users` | Admin/Owner | List accounts for the Staff panel |
 | `PATCH /api/admin/users/{id}/role` | Owner | Change a user's role |
+| `PATCH /api/admin/users/{id}/restrict` | Admin/Owner | Restrict or unrestrict a player (cannot target BanchoBot, yourself, or Owners); kicks active Bancho/multiplayer/spectator sessions |
+| `GET /api/admin/audit` | Admin/Owner | List recent admin audit log entries (role changes, restrict/unrestrict, beatmap status overrides) |
 | `PATCH /api/admin/beatmaps/{md5}/status` | Admin/Owner | Override a cached beatmap's ranked status |
 
 ### Mirror negative cache
@@ -190,20 +197,22 @@ Beatmap lookups that do reach the Bancho mirrors (score submission, osu!direct, 
 
 ## Security, Backup & Operations
 
+See [SECURITY.md](SECURITY.md) for reporting vulnerabilities.
+
 ### Network, Auth & Role Safety
 
 - `config.example.toml` and `ServerConfig::default()` bind to `127.0.0.1:8080` by default when running behind a local Cloudflare Tunnel / reverse proxy.
-- Public user endpoints strip private emails; `/api/auth/login` and `/api/auth/register` only honor `CF-Connecting-IP` / `X-Forwarded-For` when the TCP peer matches `trusted_proxies` (loopback by default).
+- Public user endpoints strip private emails; auth rate limiting (`/api/auth/login`, `/api/auth/register`, `/api/users/me/password`, Bancho login `POST /`, and `/web/osu-getreplay.php`) only honors `CF-Connecting-IP` / `X-Forwarded-For` when the TCP peer matches `trusted_proxies` (loopback by default). Unexpected `500` responses log details server-side and return a generic `"internal server error"` JSON body.
 - Web bearer sessions expire after 24h, CORS enforces exact `allowed_origins` (no wildcard subdomains), and role edits use `BEGIN IMMEDIATE` atomic transactions (`update_user_role_atomic`) preventing concurrent self-demotion or removing the last Owner.
 
 ### SQLite WAL Concurrency, Backup & Restore
 
 - Score persistence (`save_score_and_update_stats`) and stat recalculation (`recalculate_all_ranking_stats`) use `BEGIN IMMEDIATE` transactions with a 5-second `busy_timeout` to avoid SQLite WAL read-to-write upgrade deadlocks under concurrent load.
-- At startup, the RX server rebuilds Standard (`mode = 0`) `total_score` and `playcount` for both Vanilla and RX from all stored attempts (including unverified plays, with RX attempts counted toward RX only) without editing scores or granting eligibility to historical attempts; other modes keep their existing counters.
+- When the stats schema version changes (or when `--rebuild-stats` is passed), the server rebuilds Standard (`mode = 0`) `total_score` and `playcount` for both Vanilla and RX from all stored attempts (including unverified plays, with RX attempts counted toward RX only) without editing scores or granting eligibility to historical attempts; other modes keep their existing counters.
 - These Linux scripts use Python 3 and the default paths under the project root. Keep `scripts/snapshot.py` beside both shell scripts. Use the same filesystem for `data/`, staging and `rollback/`. The backup job can run online. **Stop the target server before restore or rollback** and keep it stopped until verification is complete. The script lock only coordinates these maintenance scripts.
-- `./scripts/backup.sh` uses the SQLite backup API on `data/osu_aio.db`, checks database integrity and required tables, then includes `config.toml` if present, replay and avatar archives (excluding `*.tmp`), a format marker and `SHA256SUMS`. It publishes the completed snapshot under `backups/YYYYMMDD-HHMMSS` (UTC, override with `BACKUP_DIR`). Files are private. The database and media are copied in sequence, so pause uploads if an exact cross-file cutoff is required.
+- `./scripts/backup.sh` uses the SQLite backup API on `data/osu_aio.db`, checks database integrity and required tables, then includes `config.toml` if present, replay, avatar, and banner archives (excluding `*.tmp`), a format marker and `SHA256SUMS`. It publishes the completed snapshot under `backups/YYYYMMDD-HHMMSS` (UTC, override with `BACKUP_DIR`). Files are private. The database and media are copied in sequence, so pause uploads if an exact cross-file cutoff is required.
 - After a successful backup, retention removes only marked snapshot directories older than 14 days. Legacy, unmarked backups require manual retention. Checkpoint directories are independent of this policy.
-- `./scripts/restore.sh <snapshot_dir> [target_root]` verifies checksums, validates a staged database and unpacks both archives before changing any target files. Each included media directory replaces its counterpart, even when empty. Legacy backups with no marker or manifest are accepted with a warning. Omitted legacy media and missing configuration are preserved. Other data such as beatmap caches is left alone.
+- `./scripts/restore.sh <snapshot_dir> [target_root]` verifies checksums, validates a staged database and unpacks all included archives before changing any target files. Each included media directory replaces its counterpart, even when empty. Legacy backups with no marker or manifest are accepted with a warning. Omitted legacy media and missing configuration are preserved. Other data such as beatmap caches is left alone.
 - On a file swap error the script reverses completed moves. On success it prints a private checkpoint under `<target_root>/rollback/` containing the previous files, including SQLite sidecars. Run `./scripts/restore.sh --rollback <checkpoint_dir>` to reverse that restore. The checkpoint is consumed and the displaced files are saved in a new checkpoint. Keep adequate disk space and remove obsolete checkpoints manually after verification. The set of renames is not atomic across a power loss or a forced process kill.
 - `python3 -B scripts/test-snapshot.py` exercises the scripts on disposable fixtures.
 
@@ -293,7 +302,7 @@ The separate moderation allowlist remains authoritative for operational use.
 
 ```bash
 python3 -B scripts/test-rollback-harness.py
-python3 -B scripts/test-rx-rollback.py --matrix \\
+python3 -B scripts/test-rx-rollback.py --matrix \
   "$vanilla" "$stable" "$candidate" "$stable_compat" "$vanilla_compat"
 # Single route
 python3 -B scripts/test-rx-rollback.py "$vanilla" "$candidate" "$stable_compat"
@@ -342,6 +351,7 @@ The `.github/workflows/ci.yml` workflow is configured to run on pushes to `main`
 - **Frontend job:** installs with `npm ci`, runs `npm test`, type-checks with `npx tsc --noEmit -p tsconfig.json`, builds `frontend/dist`, and uploads the result for `rust-embed`.
 - **Rust job:** downloads the frontend artifact, verifies version consistency, runs `cargo fmt --all --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo test --workspace --locked`, and `cargo build --release --locked --bin osu-aio-server`.
 - The Rust job then runs the frontend integration suite with `scripts/ci-integration.sh`, which starts a **temporary** server on loopback with a temporary database and config, and stops only the process it created.
+- **Docker job (`ubuntu-24.04`):** runs the workflow mock suite (`python3 -B scripts/test-docker-workflow.py`) and `scripts/docker-runtime-gate.sh` (builds the image once, tests health/commit, non-root user, registration, avatar/banner/replay persistence across restart and container recreation, graceful shutdown, and offline SQLite/migration-ledger verification; never pushes).
 
 CI does not use production secrets, the production VPS, or the production database. The workflow results should be checked in the GitHub Actions run; a local pass does not by itself prove the hosted workflow passed.
 
@@ -386,7 +396,7 @@ SANDBOX_API_BASE=http://127.0.0.1:18080 npm run test:integration
 Release tags must use `vX.Y.Z` or a prerelease form such as `vX.Y.Z-rc.1`. Before a tag is pushed, the workspace version in `Cargo.toml`, the locked workspace versions in `Cargo.lock`, `frontend/package.json`, and `frontend/package-lock.json` must all match:
 
 ```bash
-bash scripts/check-version-consistency.sh v0.3.0
+bash scripts/check-version-consistency.sh v0.4.1
 ```
 
 The `.github/workflows/release.yml` workflow:
@@ -398,13 +408,14 @@ The `.github/workflows/release.yml` workflow:
 5. Verifies the packaged archive on **Ubuntu 24.04** before publishing.
 6. Rechecks that the tag still points to the verified commit, verifies checksums again, and only then publishes the GitHub Release.
 7. Refuses to overwrite an existing release unless a manual dispatch explicitly sets `overwrite=true`.
+8. Builds the Docker image on **Ubuntu 24.04** through `scripts/docker-runtime-gate.sh` and, only if the gate passes, logs in to GHCR and publishes that exact verified image ID via `scripts/docker-publish-tested.sh` (skipping `:latest` for prereleases).
 
 ### Manual Release Dispatch
 
 Use an existing tag; the workflow does not create tags. Manual dispatch requires a tag that includes the release verification scripts (`v0.1.2` onward; earlier tags `v0.1.0` and `v0.1.1` predate them):
 
 ```bash
-gh workflow run release.yml -f tag=v0.3.0
+gh workflow run release.yml -f tag=v0.4.1
 ```
 
 To intentionally replace an existing release, add `-f overwrite=true`. Leave it unset for a normal release. The workflow re-checks the tag and commit immediately before publishing.
@@ -423,8 +434,8 @@ Download both the `.tar.gz` and the release `SHA256SUMS` asset, then verify the 
 
 ```bash
 sha256sum -c SHA256SUMS
-tar -xzf osu-rustmambo-v0.3.0-linux-x86_64.tar.gz
-cd osu-rustmambo-v0.3.0-linux-x86_64
+tar -xzf osu-rustmambo-v0.4.1-linux-x86_64.tar.gz
+cd osu-rustmambo-v0.4.1-linux-x86_64
 sha256sum -c SHA256SUMS
 ./osu-aio-server --version
 ```
@@ -451,11 +462,11 @@ Production-only files such as `config.toml`, `.env`, tokens, databases, `data/`,
 
 The bundled systemd templates assume the extracted package is installed at `/opt/osu-rustmambo` with the binary at `/opt/osu-rustmambo/osu-aio-server`. Adjust `WorkingDirectory`, `ExecStart`, and `User` if you install it elsewhere; the release package does not include a real `config.toml`. Store the tunnel token at `/home/YOUR_USER/.config/cloudflared/tunnel.token` with mode `600` (or change the path in the unit and in `start.sh`). The units use `--token-file`; never use `--token`, because process arguments are visible to other local users and may be captured by logs.
 
-### Moderation: Restrict & Audit Log
+## Moderation: Restrict & Audit Log
 
 Admins/Owners can restrict a player from the staff panel (`PATCH /api/admin/users/{id}/restrict`; BanchoBot, yourself and Owners cannot be restricted). Restricted players are hidden from leaderboards, global/country rank, beatmap standings, recent activity, player search and clan PP totals; their public profile returns `404` (the account owner and Admin/Owner can still view it, with a `restricted` flag). In game they cannot use public chat or create/join multiplayer rooms (PM to BanchoBot still works), and their scores never trigger the Discord score feed. Role changes, restrict/unrestrict and beatmap status changes are recorded in an **Admin Audit Log** (`GET /api/admin/audit`, Admin/Owner only) shown in the staff panel.
 
-### Docker
+## Docker
 
 ```bash
 docker compose up -d                 # builds the image, serves on 127.0.0.1:8080
@@ -464,7 +475,7 @@ OSU_BIND=0.0.0.0 OSU_PORT=8080 OSU_DOMAIN=example.com docker compose up -d
 
 Inside the container the server binds `0.0.0.0` via `OSU_HOST` (native installs keep the `127.0.0.1` default; `OSU_PORT`/`OSU_DOMAIN`/`OSU_DATA_DIR` also override `config.toml`). Compose publishes only on host localhost by default and stores the database, replays, avatars and banners in the named `osu-data` volume (non-root ownership, persists across restarts). The multi-stage `Dockerfile` builds the frontend (Node 22) and the Rust binary, then runs it as a non-root user with a `/api/health` healthcheck. Release tags also publish `ghcr.io/<owner>/osu-rustmambo:<tag>` (plus `:latest` for non-prereleases) from CI, built from the same verified commit as the release.
 
-### Rollback / Fallback Binaries
+## Rollback / Fallback Binaries
 
 Follow [the moderation preflight](#moderation-preflight) for every target. Building a fallback grants no automatic approval.
 
@@ -492,6 +503,7 @@ This project is built with the following open-source libraries, tools, and proto
 - **[reqwest](https://github.com/seanmonstar/reqwest)** (`0.12.28`) — HTTP client for beatmap mirror lookups and `.osu` downloads
 - **[argon2](https://github.com/RustCrypto/password-hashes/tree/master/argon2)** (`0.5.3`) — Argon2id password hashing
 - **[lzma-rs](https://github.com/gendx/lzma-rs)** (`0.3.0`) — Pure-Rust LZMA replay stream decompression and verification
+- **[image](https://github.com/image-rs/image)** (`0.25.10`) — Image decoding, resizing, and PNG re-encoding for custom avatars and banners
 - **[md5](https://github.com/stainless-steel/md5)** (`0.7.0`) — MD5 digest compatibility for osu!stable client logins
 - **[rand_core](https://github.com/rust-random/rand)** (`0.6.4`) — Cryptographic RNG trait (`OsRng`) for password salts
 - **[serde](https://github.com/serde-rs/serde)** (`1.0.230`) — Serialization and deserialization framework
