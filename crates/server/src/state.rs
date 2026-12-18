@@ -46,6 +46,7 @@ pub struct BanchoSession {
     pub channels: HashSet<String>,
     /// Beatmap from the player's latest `/np` / `!np`, for `!with`.
     pub last_np_beatmap_id: Option<i64>,
+    pub restricted: bool,
     pub queue: Vec<u8>,
     pub last_ping: DateTime<Utc>,
 }
@@ -165,6 +166,20 @@ fn check_sliding_window(
     true
 }
 
+/// Match-history persistence state, independent of the live room so it
+/// survives disband until every queued round is written.
+#[derive(Default)]
+pub struct MpPersistState {
+    pub db_match_id: Option<i64>,
+    pub persisted_rounds: std::collections::HashSet<u64>,
+    pub in_flight_rounds: std::collections::HashSet<u64>,
+    pub queue: std::collections::VecDeque<crate::multiplayer::PendingMatchGame>,
+    pub worker_running: bool,
+    pub closed: bool,
+}
+
+pub type MpPersistLocks = Arc<DashMap<(i32, u64), Arc<std::sync::Mutex<MpPersistState>>>>;
+
 /// Shared application state passed to all Axum handlers.
 #[derive(Clone)]
 pub struct AppState {
@@ -211,6 +226,13 @@ pub struct AppState {
     pub failed_auth_user_limits: Arc<DashMap<String, VecDeque<std::time::Instant>>>,
     /// Multiplayer action rate limits keyed by `action:user_id`.
     pub mp_rate_limits: Arc<DashMap<String, VecDeque<std::time::Instant>>>,
+    pub pp_recalc_inflight: Arc<DashSet<String>>,
+    /// Serializes match-history writes per room lifetime (match_id, generation).
+    pub mp_persist_locks: MpPersistLocks,
+    pub mp_room_generation: Arc<std::sync::atomic::AtomicU64>,
+    pub mp_workers: Arc<std::sync::atomic::AtomicUsize>,
+    pub mp_workers_done: Arc<tokio::sync::Notify>,
+    pub mp_persist_failed: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl AppState {
@@ -248,6 +270,12 @@ impl AppState {
             failed_auth_ip_limits: Arc::new(DashMap::new()),
             failed_auth_user_limits: Arc::new(DashMap::new()),
             mp_rate_limits: Arc::new(DashMap::new()),
+            pp_recalc_inflight: Arc::new(DashSet::new()),
+            mp_persist_locks: Arc::new(DashMap::new()),
+            mp_room_generation: Arc::new(std::sync::atomic::AtomicU64::new(1)),
+            mp_workers: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            mp_workers_done: Arc::new(tokio::sync::Notify::new()),
+            mp_persist_failed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
 
@@ -723,6 +751,7 @@ impl AppState {
             pp,
             channels: HashSet::new(),
             last_np_beatmap_id: None,
+            restricted: false,
             queue: Vec::new(),
             last_ping: Utc::now(),
         }

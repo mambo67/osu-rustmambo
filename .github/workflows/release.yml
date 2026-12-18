@@ -563,3 +563,77 @@ jobs:
           else
             gh release create "$TAG" "$TAR_FILE" SHA256SUMS "${FLAGS[@]}" --verify-tag
           fi
+
+  docker:
+    name: Build and push Docker image to GHCR
+    needs: [prepare, verify-ubuntu-24-04]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+
+    steps:
+      - name: Checkout resolved commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
+
+      - name: Verify checked-out commit
+        env:
+          EXPECTED_SHA: ${{ needs.prepare.outputs.sha }}
+        run: |
+          set -euo pipefail
+          ACTUAL_SHA="$(git rev-parse HEAD)"
+          if [ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]; then
+            echo "Checked-out commit mismatch: got $ACTUAL_SHA, want $EXPECTED_SHA" >&2
+            exit 1
+          fi
+
+      - name: Run Docker workflow mock tests
+        run: python3 -B scripts/test-docker-workflow.py
+
+      # Runtime gate: the exact image must pass before any GHCR login.
+      - name: Build image for runtime test (no push)
+        id: gate
+        env:
+          IMAGE_TAG: osu-rustmambo:gate
+          CONTAINER_PREFIX: osu-gate
+          VOLUME_NAME: osu-gate-data
+          HOST_PORT: "18081"
+          STOP_TIMEOUT: "45"
+          REMOVE_IMAGE_ON_CLEANUP: "0"
+          EXPECTED_COMMIT: ${{ needs.prepare.outputs.sha }}
+          EXPECTED_VERSION: ${{ needs.prepare.outputs.version }}
+        run: bash scripts/docker-runtime-gate.sh
+
+      - name: Log in to GHCR
+        if: ${{ success() && steps.gate.outcome == 'success' && steps.gate.outputs.image_id != '' }}
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Tag and push tested image
+        if: ${{ success() && steps.gate.outcome == 'success' && steps.gate.outputs.image_id != '' }}
+        env:
+          IMAGE_TAG: osu-rustmambo:gate
+          EXPECTED_IMAGE_ID: ${{ steps.gate.outputs.image_id }}
+          OWNER: ${{ github.repository_owner }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
+        run: |
+          # Tag and docker push the exact gate-verified image ID without rebuilding.
+          bash scripts/docker-publish-tested.sh
+
+      - name: Cleanup sandbox resources
+        if: always()
+        env:
+          OWNER: ${{ github.repository_owner }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          OWNER_LC="${OWNER,,}"
+          docker rm -f osu-gate-a osu-gate-b 2>/dev/null || true
+          docker volume rm osu-gate-data 2>/dev/null || true
+          docker rmi osu-rustmambo:gate "ghcr.io/${OWNER_LC}/osu-rustmambo:${TAG}" "ghcr.io/${OWNER_LC}/osu-rustmambo:latest" 2>/dev/null || true

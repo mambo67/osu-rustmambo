@@ -103,7 +103,7 @@ Spectator mode uses the standard Bancho packets (`StartSpectating`/`StopSpectati
 
 ### Multiplayer Lobby
 
-Full osu!stable multiplayer (Bancho v19) runs in memory on the server: lobby listing with masked room passwords (`""` = open, `" "` = protected; the real password is only sent to room members), create/join/part, slot move/lock (locking an occupied slot kicks), ready/not-ready/no-map, team switching, host settings/password changes (resetting Ready), freemods with speed mods on the match, host transfer, invites via `osump://` PM links, and the full gameplay lifecycle (start → load complete → all loaded → skip → score frames with the slot byte forced to the sender's real slot → failed → complete → back to lobby). `#multiplayer` chat is isolated per room and supports `!mp settings`, `!mp abort` (host) and `!mp host <username>` (host/admin). Live rooms are also visible on the web **Multiplayer** tab.
+Full osu!stable multiplayer (Bancho v19) runs in memory on the server: lobby listing with masked room passwords (`""` = open, `" "` = protected; the real password is only sent to room members), create/join/part, slot move/lock (locking an occupied slot kicks), ready/not-ready/no-map, team switching, host settings/password changes (resetting Ready), freemods with speed mods on the match, host transfer, invites via `osump://` PM links, and the full gameplay lifecycle (start → load complete → all loaded → skip → score frames with the slot byte forced to the sender's real slot → failed → complete → back to lobby). `#multiplayer` chat is isolated per room and supports the full referee command set (host/admin): `!mp help`, `!mp settings`, `!mp map <beatmap_id>`, `!mp mods <mods|freemod>`, `!mp freemod <on|off>`, `!mp kick <username>`, `!mp start [seconds]` (cancellable countdown), `!mp timer <seconds>`, `!mp aborttimer`, `!mp abort`, `!mp host <username>` and `!mp hostrotate <on|off>` (auto-rotate host after each finished game). Finished games are persisted as **Match History** (`GET /api/matches`, `GET /api/matches/{id}` — scores per game, never room passwords or emails) and shown under the live rooms on the web **Multiplayer** tab.
 
 ## Ranking Policy, Anti-Cheat & osu!standard (RX)
 
@@ -114,7 +114,7 @@ Full osu!stable multiplayer (Bancho v19) runs in memory on the server: lobby lis
   - **Vanilla Competitive Ranking (`is_score_ranking_eligible`):** Competitive PP, `ranked_score`, `top_scores`, `/api/leaderboard`, `global_rank`, and Bancho rankings include *only* personal-best ranked plays (`status = 2`) with no unranked mods (`Relax`, `Autoplay`, `Autopilot`, `Cinema`, `Target`, `ScoreV2`) and `verification_status = 'simulated_verified'` for `osu!standard` (`mode = 0`), or `'simulated_verified' | 'structural_only'` for non-standard modes (`Taiko`/`Catch`/`Mania`).
   - **Standalone `osu!standard (RX)` Leaderboard (`is_score_rx_ranking_eligible`, `user_stats_rx`):** Personal-best ranked `osu!standard` plays with `MOD_RELAX` (`mods & 128 != 0`), excluding `Autoplay`/`Autopilot`/`Cinema`/`Target`/`ScoreV2`, and verified via `cursor_simulated` earn `rosu-pp` Relax PP in a dedicated `user_stats_rx` table exposed via `?rx=1` (`/api/leaderboard?mode=0&rx=1`, `/api/users/{id}?mode=0&rx=1`, `/api/scores/recent?rx=1`), keeping Vanilla stats and Bancho Vanilla sessions isolated. RX plays submitted without a replay payload are saved as `'unverified'` history with `ranking_eligible: false` and `0` PP.
   - **Unranked & History Preservation:** Players with zero ranking-eligible scores in a ruleset receive `global_rank: null` (`Unranked`) and are omitted from competitive leaderboards. Legacy `'unverified'` and non-eligible plays remain preserved in `recent_scores` and score history — never deleted, never reclassified, and never allowed to inflate competitive stats.
-- **Map Status Rules:** Qualified and Loved maps can retain local personal bests (`pp = 0.0`), while only Ranked and Approved cached maps count toward global rank, competitive PP, ranked score, and eligible activity. Legacy PBs with no cached metadata retain their prior classification until a map is cached. Updating a map's status recalculates the affected players in the same transaction; note that if a Qualified or Loved map is later promoted to Ranked/Approved, existing `pp = 0.0` scores do not retroactively recompute PP from `.osu`.
+- **Map Status Rules:** Qualified and Loved maps can retain local personal bests (`pp = 0.0`), while only Ranked and Approved cached maps count toward global rank, competitive PP, ranked score, and eligible activity. Legacy PBs with no cached metadata retain their prior classification until a map is cached. Updating a map's status recalculates the affected players in the same transaction; when a map is promoted to Ranked/Approved (admin panel or `!rank`), a background task recomputes PP from the cached `.osu` for existing scores on that map and refreshes the affected players' Vanilla/RX stats without blocking the admin response.
 
 ### osu!standard (RX) Web & In-Game Beatmap Leaderboards
 
@@ -207,23 +207,113 @@ Beatmap lookups that do reach the Bancho mirrors (score submission, osu!direct, 
 - On a file swap error the script reverses completed moves. On success it prints a private checkpoint under `<target_root>/rollback/` containing the previous files, including SQLite sidecars. Run `./scripts/restore.sh --rollback <checkpoint_dir>` to reverse that restore. The checkpoint is consumed and the displaced files are saved in a new checkpoint. Keep adequate disk space and remove obsolete checkpoints manually after verification. The set of renames is not atomic across a power loss or a forced process kill.
 - `python3 -B scripts/test-snapshot.py` exercises the scripts on disposable fixtures.
 
-### RX Migration, Upgrade & Rollback
+### RX migration and rollback safety
 
-**The original `60c41ff` binary cannot open a database after migration `0003`.** Prepare the compatible Vanilla fallback binary (`60c41ff-rx-compat`, which embeds migration `0003`) before upgrading. The helper needs the `60c41ff` Git object and cached Cargo dependencies, and builds into a separate target directory (pass `--debug` as the second argument for sandbox QA):
+The original pre-RX executable cannot open a database upgraded past migration 0002.
+The compatibility builder embeds all current migrations into older code. That
+preserves data, but the old code does not enforce account restrictions.
+
+#### Moderation preflight
+
+Use the reviewed checkout and Python 3.11+ on Linux. Supply the actual SQLite
+database and executable. Read-only inspection never executes the target.
 
 ```bash
-sandbox=$(mktemp -d)
-env -u CARGO_TARGET_DIR scripts/build-rx-fallback.sh "$sandbox/vanilla"
-python3 scripts/test-rx-rollback.py /path/to/original /path/to/rx "$sandbox/vanilla"
+python3 -B scripts/rollback-preflight.py "$database" "$target_binary"
+python3 -B scripts/rollback-preflight.py "$database" "$target_binary" --rehearse
 ```
 
-The fallback builder gives the temporary core crate a separate Cargo feature keyed to migration 0003. Before exporting the binary it checks the version suffix and the SQLx migration checksum on an empty disposable database.
+The gate reads committed WAL data in one transaction. It verifies integrity,
+foreign keys, the SQLx ledger and checksums, and the schema for the reviewed
+Vanilla (0002), v0.3.1 (0006) and current (0007) snapshots. The rehearsal first
+checks the staged executable and the source snapshot. Only on success does it
+run `--migrate-only` on a disposable copy of that snapshot. It checks the
+resulting schema, restricted account IDs and full audit log for changes. No installed binary is switched. No service is started.
 
-The test starts the RX candidate with `--version` in an isolated empty directory (verifying it is read-only and never touches SQLite), then uses `--migrate-only` to exercise forward upgrade, fallback, re-upgrade, and restart, including a simulated play during fallback.
+| Exit | Meaning |
+| --- | --- |
+| 0 | Allowed for this exact artifact and snapshot. With `--rehearse`, the isolated migration also passed. |
+| 1 | Database, migration, integrity or rehearsal error. Stop and investigate. |
+| 2 | Blocked. The executable is unverified or cannot enforce existing restrictions. |
 
-> **Important:** `--version` on the new RX binary is read-only, whereas the `60c41ff-rx-compat` fallback binary still inherits `60c41ff`'s startup flow and runs migrations before `--version`. Always inspect the fallback binary's version inside an empty temporary directory (`(cd "$(mktemp -d)" && /path/to/vanilla-compat --version)`), **never** inside the live production folder.
+The trust anchor is the SHA256 allowlist in `scripts/rollback-preflight.py`.
+Keep the checkout and migration files under trusted change control. The two
+reviewed artifacts share the base commit `7cfffb6` and report version 0.3.1.
 
-For an actual release, keep a verified database backup and stage the tested compatibility binary as the rollback target (verifying its SHA256 and `-rx-compat` version suffix). A deployment script that restores the unmodified `60c41ff` executable is **not compatible**. Fallback runs the previous Vanilla logic and hides the separate RX UI while keeping migration `0003` and the database intact; reopening with RX reconciles play totals.
+| Reviewed artifact | SHA256 | Enforces restrictions |
+| --- | --- | --- |
+| 7A.1 sandbox Release | `a42d030336cb43277f66a689dcecd4232b31ca2a218df34655272688a2bdeab6` | Yes |
+| v0.3.1-compat Release | `9564ca8ae538c0ce49f7069a31d1d0a0e3cc51cd1334c4368555c89eb0a87e9d` | No |
+
+An unknown digest blocks even with zero restricted users. A rebuild can produce
+a new digest. Before reviewing a new pin, establish its build provenance, check
+the embedded migration checksums on a fresh database, and verify moderation
+behavior with normal and restricted accounts in isolation. Review the digest
+and capability together. Never import these claims from a caller-supplied
+manifest. The reviewed sandbox build is not an approval to deploy.
+
+#### Recovery procedure
+
+1. Stop writers before the final check. Keep them stopped while verifying the
+   exact database and executable. Save and verify a fresh WAL-safe backup.
+2. Run preflight and the rehearsal above. Any change to the database or binary
+   invalidates the result. Repeat the check before any separately authorized
+   switch. A successful check cannot protect a later, independent file swap.
+3. On a block, keep the service offline or use a verified build that enforces
+   restrictions. Preserve restriction flags, audit history and the migration
+   ledger. Never clear them to pass the gate.
+4. If recovery requires a restore, preserve the current state first. Restore
+   a verified snapshot into an isolated directory using the backup procedure
+   above. Check restrictions, audit records, scores and match history. An old
+   snapshot may omit newer plays and moderation decisions. Reconcile those
+   changes before reopening access.
+5. Before re-upgrade, back up again, rehearse the reviewed candidate on a
+   copy, verify migration history and enforcement, and test restart and reads
+   in isolation. Reopen access only after verification and separate approval.
+
+Run the behavioral suite with both reviewed artifacts. Without the two paths
+only the portable checks run. The technical compatibility harness
+`scripts/test-rx-rollback.py` is a separate synthetic-data test. It deliberately
+exercises older behavior and does not authorize a rollback.
+
+```bash
+python3 -B scripts/test-rollback-preflight.py --candidate "$candidate" --fallback "$fallback"
+```
+
+#### Release rollback matrix (sandbox only)
+
+Run Python 3.11+ and GNU `readelf` in the development checkout. Use the original
+Vanilla and v0.3.1 releases for the two starting schemas. Both compatibility
+builds must embed all seven migrations. The candidate must match the workspace
+version and Git HEAD. The harness checks each SHA256 against the reviewed
+Release artifacts in `scripts/test-rx-rollback.py` before running any probe.
+Rebuilding or changing the candidate commit requires review of the new
+artifact and its provenance. Never copy pins from an unverified input.
+The separate moderation allowlist remains authoritative for operational use.
+
+```bash
+python3 -B scripts/test-rollback-harness.py
+python3 -B scripts/test-rx-rollback.py --matrix \\
+  "$vanilla" "$stable" "$candidate" "$stable_compat" "$vanilla_compat"
+# Single route
+python3 -B scripts/test-rx-rollback.py "$vanilla" "$candidate" "$stable_compat"
+```
+
+| Initial database | Fallback after candidate upgrade | Recovery |
+| --- | --- | --- |
+| Vanilla 0002 | v0.3.1-compat | Candidate twice |
+| Vanilla 0002 | Vanilla-compat | Candidate twice |
+| v0.3.1 0006 | v0.3.1-compat | Candidate twice |
+
+Each route uses fresh temporary files and loopback ports. It checks the
+moderation gate separately, then exercises the fallback on synthetic restricted
+data. Registration is a real HTTP write. The additional RX score is a SQL
+fixture. Recovery explicitly runs `--rebuild-stats` and checks the player ID,
+username, scores, community data, migration checksums and SQLite integrity
+after restarts. Vanilla-compat can terminate by SIGTERM (reported as
+`LEGACY_SIGNAL_TERMINATION`). The candidate and v0.3.1-compat must exit cleanly.
+Never run the original Vanilla `--version` probe in a live server directory
+because it opens and migrates SQLite before reading the flag.
 
 ### Healthcheck, Build Tracking & Testing
 
@@ -361,9 +451,28 @@ Production-only files such as `config.toml`, `.env`, tokens, databases, `data/`,
 
 The bundled systemd templates assume the extracted package is installed at `/opt/osu-rustmambo` with the binary at `/opt/osu-rustmambo/osu-aio-server`. Adjust `WorkingDirectory`, `ExecStart`, and `User` if you install it elsewhere; the release package does not include a real `config.toml`. Store the tunnel token at `/home/YOUR_USER/.config/cloudflared/tunnel.token` with mode `600` (or change the path in the unit and in `start.sh`). The units use `--token-file`; never use `--token`, because process arguments are visible to other local users and may be captured by logs.
 
+### Moderation: Restrict & Audit Log
+
+Admins/Owners can restrict a player from the staff panel (`PATCH /api/admin/users/{id}/restrict`; BanchoBot, yourself and Owners cannot be restricted). Restricted players are hidden from leaderboards, global/country rank, beatmap standings, recent activity, player search and clan PP totals; their public profile returns `404` (the account owner and Admin/Owner can still view it, with a `restricted` flag). In game they cannot use public chat or create/join multiplayer rooms (PM to BanchoBot still works), and their scores never trigger the Discord score feed. Role changes, restrict/unrestrict and beatmap status changes are recorded in an **Admin Audit Log** (`GET /api/admin/audit`, Admin/Owner only) shown in the staff panel.
+
+### Docker
+
+```bash
+docker compose up -d                 # builds the image, serves on 127.0.0.1:8080
+OSU_BIND=0.0.0.0 OSU_PORT=8080 OSU_DOMAIN=example.com docker compose up -d
+```
+
+Inside the container the server binds `0.0.0.0` via `OSU_HOST` (native installs keep the `127.0.0.1` default; `OSU_PORT`/`OSU_DOMAIN`/`OSU_DATA_DIR` also override `config.toml`). Compose publishes only on host localhost by default and stores the database, replays, avatars and banners in the named `osu-data` volume (non-root ownership, persists across restarts). The multi-stage `Dockerfile` builds the frontend (Node 22) and the Rust binary, then runs it as a non-root user with a `/api/health` healthcheck. Release tags also publish `ghcr.io/<owner>/osu-rustmambo:<tag>` (plus `:latest` for non-prereleases) from CI, built from the same verified commit as the release.
+
+### Rollback / Fallback Binaries
+
+Follow [the moderation preflight](#moderation-preflight) for every target. Building a fallback grants no automatic approval.
+
+`scripts/build-rx-fallback.sh <output> [--debug] [--base current|vanilla]` builds a schema-compatible fallback from an older commit embedding **all** current migrations byte-for-byte (ledger checksums verified before export). `--base current` (pinned v0.3.1 commit, never HEAD) is the primary rollback path; `--base vanilla` is the legacy pre-RX path. Data (RX, friends, medals, clans, rank history, restricted flags, audit logs, match history) is preserved across fallback and re-upgrade, but fallback code predates restrict enforcement — restricted accounts regain public features while it runs, so it is **not** a moderation-safe fallback.
+
 ## Next Milestones
 
-- Docker packaging and a documented container deployment path
+- (none currently)
 
 ---
 
