@@ -792,28 +792,31 @@ pub async fn submit_score(
         }
     }
 
-    // Push updated Vanilla stats to live Bancho session + peers (keep RX stats isolated).
-    if !is_std_rx {
-        let user_id_i32 = user.id as i32;
-        if let Some(token) = state
-            .user_tokens
-            .get(&user_id_i32)
-            .map(|t| t.value().clone())
-        {
-            let stats_packet = state.sessions.get_mut(&token).map(|mut s| {
-                s.ranked_score = outcome.stats.ranked_score;
-                s.total_score = outcome.stats.total_score;
-                s.accuracy = outcome.stats.accuracy as f32;
-                s.playcount = outcome.stats.playcount as i32;
-                s.global_rank = outcome.new_rank;
-                s.pp = outcome.stats.pp.round().clamp(0.0, u16::MAX as f64) as u16;
-                s.stats_data()
-            });
-            if let Some(pkt) = stats_packet {
-                let mut w = PacketWriter::new();
-                w.write_user_stats(&pkt);
-                state.broadcast_except(None, &w.finish());
+    // Push updated stats to live Bancho session + peers when the score's
+    // ruleset matches the session's active ruleset (keep Vanilla and RX isolated).
+    let user_id_i32 = user.id as i32;
+    if let Some(token) = state
+        .user_tokens
+        .get(&user_id_i32)
+        .map(|t| t.value().clone())
+    {
+        let stats_packet = state.sessions.get_mut(&token).and_then(|mut s| {
+            let session_is_std_rx = s.action.mode == 0 && is_relax_mod(i64::from(s.action.mods));
+            if s.action.mode as i64 != mode || session_is_std_rx != is_std_rx {
+                return None;
             }
+            s.ranked_score = outcome.stats.ranked_score;
+            s.total_score = outcome.stats.total_score;
+            s.accuracy = outcome.stats.accuracy as f32;
+            s.playcount = outcome.stats.playcount as i32;
+            s.global_rank = outcome.new_rank;
+            s.pp = outcome.stats.pp.round().clamp(0.0, u16::MAX as f64) as u16;
+            Some(s.stats_data())
+        });
+        if let Some(pkt) = stats_packet {
+            let mut w = PacketWriter::new();
+            w.write_user_stats(&pkt);
+            state.broadcast_except(None, &w.finish());
         }
     }
 
