@@ -81,12 +81,39 @@ fn serialize_private_user(user: &UserRecord) -> serde_json::Value {
     })
 }
 
+fn ip_matches_entry(peer_ip: IpAddr, entry: &str) -> bool {
+    let entry = entry.trim();
+    if let Some((base, prefix)) = entry.split_once('/') {
+        let Ok(prefix) = prefix.parse::<u8>() else {
+            return false;
+        };
+        return match (peer_ip, base.parse::<IpAddr>()) {
+            (IpAddr::V4(peer), Ok(IpAddr::V4(base))) if prefix <= 32 => {
+                let mask = if prefix == 0 {
+                    0
+                } else {
+                    !0u32 << (32 - prefix)
+                };
+                u32::from(peer) & mask == u32::from(base) & mask
+            }
+            (IpAddr::V6(peer), Ok(IpAddr::V6(base))) if prefix <= 128 => {
+                let mask = if prefix == 0 {
+                    0
+                } else {
+                    !0u128 << (128 - prefix)
+                };
+                u128::from(peer) & mask == u128::from(base) & mask
+            }
+            _ => false,
+        };
+    }
+    entry.parse::<IpAddr>().ok() == Some(peer_ip)
+}
 fn is_trusted_proxy(peer_ip: IpAddr, trusted_proxies: &[String]) -> bool {
     if peer_ip.is_loopback() {
         return true;
     }
-    let ip_str = peer_ip.to_string();
-    trusted_proxies.iter().any(|p| p.trim() == ip_str)
+    trusted_proxies.iter().any(|p| ip_matches_entry(peer_ip, p))
 }
 
 /// Resolves the real client IP for rate limiting:
@@ -1557,6 +1584,20 @@ pub async fn reset_banner(State(state): State<AppState>, headers: HeaderMap) -> 
 mod tests {
     use super::*;
 
+    #[test]
+    fn cidr_trusted_proxy_entries() {
+        let m = |ip: &str, e: &str| ip_matches_entry(ip.parse().unwrap(), e);
+        assert!(m("172.17.0.1", "172.16.0.0/12"));
+        assert!(m("172.31.255.254", "172.16.0.0/12"));
+        assert!(!m("172.32.0.1", "172.16.0.0/12"));
+        assert!(m("fd12::1", "fd00::/8"));
+        assert!(m("8.8.8.8", "0.0.0.0/0"));
+        assert!(m("10.0.0.1", "10.0.0.1/32"));
+        assert!(!m("10.0.0.2", "10.0.0.1/32"));
+        assert!(!m("10.0.0.1", "10.0.0.0/99"));
+        assert!(!m("10.0.0.1", "bad/24"));
+        assert!(m("10.0.0.1", "10.0.0.1"));
+    }
     #[test]
     fn trusted_proxy_controls_cf_ip_trust() {
         let trusted = vec!["127.0.0.1".to_string(), "::1".to_string()];

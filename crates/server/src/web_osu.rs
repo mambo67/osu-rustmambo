@@ -19,7 +19,17 @@ use serde::Deserialize;
 use tracing::{info, warn};
 
 use crate::beatmap_cache;
-use crate::state::AppState;
+use crate::state::{AppState, BanchoAuthError};
+fn auth_status(e: &BanchoAuthError) -> StatusCode {
+    match e {
+        BanchoAuthError::RateLimited => StatusCode::TOO_MANY_REQUESTS,
+        BanchoAuthError::Busy => StatusCode::SERVICE_UNAVAILABLE,
+        _ => StatusCode::UNAUTHORIZED,
+    }
+}
+fn client_ip(state: &AppState, peer: SocketAddr, headers: &HeaderMap) -> String {
+    crate::api::extract_client_ip(peer.ip(), headers, &state.config.trusted_proxies)
+}
 
 #[derive(Debug, Deserialize)]
 pub struct AuthQuery {
@@ -43,10 +53,15 @@ pub struct ScoreQuery {
 /// `/web/osu-getfriends.php` — returns newline-separated friend IDs.
 pub async fn get_friends(
     State(state): State<AppState>,
+    ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     Query(q): Query<AuthQuery>,
 ) -> impl IntoResponse {
     if let (Some(u), Some(h)) = (q.u.as_deref(), q.h.as_deref()) {
-        match state.authenticate_bancho(u, h).await {
+        match state
+            .authenticate_bancho(&client_ip(&state, peer_addr, &headers), u, h)
+            .await
+        {
             Ok(user) => {
                 let ids = state.db.list_friend_ids(user.id).await.unwrap_or_default();
                 let body = ids
@@ -56,7 +71,7 @@ pub async fn get_friends(
                     .join("\n");
                 return (StatusCode::OK, body).into_response();
             }
-            Err(_) => return (StatusCode::UNAUTHORIZED, "").into_response(),
+            Err(e) => return (auth_status(&e), "").into_response(),
         }
     }
     (StatusCode::OK, "").into_response()
@@ -75,17 +90,31 @@ pub async fn check_updates() -> impl IntoResponse {
 /// `/web/osu-osz2-getscores.php` — returns beatmap status + personal best + leaderboard scores.
 pub async fn get_scores(
     State(state): State<AppState>,
+    ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     Query(q): Query<ScoreQuery>,
 ) -> impl IntoResponse {
+    let ip = client_ip(&state, peer_addr, &headers);
     let credentials = if q.us.is_some() || q.ha.is_some() {
         (q.us.as_deref(), q.ha.as_deref())
     } else {
         (q.u.as_deref(), q.h.as_deref())
     };
     let user = match credentials {
-        (Some(u), Some(h)) => match state.authenticate_bancho(u, h).await {
+        (Some(u), Some(h)) => match state.authenticate_bancho(&ip, u, h).await {
             Ok(user) => Some(user),
-            Err(_) => return (StatusCode::UNAUTHORIZED, "error: pass").into_response(),
+            Err(e) => {
+                let st = auth_status(&e);
+                return (
+                    st,
+                    if st == StatusCode::UNAUTHORIZED {
+                        "error: pass"
+                    } else {
+                        "error: no"
+                    },
+                )
+                    .into_response();
+            }
         },
         (None, _) => None,
         _ => return (StatusCode::UNAUTHORIZED, "error: pass").into_response(),
@@ -203,8 +232,11 @@ fn format_osu_score_line(data_dir: &str, s: &BeatmapScoreEntry) -> String {
 /// stores score & replay, updates player stats, and returns the osu!stable chart response.
 pub async fn submit_score(
     State(state): State<AppState>,
+    ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     mut multipart: Multipart,
 ) -> impl IntoResponse {
+    let ip = client_ip(&state, peer_addr, &headers);
     let mut score_b64: Option<String> = None;
     let mut iv_b64: Option<String> = None;
     let mut osuver: Option<String> = None;
@@ -302,9 +334,23 @@ pub async fn submit_score(
         }
     }
 
-    let user = match state.authenticate_bancho(username, pass_md5.trim()).await {
+    let user = match state
+        .authenticate_bancho(&ip, username, pass_md5.trim())
+        .await
+    {
         Ok(u) => u,
-        Err(_) => return (StatusCode::UNAUTHORIZED, "error: pass").into_response(),
+        Err(e) => {
+            let st = auth_status(&e);
+            return (
+                st,
+                if st == StatusCode::UNAUTHORIZED {
+                    "error: pass"
+                } else {
+                    "error: no"
+                },
+            )
+                .into_response();
+        }
     };
 
     if !state.allow_score_submit(user.id) {
@@ -1012,14 +1058,11 @@ pub async fn get_replay(
     Query(q): Query<ReplayQuery>,
 ) -> Response {
     if let (Some(u), Some(h)) = (q.u.as_deref(), q.h.as_deref()) {
-        let client_ip =
-            crate::api::extract_client_ip(peer_addr.ip(), &headers, &state.config.trusted_proxies);
-        if state.failed_auth_limited(&client_ip, u) {
-            return (StatusCode::TOO_MANY_REQUESTS, "").into_response();
-        }
-        if state.authenticate_bancho(u, h).await.is_err() {
-            state.record_failed_auth(&client_ip, u);
-            return (StatusCode::UNAUTHORIZED, "").into_response();
+        if let Err(e) = state
+            .authenticate_bancho(&client_ip(&state, peer_addr, &headers), u, h)
+            .await
+        {
+            return (auth_status(&e), "").into_response();
         }
     } else {
         return (StatusCode::UNAUTHORIZED, "").into_response();
@@ -1084,10 +1127,16 @@ fn default_direct_mode() -> i64 {
 /// `/web/osu-search.php` — osu!direct beatmapset search with short-lived cache and rate limit.
 pub async fn osu_direct_search(
     State(state): State<AppState>,
+    ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     Query(q): Query<DirectSearchQuery>,
 ) -> Response {
-    let Ok(user) = state.authenticate_bancho(&q.u, &q.h).await else {
-        return (StatusCode::UNAUTHORIZED, "").into_response();
+    let user = match state
+        .authenticate_bancho(&client_ip(&state, peer_addr, &headers), &q.u, &q.h)
+        .await
+    {
+        Ok(u) => u,
+        Err(e) => return (auth_status(&e), "").into_response(),
     };
 
     let cache_key = format!(
@@ -1154,10 +1203,16 @@ pub struct DirectSetQuery {
 /// `/web/osu-search-set.php` — osu!direct single-set lookup by set ID, beatmap ID, or MD5.
 pub async fn osu_direct_search_set(
     State(state): State<AppState>,
+    ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     Query(q): Query<DirectSetQuery>,
 ) -> Response {
-    let Ok(user) = state.authenticate_bancho(&q.u, &q.h).await else {
-        return (StatusCode::UNAUTHORIZED, "").into_response();
+    let user = match state
+        .authenticate_bancho(&client_ip(&state, peer_addr, &headers), &q.u, &q.h)
+        .await
+    {
+        Ok(u) => u,
+        Err(e) => return (auth_status(&e), "").into_response(),
     };
 
     if !state.allow_mirror_request(user.id).await {
