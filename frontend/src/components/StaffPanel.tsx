@@ -1,4 +1,6 @@
+import { useEffect, useState } from "react";
 import { adminStatusMessageClass } from "../admin";
+import { setLiveAnnouncement } from "../api";
 import type {
   AdminBusy,
   AdminStatus,
@@ -38,6 +40,10 @@ interface StaffPanelProps {
   onRevokeInvite?: (code: string) => void;
   onIssueResetToken?: (userId: number, username: string) => void;
   onDismissResetToken?: () => void;
+  token?: string;
+  currentAnnouncement?: string | null;
+  onAnnouncementChanged?: () => void;
+  onQueueResolved?: () => void;
 }
 
 export function StaffPanel({
@@ -58,8 +64,43 @@ export function StaffPanel({
   onRevokeInvite,
   onIssueResetToken,
   onDismissResetToken,
+  token = "",
+  currentAnnouncement,
+  onAnnouncementChanged,
+  onQueueResolved,
 }: StaffPanelProps) {
   const busy = adminBusy !== null;
+  const [announcement, setAnnouncement] = useState(currentAnnouncement ?? "");
+  const [rankRequests, setRankRequests] = useState<any[]>([]);
+  const [flags, setFlags] = useState<any[]>([]);
+  useEffect(() => {
+    setAnnouncement(currentAnnouncement ?? "");
+  }, [currentAnnouncement]);
+  const loadQueues = () => {
+    if (!token) return;
+    const h = { Authorization: `Bearer ${token}` };
+    fetch("/api/admin/rank-requests", { headers: h })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => Array.isArray(d?.requests) && setRankRequests(d.requests))
+      .catch(() => {});
+    fetch("/api/admin/flags", { headers: h })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => Array.isArray(d?.flags) && setFlags(d.flags))
+      .catch(() => {});
+  };
+  useEffect(loadQueues, [token]);
+  const resolve = async (url: string, action: string) => {
+    const r = await fetch(url, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({ action }),
+    });
+    loadQueues();
+    if (r.ok) onQueueResolved?.();
+  };
 
   return (
     <section className="card" aria-busy={busy}>
@@ -280,6 +321,168 @@ export function StaffPanel({
         </div>
       )}
 
+      <h3 style={{ margin: "18px 0 8px", fontSize: 15 }}>Live Announcement Banner</h3>
+      <div className="muted" style={{ marginBottom: 8 }}>
+        {currentAnnouncement || "No live announcement."}
+      </div>
+      <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+        <input
+          aria-label="Live announcement"
+          maxLength={300}
+          style={{ flex: "1 1 260px" }}
+          value={announcement}
+          onChange={(e) => setAnnouncement(e.target.value)}
+        />
+        <button
+          type="button"
+          className="btn"
+          onClick={async () => {
+            if (await setLiveAnnouncement(token, announcement)) {
+              onAnnouncementChanged?.();
+            }
+          }}
+        >
+          Publish Banner
+        </button>
+        <button
+          type="button"
+          className="btn"
+          onClick={async () => {
+            if (await setLiveAnnouncement(token, null)) {
+              setAnnouncement("");
+              onAnnouncementChanged?.();
+            }
+          }}
+        >
+          Clear Banner
+        </button>
+      </div>
+
+      <h3 style={{ margin: "18px 0 8px", fontSize: 15 }}>Beatmap Rank Requests</h3>
+      {rankRequests.length === 0 ? (
+        <div className="empty-state">No pending rank requests.</div>
+      ) : (
+        <div className="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Beatmap</th>
+                <th>Requester</th>
+                <th>Target</th>
+                <th>Note</th>
+                <th>Actions</th>
+              </tr>
+            </thead>
+            <tbody>
+              {rankRequests.map((r: any) => (
+                <tr key={r.id}>
+                  <td>
+                    {r.artist} - {r.title} [{r.version}]{" "}
+                    <span className="muted">★{r.stars?.toFixed?.(2)}</span>
+                  </td>
+                  <td>{r.requester_username}</td>
+                  <td>{r.target_status === 5 ? "Loved" : "Ranked"}</td>
+                  <td>{r.note || <span className="muted">—</span>}</td>
+                  <td>
+                    <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                      <button
+                        type="button"
+                        className="btn"
+                        onClick={() =>
+                          resolve(`/api/admin/rank-requests/${r.id}/resolve`, "approve")
+                        }
+                      >
+                        Approve
+                      </button>
+                      <button
+                        type="button"
+                        className="btn"
+                        onClick={() =>
+                          resolve(`/api/admin/rank-requests/${r.id}/resolve`, "reject")
+                        }
+                      >
+                        Reject
+                      </button>
+                    </div>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+
+      <h3 style={{ margin: "18px 0 8px", fontSize: 15 }}>Anti-Cheat Review Queue</h3>
+      {flags.length === 0 ? (
+        <div className="empty-state">No pending flags.</div>
+      ) : (
+        <div className="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Player</th>
+                <th>Beatmap</th>
+                <th>Flag</th>
+                <th>Score</th>
+                <th>Actions</th>
+              </tr>
+            </thead>
+            <tbody>
+              {flags.map((f: any) => (
+                <tr key={f.id}>
+                  <td>{f.username}</td>
+                  <td>
+                    {f.artist} - {f.title} [{f.version}]
+                  </td>
+                  <td>
+                    <div>
+                      <strong>{f.flag_type}</strong>{" "}
+                      <span className="muted">({f.severity})</span>
+                    </div>
+                    <div className="muted">{f.details}</div>
+                  </td>
+                  <td>
+                    {f.pp?.toFixed?.(2)}pp / {f.accuracy?.toFixed?.(2)}%
+                  </td>
+                  <td>
+                    <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                      {f.has_replay && (
+                        <a
+                          className="btn btn-sm"
+                          href={`/api/replays/${f.score_id}`}
+                          download={`${f.score_id}.osr`}
+                        >
+                          ↓ .osr
+                        </a>
+                      )}
+                      <button
+                        type="button"
+                        className="btn"
+                        onClick={() =>
+                          resolve(`/api/admin/flags/${f.id}/resolve`, "dismiss")
+                        }
+                      >
+                        Dismiss
+                      </button>
+                      {f.user_role !== "owner" && f.user_id !== currentUserId && (
+                        <button
+                          type="button"
+                          className="btn"
+                          onClick={() =>
+                            resolve(`/api/admin/flags/${f.id}/resolve`, "restrict")
+                          }
+                        >
+                          Restrict User
+                        </button>
+                      )}
+                    </div>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
       <h3 style={{ margin: "18px 0 8px", fontSize: 15 }}>Audit Log</h3>
       {auditLog.length === 0 ? (
         <div className="empty-state">No admin actions recorded yet.</div>

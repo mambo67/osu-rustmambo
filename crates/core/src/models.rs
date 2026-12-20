@@ -413,6 +413,7 @@ pub struct NewScoreInput {
     pub passed: bool,
     pub beatmap_ranked: bool,
     pub verification_status: String,
+    pub replay_hash: Option<String>,
 }
 
 /// Updated player summary returned after saving a submitted score.
@@ -879,4 +880,54 @@ pub struct NewMatchScore {
     pub count_50: i64,
     pub count_miss: i64,
     pub passed: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct RankRequestEntry {
+    pub id: i64,
+    pub beatmap_md5: String,
+    pub beatmap_id: i64,
+    pub beatmap_set_id: i64,
+    pub artist: String,
+    pub title: String,
+    pub version: String,
+    pub stars: f64,
+    pub mode: i64,
+    pub current_status: i64,
+    pub target_status: i64,
+    pub note: String,
+    pub requested_by: i64,
+    pub requester_username: String,
+    pub status: String,
+    pub created_at: String,
+    pub reviewed_by: Option<i64>,
+    pub reviewed_at: Option<String>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct ScoreFlagEntry {
+    pub id: i64,
+    pub score_id: i64,
+    pub user_id: i64,
+    pub username: String,
+    pub country: String,
+    pub user_restricted: bool,
+    pub user_role: String,
+    pub beatmap_md5: String,
+    pub artist: String,
+    pub title: String,
+    pub version: String,
+    pub mode: i64,
+    pub mods: i64,
+    pub pp: f64,
+    pub accuracy: f64,
+    pub max_combo: i64,
+    pub grade: String,
+    pub has_replay: bool,
+    pub flag_type: String,
+    pub severity: String,
+    pub details: String,
+    pub status: String,
+    pub created_at: String,
+    pub reviewed_by: Option<i64>,
+    pub reviewed_at: Option<String>,
 }

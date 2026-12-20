@@ -108,6 +108,7 @@ pub struct ReplaySimulationResult {
     pub spinners_simulated: usize,
     pub total_objects: usize,
     pub note: &'static str,
+    pub object_time_span_ms: Option<(i64, i64)>,
 }
 
 #[derive(Debug, Error)]
@@ -872,6 +873,7 @@ pub fn simulate_replay_against_beatmap(
             spinners_simulated: 0,
             total_objects,
             note: "simulation skipped for non-standard mode, autopilot, or empty object list",
+            object_time_span_ms: None,
         });
     }
 
@@ -1172,12 +1174,114 @@ pub fn simulate_replay_against_beatmap(
         slider_repeats_total,
         spinners_simulated,
         total_objects,
+        object_time_span_ms: match (map.hit_objects.first(), map.hit_objects.last()) {
+            (Some(f), Some(l)) => Some((f.start_time as i64, l.start_time as i64)),
+            _ => None,
+        },
         note: if is_relax {
             "relax cursor reachability and slider follow verified against .osu"
         } else {
             "circles, slider ticks/repeats, spinners, OD hit windows, combo, and ScoreV1 verified against .osu"
         },
     })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeuristicFlag {
+    pub flag_type: &'static str,
+    pub severity: &'static str,
+    pub details: String,
+}
+pub fn evaluate_replay_heuristics(
+    verified: &VerifiedReplay,
+    mods: u32,
+    mode: u8,
+    passed: bool,
+    span: Option<(i64, i64)>,
+) -> Vec<HeuristicFlag> {
+    let mut flags = Vec::new();
+    let frames = &verified.frames;
+    if frames.len() >= 80 {
+        let rate = if mods & (64 | 512) != 0 {
+            1.5
+        } else if mods & 256 != 0 {
+            0.75
+        } else {
+            1.0
+        };
+        let mut dts: Vec<f64> = frames
+            .iter()
+            .enumerate()
+            .skip(2)
+            .filter_map(|(i, f)| {
+                let prev = frames[i - 1].time_ms;
+                if f.time_ms == -12345 || prev == -12345 {
+                    None
+                } else {
+                    let dt = f.time_ms - prev;
+                    if dt > 0 {
+                        Some(dt as f64 / rate)
+                    } else {
+                        None
+                    }
+                }
+            })
+            .collect();
+        if dts.len() >= 60 {
+            dts.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            let med = dts[dts.len() / 2];
+            if med < 2.0 {
+                flags.push(HeuristicFlag {
+                    flag_type: "timewarp_cadence",
+                    severity: "high",
+                    details: format!("median frame dt {med:.2}ms over {} frames", dts.len()),
+                });
+            }
+        }
+    }
+    if passed && mode == 0 {
+        if let Some((first, last)) = span {
+            if last > first + 3000 {
+                if let Some(maxf) = frames
+                    .iter()
+                    .map(|f| f.time_ms)
+                    .filter(|t| *t != -12345)
+                    .max()
+                {
+                    if maxf + 1500 < last {
+                        flags.push(HeuristicFlag {
+                            flag_type: "duration_shortfall",
+                            severity: "high",
+                            details: format!("last frame {maxf}ms, last object {last}ms"),
+                        });
+                    }
+                }
+            }
+        }
+    }
+    if mode == 0 && frames.len() >= 30 {
+        let mut n = 0;
+        for i in 3..frames.len() {
+            let (a, b) = (frames[i - 1], frames[i]);
+            if a.time_ms == -12345 || b.time_ms == -12345 {
+                continue;
+            }
+            let dt = b.time_ms - a.time_ms;
+            let dx = f64::from(b.x - a.x);
+            let dy = f64::from(b.y - a.y);
+            if dt > 0 && dt <= 4 && (dx * dx + dy * dy).sqrt() >= 240.0 {
+                n += 1;
+            }
+        }
+        if n >= 3 {
+            flags.push(HeuristicFlag {
+                flag_type: "cursor_teleport",
+                severity: "medium",
+                details: format!("{n} cursor teleports >=240px within 4ms"),
+            });
+        }
+    }
+    flags
 }
 
 /// Wraps raw LZMA replay frames with a standard osu!stable `.osr` binary header when needed.
@@ -1816,5 +1920,60 @@ mod tests {
 
         let _ = std::fs::remove_file(&taiko_osu_path);
         let _ = std::fs::remove_file(&std_osu_path);
+    }
+
+    #[test]
+    fn heuristics_flag_and_clean() {
+        let mk = |frames: Vec<ReplayFrame>| VerifiedReplay {
+            raw_lzma_bytes: vec![],
+            frame_count: frames.len(),
+            duration_ms: 0,
+            had_osr_header: false,
+            frames,
+        };
+        let clean: Vec<_> = (0..100)
+            .map(|i| ReplayFrame {
+                time_ms: i * 16,
+                x: 256.0,
+                y: 192.0,
+                keys: 0,
+            })
+            .collect();
+        assert!(evaluate_replay_heuristics(&mk(clean), 0, 0, true, Some((0, 1500))).is_empty());
+        let fast: Vec<_> = (0..100)
+            .map(|i| ReplayFrame {
+                time_ms: i,
+                x: 256.0,
+                y: 192.0,
+                keys: 0,
+            })
+            .collect();
+        assert!(evaluate_replay_heuristics(&mk(fast), 0, 0, false, None)
+            .iter()
+            .any(|f| f.flag_type == "timewarp_cadence"));
+        let short: Vec<_> = (0..40)
+            .map(|i| ReplayFrame {
+                time_ms: i * 16,
+                x: 256.0,
+                y: 192.0,
+                keys: 0,
+            })
+            .collect();
+        assert!(
+            evaluate_replay_heuristics(&mk(short), 0, 0, true, Some((0, 20000)))
+                .iter()
+                .any(|f| f.flag_type == "duration_shortfall")
+        );
+        let tele: Vec<_> = (0..40)
+            .map(|i| ReplayFrame {
+                time_ms: i * 2,
+                x: if i % 2 == 0 { 0.0 } else { 500.0 },
+                y: 192.0,
+                keys: 0,
+            })
+            .collect();
+        assert!(evaluate_replay_heuristics(&mk(tele), 0, 0, false, None)
+            .iter()
+            .any(|f| f.flag_type == "cursor_teleport"));
     }
 }

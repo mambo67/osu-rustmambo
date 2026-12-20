@@ -340,6 +340,10 @@ export function ProfileView({
           <span className="muted">Total Score</span>
           <strong>{formatScoreNumber(totalScore)}</strong>
         </div>
+        <div className="mini-stat">
+          <span className="muted">First Places (#1)</span>
+          <strong>{formatScoreNumber(profile.first_place_count ?? 0)}</strong>
+        </div>
       </div>
 
       <div className="grade-counts" aria-label="Grade counts">
@@ -455,6 +459,11 @@ export function ProfileView({
         )}
       </div>
 
+      <div className="profile-section">
+        <div className="section-head"><h3>First Place (#1) Plays</h3><span className="muted">First Places (#1): {profile.first_place_count ?? 0}</span></div>
+        {!profile.first_places?.length ? <div className="empty-state">No #1 first places yet.</div> :
+          <div className="score-list">{profile.first_places.map((s) => <ScoreCard key={s.id} score={s} onOpenMap={onOpenMap} onOpenPlayer={() => {}} />)}</div>}
+      </div>
       <div className="profile-section">
         <div className="section-head">
           <h3>Recent History</h3>
