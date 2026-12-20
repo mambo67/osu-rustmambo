@@ -123,6 +123,15 @@ class Harness(unittest.TestCase):
         self.assertEqual(runtime.proc.wait.call_count, 2)
         self.assertGreater(runtime.proc.wait.call_args_list[0].kwargs["timeout"], 30)
 
+    def test_mp_shutdown_commit_parser(self):
+        mp = runpy.run_path(str(Path(__file__).with_name("test-mp-shutdown.py")))
+        parse = mp["parse_commit"]
+        for commit in (H["CANDIDATE"], H["MODERN"] + "-compat"):
+            self.assertEqual(parse(f"osu!RustMambo 0.4.5 ({commit})"), commit)
+        for commit in ("0" * 40, STABLE[:7], STABLE + "-other", STABLE + "-compat-compat"):
+            with self.subTest(commit=commit), self.assertRaises(AssertionError):
+                parse(f"osu!RustMambo 0.4.5 ({commit})")
+
     def test_version_is_bound_to_exact_base(self):
         for role, expected in (("old", VANILLA), ("fallback", STABLE + "-compat"),
                                ("candidate", STABLE)):
@@ -138,6 +147,65 @@ class Harness(unittest.TestCase):
         for invalid in ("malformed", f"osu!RustMambo 0.3.1 ({STABLE})"):
             with self.assertRaises(SystemExit):
                 H["check_version"](invalid, STABLE + "-compat")
+
+    def test_reviewed_release_roles_and_moderation_pins(self):
+        releases = H["RELEASES"]
+        self.assertEqual(len(set(releases.values())), 7)
+        for digest in releases.values():
+            self.assertRegex(digest, r"^[0-9a-f]{64}$")
+        gate = runpy.run_path(str(Path(__file__).with_name("rollback-preflight.py")))
+        self.assertTrue(gate["TARGETS"][releases["candidate"]][1])
+        self.assertFalse(gate["TARGETS"][releases["stable-compat"]][1])
+        self.assertTrue(gate["TARGETS"][releases["modern-compat"]][1])
+        for role in ("vanilla", "stable", "vanilla-compat", "modern"):
+            self.assertNotIn(releases[role], gate["TARGETS"])
+        commit = H["expected_commit"]("candidate")
+        self.assertNotIn(commit, (STABLE, VANILLA))
+        version = H["EXPECTED_VERSION"]
+        H["check_version"](f"osu!RustMambo {version} ({commit})", commit, "candidate")
+        with self.assertRaises(SystemExit):
+            H["check_version"](f"osu!RustMambo {version} ({STABLE})", commit, "candidate")
+
+    def test_session_must_match_identity_and_restriction(self):
+        server = self.runtime(0)
+        server.port = 1234
+        account = (8, "Player", "test-only")
+        user = dict(id=8, username="Player", restricted=True)
+        for patch in (dict(id=9), dict(username="Other"), dict(restricted=False)):
+            response = (200, {"user": {**user, **patch}})
+            with mock.patch.dict(H["check_session"].__globals__,
+                                 http_json=mock.Mock(return_value=response)):
+                with self.assertRaises(SystemExit):
+                    H["check_session"](server, account, True)
+
+    def test_session_requires_correct_hash_and_account(self):
+        account = (8, "Player", "test-only")
+        digest = hashlib.sha256(account[2].encode()).hexdigest()
+        with contextlib.closing(sqlite3.connect(":memory:")) as db:
+            db.execute("CREATE TABLE web_sessions(token_hash TEXT, user_id INTEGER)")
+            for row in ((account[2], 8), (digest, 9)):
+                db.execute("INSERT INTO web_sessions VALUES (?,?)", row)
+                with self.assertRaises(SystemExit):
+                    H["check_session_row"](db, account)
+                db.execute("DELETE FROM web_sessions")
+            db.execute("INSERT INTO web_sessions VALUES (?,8)", (digest,))
+            H["check_session_row"](db, account)
+            with self.assertRaises(SystemExit):
+                H["check_session_row"](db, account, False)
+
+    def test_modern_release_identity_and_shutdown(self):
+        base = "3584f82ce27c75a38d81ac0caab4c49b225124fd"
+        for role, commit in (("modern", base), ("modern-compat", base + "-compat")):
+            self.assertEqual(H["expected_commit"](role), commit)
+            H["check_version"](f"osu!RustMambo 0.4.5 ({commit})", commit, role)
+            for version in ("0.3.1", "0.4.6"):
+                with self.assertRaises(SystemExit):
+                    H["check_version"](f"osu!RustMambo {version} ({commit})", commit, role)
+        with self.assertRaises(SystemExit):
+            self.runtime(-15, "fallback", base + "-compat").stop()
+        H["check_route"](("modern", "candidate", "modern-compat"))
+        with self.assertRaises(SystemExit):
+            H["check_route"](("modern", "candidate", "stable-compat"))
 
     def test_matrix_routes_and_distinct_artifacts(self):
         for roles in (("vanilla", "candidate", "candidate"),
@@ -178,6 +246,29 @@ class Harness(unittest.TestCase):
             db.execute("DELETE FROM users WHERE id=9")
             H["check_user"](db, 8, "FbQA")
 
+    def test_upgrade_preserves_scores_and_new_recovery_fixtures(self):
+        files = sorted((H["REPO"] / "crates/core/migrations").glob("*.sql"))
+        with contextlib.closing(sqlite3.connect(":memory:")) as db:
+            db.execute("PRAGMA foreign_keys=ON")
+            for file in files[:9]:
+                db.executescript(file.read_text())
+            H["seed_scores"](db)
+            legacy = H["history"](db)
+            db.executescript(files[9].read_text())
+            self.assertEqual(H["history"](db), legacy)
+            H["seed_community"](db)
+            self.assertNotEqual(H["history"](db), legacy)
+            before = H["community"](db)
+            for table in ("score_flags", "beatmap_rank_requests", "web_sessions",
+                          "password_reset_tokens", "invite_codes"):
+                with self.subTest(table=table):
+                    db.execute("SAVEPOINT change")
+                    db.execute(f"DELETE FROM {table}")
+                    self.assertNotEqual(H["community"](db), before)
+                    db.execute("ROLLBACK TO change")
+                    db.execute("RELEASE change")
+            self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
+
     def test_ledger_negative_controls(self):
         rows = [(int(f.name.split("_")[0]), hashlib.sha384(f.read_bytes()).digest(), 1)
                 for f in sorted((H["REPO"] / "crates/core/migrations").glob("*.sql"))]
@@ -186,10 +277,10 @@ class Harness(unittest.TestCase):
             db.executemany("INSERT INTO _sqlx_migrations VALUES(?,?,?)", rows)
             H["ledger_check"](db)
             for reason, bad in [
-                ("empty", []), ("missing", rows[:-1]), ("extra", rows + [(8, b"x", 1)]),
-                ("duplicate", rows + [rows[0]]), ("checksum", rows[:-1] + [(7, b"x", 1)]),
-                ("failed", rows[:-1] + [(7, rows[-1][1], 0)]),
-                ("invalid status", rows[:-1] + [(7, rows[-1][1], 2)]),
+                ("empty", []), ("missing", rows[:-1]), ("extra", rows + [(11, b"x", 1)]),
+                ("duplicate", rows + [rows[0]]), ("checksum", rows[:-1] + [(10, b"x", 1)]),
+                ("failed", rows[:-1] + [(10, rows[-1][1], 0)]),
+                ("invalid status", rows[:-1] + [(10, rows[-1][1], 2)]),
             ]:
                 with self.subTest(reason=reason), self.assertRaises(SystemExit):
                     db.execute("DELETE FROM _sqlx_migrations")

@@ -1462,6 +1462,24 @@ async fn e2e_community_pack_and_anticheat_queue() {
         .find(|f| f["flag_type"] == "replay_stealing")
         .unwrap_or_else(|| panic!("replay_stealing flag missing: {j}"));
     let flag_id = flag["id"].as_i64().unwrap();
+    assert_eq!(flag["user_id"], ids["PlayerB"]);
+    let score_id = flag["score_id"].as_i64().unwrap();
+    for (token, expected) in [(None, 401), (Some(&tokens["PlayerA"]), 403)] {
+        for mut req in [
+            client.get(format!("{}/api/admin/flags", env.base_url)),
+            client
+                .post(format!(
+                    "{}/api/admin/flags/{flag_id}/resolve",
+                    env.base_url
+                ))
+                .json(&serde_json::json!({"action":"restrict"})),
+        ] {
+            if let Some(token) = token {
+                req = req.bearer_auth(token);
+            }
+            assert_eq!(req.send().await.unwrap().status(), expected);
+        }
+    }
     assert!(!j.to_string().contains("@example.com"));
     let r = client
         .post(format!(
@@ -1474,4 +1492,45 @@ async fn e2e_community_pack_and_anticheat_queue() {
         .await
         .unwrap();
     assert_eq!(r.status(), 200);
+
+    // A dismissed review cannot be reused to restrict the player.
+    let resolve = |id| {
+        client
+            .post(format!("{}/api/admin/flags/{id}/resolve", env.base_url))
+            .bearer_auth(&tokens["OwnerCp"])
+            .json(&serde_json::json!({"action":"restrict"}))
+    };
+    assert_eq!(resolve(flag_id).send().await.unwrap().status(), 409);
+    let profile = format!("{}/api/users/{}", env.base_url, ids["PlayerB"]);
+    assert_eq!(client.get(&profile).send().await.unwrap().status(), 200);
+
+    // A fresh review can be actioned once, with an audit record and immediate
+    // removal of the public profile.
+    env.db
+        .insert_score_flag(score_id, ids["PlayerB"], "qa_review", "medium", "fixture")
+        .await
+        .unwrap();
+    let pending = env.db.list_score_flags(false, 100).await.unwrap();
+    let review = pending.iter().find(|f| f.flag_type == "qa_review").unwrap();
+    assert_eq!(resolve(review.id).send().await.unwrap().status(), 200);
+    assert_eq!(resolve(review.id).send().await.unwrap().status(), 409);
+    assert_eq!(client.get(&profile).send().await.unwrap().status(), 404);
+    let all = env.db.list_score_flags(true, 100).await.unwrap();
+    for (id, expected) in [(flag_id, "dismissed"), (review.id, "actioned")] {
+        let item = all.iter().find(|f| f.id == id).unwrap();
+        assert_eq!(item.status, expected);
+        assert_eq!(item.reviewed_by, Some(ids["OwnerCp"]));
+    }
+    let audit = env.db.list_audit_logs(100).await.unwrap();
+    for action in ["dismiss_score_flag", "restrict_from_flag"] {
+        assert_eq!(
+            audit
+                .iter()
+                .filter(|a| a.action == action
+                    && a.actor_id == ids["OwnerCp"]
+                    && a.target_id == ids["PlayerB"].to_string())
+                .count(),
+            1
+        );
+    }
 }
