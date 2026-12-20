@@ -12,17 +12,18 @@ import {
   readResponseJson,
   restrictUser,
 } from "./api";
-import { ClanTag, CountryChip, RoleBadge } from "./components/Badges";
-import { ClansView } from "./components/ClansView";
-import { MultiplayerView } from "./components/MultiplayerView";
-import { CommunityPanel } from "./components/CommunityPanel";
-import { ConnectGuideCard } from "./components/ConnectGuideCard";
+import { AuthCard } from "./components/AuthCard";
 import { BeatmapBrowser } from "./components/BeatmapBrowser";
 import { BeatmapView } from "./components/BeatmapView";
-import { PlayerSearch } from "./components/PlayerSearch";
+import { ClansView } from "./components/ClansView";
+import { CommunityPanel } from "./components/CommunityPanel";
+import { ConnectGuideCard } from "./components/ConnectGuideCard";
 import { FriendsPanel } from "./components/FriendsPanel";
+import { LeaderboardCard } from "./components/LeaderboardCard";
+import { MultiplayerView } from "./components/MultiplayerView";
+import { OnlinePlayersCard } from "./components/OnlinePlayersCard";
 import { ProfileView } from "./components/ProfileView";
-import { ScoreCard } from "./components/ScoreCard";
+import { SiteHeader, type ViewTab } from "./components/SiteHeader";
 import { StaffPanel } from "./components/StaffPanel";
 import { ProfileRequests, type ProfileState } from "./profile";
 import type {
@@ -38,17 +39,7 @@ import type {
   RoleName,
   ServerStats,
 } from "./types";
-import {
-  buildDevserverCommand,
-  formatEligibleAccuracy,
-  formatLeaderboardRank,
-  formatScoreNumber,
-  hasRankedActivity,
-  resolveRulesetTab,
-  RULESET_TABS,
-} from "./utils";
-
-type ViewTab = "beatmap" | "beatmaps" | "overview" | "profile" | "connect" | "clans" | "multiplayer";
+import { buildDevserverCommand, resolveRulesetTab } from "./utils";
 
 interface InitialRoute {
   tab: ViewTab;
@@ -58,11 +49,6 @@ interface InitialRoute {
   rx: boolean;
   country: string;
 }
-
-const POPULAR_COUNTRIES = [
-  "TH", "JP", "US", "KR", "CN", "TW", "ID", "PH", "MY", "SG",
-  "VN", "GB", "DE", "FR", "BR", "RU", "AU", "CA",
-];
 
 function parseCountryParam(raw: string | null): string {
   const country = (raw ?? "").trim().toUpperCase();
@@ -836,205 +822,31 @@ export default function App() {
 
   return (
     <>
-      <header className="site-nav">
-        <div className="topbar">
-          <div className="brand">
-            <button
-              type="button"
-              className="logo logo-btn"
-              onClick={() => {
-                closeProfile();
-              }}
-              title="Go to homepage"
-            >
-              osu!
-            </button>
-            <div>
-              <div className="brand-title-row">
-                <h1 className="brand-title">{stats?.server_name ?? "osu!RustMambo"}</h1>
-                <span
-                  className={`health-pill ${
-                    serverOnline === null ? "pending" : serverOnline ? "online" : "offline"
-                  }`}
-                  title="Live HTTP API status (/api/health)"
-                >
-                  <span className="health-dot" />
-                  {serverOnline === null
-                    ? "Checking..."
-                    : serverOnline
-                      ? "Online"
-                      : "Offline"}
-                </span>
-              </div>
-              <div className="muted brand-subtitle">
-                osu!stable Private Server &bull; Replay Simulation &amp; rosu-pp
-              </div>
-            </div>
-          </div>
-
-          <PlayerSearch avatar={avatar} onSelect={id => openProfile(id, 0, false)} />
-          <nav className="nav-actions" aria-label="Primary navigation">
-            <button
-              type="button"
-              className={`btn nav-btn ${activeView === "overview" ? "active" : ""}`}
-              onClick={() => {
-                closeProfile();
-              }}
-            >
-              Leaderboard
-            </button>
-            <button
-              type="button"
-              className={`btn nav-btn ${activeView === "beatmaps" || activeView === "beatmap" ? "active" : ""}`}
-              onClick={() => {
-                setActiveView("beatmaps");
-                setSelectedPlayerId(null);
-                syncUrl("beatmaps", null);
-              }}
-            >
-              Beatmaps
-            </button>
-            <button
-              type="button"
-              className={`btn nav-btn ${activeView === "clans" ? "active" : ""}`}
-              onClick={() => {
-                setActiveView("clans");
-                setSelectedPlayerId(null);
-                syncUrl("clans", null);
-              }}
-            >
-              Clans
-            </button>
-            <button
-              type="button"
-              className={`btn nav-btn ${activeView === "multiplayer" ? "active" : ""}`}
-              onClick={() => {
-                setActiveView("multiplayer");
-                setSelectedPlayerId(null);
-                syncUrl("multiplayer", null);
-              }}
-            >
-              Multiplayer
-            </button>
-            <button
-              type="button"
-              className={`btn nav-btn ${activeView === "connect" ? "active" : ""}`}
-              onClick={() => {
-                setActiveView("connect");
-                setSelectedPlayerId(null);
-                syncUrl("connect", null);
-              }}
-            >
-              How to Connect
-            </button>
-            {currentUser && (
-              <button
-                type="button"
-                className={`btn nav-btn ${
-                  activeView === "profile" && selectedPlayerId === currentUser.id ? "active" : ""
-                }`}
-                onClick={() => openProfile(currentUser.id, mode, rx)}
-              >
-                <img className="avatar-xs" src={avatar(currentUser.id)} alt="" />
-                {currentUser.username}
-                <RoleBadge role={currentUser.role} />
-              </button>
-            )}
-            <button
-              type="button"
-              className="btn nav-btn"
-              onClick={refreshView}
-              disabled={refreshing}
-            >
-              {refreshing ? "Refreshing..." : "Refresh"}
-            </button>
-            {currentUser && (
-              <button type="button" className="btn nav-btn" onClick={handleLogout}>
-                Logout
-              </button>
-            )}
-          </nav>
-        </div>
-      </header>
-
-      <div className="container">
-        {(() => {
-          const liveAnnouncement = stats?.live_announcement?.trim() ?? "";
-          if (!liveAnnouncement || liveAnnouncement === dismissedAnnouncement) {
-            return null;
-          }
-          return (
-            <div className="announcement-banner" role="status" aria-live="polite">
-              <span className="announcement-text">{liveAnnouncement}</span>
-              <button
-                type="button"
-                className="announcement-dismiss"
-                aria-label="Dismiss announcement"
-                onClick={() => setDismissedAnnouncement(liveAnnouncement)}
-              >
-                ×
-              </button>
-            </div>
-          );
-        })()}
-        <section className="status-section" aria-label="Server status overview">
-          <div className="server-strip">
-            <div className="strip-item">
-              <span className="strip-label">Server</span>
-              <strong
-                className={`status-indicator ${
-                  serverOnline === null ? "pending" : serverOnline ? "online" : "offline"
-                }`}
-              >
-                {serverOnline === null ? "..." : serverOnline ? "Online" : "Offline"}
-              </strong>
-              <span className="strip-sub muted">
-                {lastUpdated ? `Updated ${lastUpdated}` : "30s poll"}
-              </span>
-            </div>
-            <div className="strip-item">
-              <span className="strip-label">Online</span>
-              <strong className="num">{stats ? formatScoreNumber(stats.online_users) : "--"}</strong>
-              <span className="strip-sub muted">Bancho</span>
-            </div>
-            <div className="strip-item">
-              <span className="strip-label">Players</span>
-              <strong className="num">{stats ? formatScoreNumber(stats.registered_users) : "--"}</strong>
-              <span className="strip-sub muted">Registered</span>
-            </div>
-            <div className="strip-item">
-              <span className="strip-label">Scores</span>
-              <strong className="num">{stats ? formatScoreNumber(stats.total_scores) : "--"}</strong>
-              <span className="strip-sub muted">Submitted</span>
-            </div>
-            <div className="strip-item">
-              <span className="strip-label">Beatmaps</span>
-              <strong className="num">{stats ? formatScoreNumber(stats.total_beatmaps) : "--"}</strong>
-              <span className="strip-sub muted">Cached</span>
-            </div>
-          </div>
-
-        {boardError && (
-          <div className="msg err error-banner" role="alert">
-            <span>{boardError}</span>
-            <button type="button" className="btn btn-sm" onClick={refreshView}>
-              Retry
-            </button>
-          </div>
-        )}
-
-        {dashboardWarnings.length > 0 && (
-          <div className="notice-banner partial-warning" role="status">
-            <strong>Some server data is unavailable:</strong>
-            <ul>
-              {dashboardWarnings.map((warning) => (
-                <li key={warning}>{warning}</li>
-              ))}
-            </ul>
-          </div>
-        )}
-      </section>
-
+      <SiteHeader
+        stats={stats}
+        serverOnline={serverOnline}
+        lastUpdated={lastUpdated}
+        activeView={activeView}
+        selectedPlayerId={selectedPlayerId}
+        currentUser={currentUser}
+        mode={mode}
+        rx={rx}
+        refreshing={refreshing}
+        boardError={boardError}
+        dashboardWarnings={dashboardWarnings}
+        dismissedAnnouncement={dismissedAnnouncement}
+        avatar={avatar}
+        onCloseProfile={closeProfile}
+        onNavigate={(view) => {
+          setActiveView(view);
+          setSelectedPlayerId(null);
+          syncUrl(view, null);
+        }}
+        onOpenProfile={openProfile}
+        onRefresh={refreshView}
+        onLogout={handleLogout}
+        onDismissAnnouncement={setDismissedAnnouncement}
+      >
       <div className="layout">
         <main className="main-col">
           {activeView === "beatmap" && mapMd5 ? (
@@ -1106,270 +918,35 @@ export default function App() {
               <CommunityPanel stats={stats} />
             </>
           ) : (
-            <>
-              <section className="card">
-                <div className="section-head" style={{ marginBottom: 12 }}>
-                  <div>
-                    <h2 style={{ margin: 0, fontSize: 18 }}>
-                      {activeTab.isRelax ? "osu!standard (RX) Leaderboard" : "Global Leaderboard"}
-                    </h2>
-                    <div className="muted">
-                      {activeTab.isRelax
-                        ? "Isolated Relax PP & score ranking from cursor-simulated RX plays"
-                        : "Ranked strictly from verified ranking-eligible plays"}
-                    </div>
-                  </div>
-                </div>
-
-                <div className="tabs" role="tablist" aria-label="Game mode selector">
-                  {RULESET_TABS.map((t) => {
-                    const isSelected = mode === t.mode && rx === t.rx;
-                    return (
-                      <button
-                        type="button"
-                        role="tab"
-                        aria-selected={isSelected}
-                        key={t.key}
-                        className={`btn ${isSelected ? "active" : ""} ${t.isRelax ? "tab-rx" : ""}`}
-                        onClick={() => {
-                          if (isSelected) return;
-                          // Invalidate the previous request before React runs the next effect.
-                          dashboardRequestId.current++;
-                          setLoadedTab(null);
-                          setMode(t.mode);
-                          setRx(t.rx);
-                          syncUrl("overview", null, t.mode, t.rx);
-                        }}
-                      >
-                        {t.label}
-                        {t.isRelax && <span className="mode-relax-pill">{t.statusTag}</span>}
-                        {t.experimental && <span className="mode-beta-pill">{t.statusTag}</span>}
-                      </button>
-                    );
-                  })}
-                </div>
-
-                {activeTab.isRelax && (
-                  <div className="notice-banner" style={{ marginBottom: 14 }}>
-                    <strong>{activeTab.label}:</strong> Standalone Relax leaderboard separated from
-                    Vanilla stats. Scores require <code>MOD_RELAX</code> with valid cursor
-                    reachability simulation (<code>cursor_simulated</code>) and are weighted using{" "}
-                    <code>rosu-pp</code> Relax PP.
-                  </div>
-                )}
-
-                {activeTab.experimental && (
-                  <div className="notice-banner" style={{ marginBottom: 14 }}>
-                    <strong>
-                      {activeTab.label} ({activeTab.statusTag}):
-                    </strong>{" "}
-                    Full replay simulation applies to <code>osu!standard</code> only (
-                    <code>simulated_verified</code>), while Relax uses <code>cursor_simulated</code>{" "}
-                    on the RX board. Verification in this mode currently checks LZMA/.osr structure
-                    (<code>structural_only</code>): plays are saved in history as unranked and do
-                    not count toward competitive leaderboards until frame simulation is added.
-                  </div>
-                )}
-
-                <div className="leaderboard-filter">
-                  <label>
-                    <span className="muted">Country</span>
-                    <select
-                      aria-label="Leaderboard country"
-                      value={leaderboardCountry}
-                      onChange={(e) => {
-                        const next = e.target.value;
-                        setLeaderboardCountry(next);
-                        if (typeof window !== "undefined") {
-                          const url = new URL(window.location.href);
-                          if (next) url.searchParams.set("country", next);
-                          else url.searchParams.delete("country");
-                          window.history.replaceState(window.history.state, "", url);
-                        }
-                      }}
-                    >
-                      <option value="">All Countries</option>
-                      {[
-                        ...new Set([
-                          ...POPULAR_COUNTRIES,
-                          ...leaderboard.map((row) => row.country?.toUpperCase()),
-                          leaderboardCountry,
-                        ]),
-                      ]
-                        .filter((code): code is string =>
-                          Boolean(code && /^[A-Z]{2}$/.test(code) && code !== "XX"),
-                        )
-                        .sort()
-                        .map((code) => (
-                          <option key={code} value={code}>
-                            {code}
-                          </option>
-                        ))}
-                    </select>
-                  </label>
-                  {leaderboardCountry && (
-                    <button
-                      type="button"
-                      className="btn btn-sm"
-                      onClick={() => {
-                        setLeaderboardCountry("");
-                        if (typeof window !== "undefined") {
-                          const url = new URL(window.location.href);
-                          url.searchParams.delete("country");
-                          window.history.replaceState(window.history.state, "", url);
-                        }
-                      }}
-                    >
-                      Reset
-                    </button>
-                  )}
-                </div>
-
-                {loadingBoard ? (
-                  <div className="skeleton-stack" aria-label="Loading leaderboard">
-                    <div className="skeleton skeleton-row" />
-                    <div className="skeleton skeleton-row" />
-                    <div className="skeleton skeleton-row" />
-                  </div>
-                ) : (
-                  <div className="table-wrap">
-                    <table>
-                      <thead>
-                        <tr>
-                          <th>#</th>
-                          <th>Player</th>
-                          <th>PP</th>
-                          <th>Acc</th>
-                          <th className="hide-mobile">Ranked Score</th>
-                          <th>Plays</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {leaderboard.length === 0 ? (
-                          <tr>
-                            <td colSpan={6}>
-                              <div className="empty-state">
-                                No ranked players in {activeTab.label} yet — register an account
-                                and submit a score!
-                              </div>
-                            </td>
-                          </tr>
-                        ) : (
-                          leaderboard.map((row) => {
-                            const eligible = hasRankedActivity(
-                              row.ranked_score,
-                              row.pp,
-                              row.rank,
-                              row.ranking_eligible,
-                            );
-                            const rankClass =
-                              eligible && row.rank && row.rank <= 3 ? `rank-${row.rank}` : "";
-                            return (
-                              <tr key={row.user_id} className={eligible ? "" : "row-unranked"}>
-                                <td>
-                                  <span className={eligible ? `rank-num ${rankClass}` : "unranked-pill"}>
-                                    {formatLeaderboardRank(
-                                      row.rank,
-                                      row.ranked_score,
-                                      row.pp,
-                                      row.ranking_eligible,
-                                    )}
-                                  </span>
-                                </td>
-                                <td>
-                                  <div className="player-cell">
-                                    <img
-                                      className="avatar-xs"
-                                      src={avatar(row.user_id)}
-                                      alt=""
-                                      width={24}
-                                      height={24}
-                                    />
-                                    <CountryChip code={row.country} />
-                                    <ClanTag tag={row.clan_tag} />
-                                    <button
-                                      type="button"
-                                      className="link-btn"
-                                      onClick={() => openProfile(row.user_id, mode, rx)}
-                                    >
-                                      <strong>{row.username}</strong>
-                                    </button>
-                                    <RoleBadge role={row.role} />
-                                  </div>
-                                </td>
-                                <td className="num">
-                                  {eligible
-                                    ? `${row.pp.toFixed(row.pp < 10 ? 2 : 0)}pp`
-                                    : "--"}
-                                </td>
-                                <td className="num">
-                                  {formatEligibleAccuracy(
-                                    row.accuracy,
-                                    row.ranked_score,
-                                    row.pp,
-                                    row.rank,
-                                    row.ranking_eligible,
-                                  )}
-                                </td>
-                                <td className="hide-mobile num">
-                                  {eligible ? formatScoreNumber(row.ranked_score) : "--"}
-                                </td>
-                                <td className="num">{formatScoreNumber(row.playcount)}</td>
-                              </tr>
-                            );
-                          })
-                        )}
-                      </tbody>
-                    </table>
-                  </div>
-                )}
-              </section>
-
-              <section className="card">
-                <div className="section-head" style={{ marginBottom: 12 }}>
-                  <div>
-                    <h2 style={{ margin: 0, fontSize: 18 }}>
-                      {activeTab.isRelax
-                        ? "Recent Eligible Relax Scores"
-                        : "Recent Eligible Scores"}
-                    </h2>
-                    <div className="muted">
-                      {activeTab.isRelax
-                        ? "Latest 5 cursor-simulated osu!standard (RX) plays across the server"
-                        : "Latest 5 verified public plays across the server"}
-                    </div>
-                  </div>
-                </div>
-
-                {loadingBoard ? (
-                  <div className="skeleton-stack" aria-label="Loading recent scores">
-                    <div className="skeleton skeleton-row" />
-                    <div className="skeleton skeleton-row" />
-                  </div>
-                ) : recentUnavailable ? (
-                  <div className="empty-state">
-                    Recent scores are unavailable on this server version. Leaderboard and player
-                    profiles remain available.
-                  </div>
-                ) : recentActivity.length === 0 ? (
-                  <div className="empty-state">
-                    No ranking-eligible plays have been submitted yet. Connect osu!stable and set
-                    the first verified score!
-                  </div>
-                ) : (
-                  <div className="score-list">
-                    {recentActivity.map((item) => (
-                      <ScoreCard
-                        onOpenMap={openMap}
-                        key={item.id}
-                        score={item}
-                        onOpenPlayer={(uid) => openProfile(uid, item.mode, activeTab.isRelax)}
-                      />
-                    ))}
-                  </div>
-                )}
-              </section>
-            </>
+            <LeaderboardCard
+              mode={mode}
+              rx={rx}
+              leaderboardCountry={leaderboardCountry}
+              leaderboard={leaderboard}
+              recentActivity={recentActivity}
+              loadingBoard={loadingBoard}
+              recentUnavailable={recentUnavailable}
+              avatar={avatar}
+              onSelectRuleset={(nextMode, nextRx) => {
+                // Invalidate the previous request before React runs the next effect.
+                dashboardRequestId.current++;
+                setLoadedTab(null);
+                setMode(nextMode);
+                setRx(nextRx);
+                syncUrl("overview", null, nextMode, nextRx);
+              }}
+              onCountryChange={(next) => {
+                setLeaderboardCountry(next);
+                if (typeof window !== "undefined") {
+                  const url = new URL(window.location.href);
+                  if (next) url.searchParams.set("country", next);
+                  else url.searchParams.delete("country");
+                  window.history.replaceState(window.history.state, "", url);
+                }
+              }}
+              onOpenProfile={openProfile}
+              onOpenMap={openMap}
+            />
           )}
 
           {isStaff && (
@@ -1404,187 +981,51 @@ export default function App() {
 
         <aside className="side-col">
           {!currentUser && (
-            <section className="card">
-              <div className="tabs">
-                <button
-                  type="button"
-                  className={`btn ${authTab === "login" ? "active" : ""}`}
-                  onClick={() => {
-                    setAuthTab("login");
-                    setStatusMsg(null);
-                  }}
-                >
-                  Login
-                </button>
-                <button
-                  type="button"
-                  className={`btn ${authTab === "register" ? "active" : ""}`}
-                  onClick={() => {
-                    setAuthTab("register");
-                    setStatusMsg(null);
-                  }}
-                >
-                  Register
-                </button>
-              </div>
-
-              <form className="form" onSubmit={handleAuthSubmit}>
-                <input
-                  placeholder="Username"
-                  autoComplete="username"
-                  value={username}
-                  onChange={(e) => setUsername(e.target.value)}
-                  required
-                />
-                {authTab === "register" && (
-                  <input
-                    type="email"
-                    placeholder="Email"
-                    autoComplete="email"
-                    value={email}
-                    onChange={(e) => setEmail(e.target.value)}
-                    required
-                  />
-                )}
-                <input
-                  type="password"
-                  placeholder={
-                    authTab === "register" ? "Password (at least 8 characters)" : "Password"
-                  }
-                  minLength={authTab === "register" ? 8 : undefined}
-                  autoComplete={authTab === "register" ? "new-password" : "current-password"}
-                  value={password}
-                  onChange={(e) => setPassword(e.target.value)}
-                  required
-                />
-                {authTab === "register" && stats?.require_invite && (
-                  <input
-                    placeholder="Invite Code"
-                    value={inviteCode}
-                    onChange={(e) => setInviteCode(e.target.value)}
-                    required
-                  />
-                )}
-                {authTab === "register" && (
-                  <input
-                    placeholder="Country (e.g. TH)"
-                    maxLength={2}
-                    value={country}
-                    onChange={(e) => setCountry(e.target.value.toUpperCase())}
-                  />
-                )}
-                <button className="btn primary" type="submit" disabled={authBusy}>
-                  {authBusy
-                    ? "Submitting..."
-                    : authTab === "login"
-                      ? "Login"
-                      : "Create Account"}
-                </button>
-                {statusMsg && (
-                  <div className={`msg ${statusMsg.ok ? "ok" : "err"}`}>{statusMsg.text}</div>
-                )}
-              </form>
-              {authTab === "login" && (
-                <div style={{ marginTop: 10 }}>
-                  <button
-                    type="button"
-                    className="btn"
-                    onClick={() => setShowResetForm((v) => !v)}
-                  >
-                    {showResetForm ? "Hide password reset" : "Reset password with token"}
-                  </button>
-                  {showResetForm && (
-                    <form
-                      className="form"
-                      style={{ marginTop: 8 }}
-                      onSubmit={async (e) => {
-                        e.preventDefault();
-                        const res = await fetch("/api/auth/reset-password", {
-                          method: "POST",
-                          headers: { "Content-Type": "application/json" },
-                          body: JSON.stringify({
-                            token: resetToken,
-                            new_password: resetNewPassword,
-                          }),
-                        });
-                        const data = await readResponseJson<{ error?: string }>(res);
-                        if (res.ok) {
-                          setResetToken("");
-                          setResetNewPassword("");
-                          setShowResetForm(false);
-                          setStatusMsg({ ok: true, text: "Password reset. Please log in." });
-                        } else {
-                          setStatusMsg({
-                            ok: false,
-                            text: data?.error ?? "Reset failed.",
-                          });
-                        }
-                      }}
-                    >
-                      <input
-                        placeholder="Reset token"
-                        value={resetToken}
-                        onChange={(e) => setResetToken(e.target.value)}
-                        required
-                      />
-                      <input
-                        type="password"
-                        placeholder="New password (8–128 chars)"
-                        value={resetNewPassword}
-                        onChange={(e) => setResetNewPassword(e.target.value)}
-                        required
-                      />
-                      <button className="btn" type="submit">
-                        Apply new password
-                      </button>
-                    </form>
-                  )}
-                </div>
-              )}
-            </section>
+            <AuthCard
+              authTab={authTab}
+              username={username}
+              email={email}
+              password={password}
+              country={country}
+              inviteCode={inviteCode}
+              showResetForm={showResetForm}
+              resetToken={resetToken}
+              resetNewPassword={resetNewPassword}
+              authBusy={authBusy}
+              statusMsg={statusMsg}
+              stats={stats}
+              onTabChange={(tab) => {
+                setAuthTab(tab);
+                setStatusMsg(null);
+              }}
+              onUsernameChange={setUsername}
+              onEmailChange={setEmail}
+              onPasswordChange={setPassword}
+              onCountryChange={setCountry}
+              onInviteCodeChange={setInviteCode}
+              onToggleResetForm={() => setShowResetForm((v) => !v)}
+              onResetTokenChange={setResetToken}
+              onResetNewPasswordChange={setResetNewPassword}
+              onResetSuccess={() => {
+                setResetToken("");
+                setResetNewPassword("");
+                setShowResetForm(false);
+              }}
+              onStatusMsg={setStatusMsg}
+              onSubmit={handleAuthSubmit}
+            />
           )}
 
           {activeView !== "connect" && (
             <ConnectGuideCard command={devserverCmd} isStaff={isStaff} isOwner={isOwner} />
           )}
 
-          <section className="card">
-            <div className="section-head" style={{ marginBottom: 10 }}>
-              <h2 style={{ margin: 0, fontSize: 18 }}>Online Players ({online.length})</h2>
-            </div>
-            {online.length === 0 ? (
-              <div className="empty-state">
-                No players are currently connected on Bancho. Server is online and ready for{" "}
-                <code>osu!stable</code> logins.
-              </div>
-            ) : (
-              <ul className="online-list">
-                {online.map((p) => (
-                  <li key={p.user_id} className="online-item">
-                    <div className="player-cell">
-                      <img
-                        className="avatar-xs"
-                        src={avatar(p.user_id)}
-                        alt=""
-                        width={22}
-                        height={22}
-                      />
-                      <CountryChip code={p.country} />
-                      <button
-                        type="button"
-                        className="link-btn"
-                        onClick={() => openProfile(p.user_id, mode)}
-                      >
-                        <strong>{p.username}</strong>
-                      </button>
-                      <RoleBadge role={p.role} />
-                    </div>
-                    <span className="muted">{p.info_text || "Idle"}</span>
-                  </li>
-                ))}
-              </ul>
-            )}
-          </section>
+          <OnlinePlayersCard
+            online={online}
+            mode={mode}
+            avatar={avatar}
+            onOpenProfile={(uid, m) => openProfile(uid, m)}
+          />
 
           {currentUser && (
             <FriendsPanel
@@ -1597,7 +1038,7 @@ export default function App() {
           {activeView !== "connect" && <CommunityPanel stats={stats} />}
         </aside>
       </div>
-    </div>
+      </SiteHeader>
     </>
   );
 }
