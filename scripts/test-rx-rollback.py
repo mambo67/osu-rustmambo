@@ -2,7 +2,8 @@
 """Release-only technical rollback tests on disposable SQLite databases.
 
 Single route: OLD CANDIDATE FALLBACK
-All routes: --matrix VANILLA STABLE CANDIDATE STABLE_COMPAT VANILLA_COMPAT
+All routes: --matrix VANILLA STABLE CANDIDATE STABLE_COMPAT VANILLA_COMPAT MODERN MODERN_COMPAT
+The original five-argument --matrix invocation runs only the three legacy routes.
 
 Deliberately runs legacy code on synthetic restricted data. This is never
 authorization to switch a live server. No external database is accepted.
@@ -26,27 +27,37 @@ import time
 import tomllib
 from typing import NamedTuple
 
+import snapshot
+from recovery_schema import CURRENT, InvalidDatabase, check_ledger
+
+CANDIDATE = "f6957db5df9445f63249886b69b7edaac31f71af"
 REPO = Path(__file__).resolve().parents[1]
 VANILLA = "60c41ff51b9b46b067003f81ae282f5b074ee3b3"
 STABLE = "7cfffb65796f616287cb91b2c93e633e6a16eb4e"
+MODERN = "3584f82ce27c75a38d81ac0caab4c49b225124fd"
 EXPECTED_VERSION = tomllib.loads((REPO / "Cargo.toml").read_text())["workspace"]["package"]["version"]
 HOST = "127.0.0.1"
-ROUTES = (
+LEGACY_ROUTES = (
     ("vanilla", "candidate", "stable-compat"),
     ("vanilla", "candidate", "vanilla-compat"),
     ("stable", "candidate", "stable-compat"),
 )
+MODERN_ROUTES = tuple((base, "candidate", "modern-compat")
+                      for base in ("vanilla", "stable", "modern"))
+ROUTES = LEGACY_ROUTES + MODERN_ROUTES
 # Reviewed SHA256 values from locked release builds. Test-only pins never grant
 # moderation capability. A matching commit alone cannot distinguish dirty builds.
 RELEASES = {
-    "vanilla": "630160e8bfa0d2bc1b10facd426a3f8cdc4e84aabea00631d70b4fff1865d43b",
-    "stable": "15d08095ef5a00081d3f674774430f004fdf1673196eea0591dbf705787db40b",
-    "candidate": "a42d030336cb43277f66a689dcecd4232b31ca2a218df34655272688a2bdeab6",
-    "stable-compat": "9564ca8ae538c0ce49f7069a31d1d0a0e3cc51cd1334c4368555c89eb0a87e9d",
-    "vanilla-compat": "ddc56b453acb09b81fd4ee12bca0a10d60263e9675b2ee09f05d166d595105f2",
+    "modern": "b2133e11a45e3a1da3405fc022fe5af2656aa70f861545655420f5a96d09de83",
+    "modern-compat": "346655fb3bfcc59cf96bfe5cf82d920bcfdee6d827c5a081a4ba2e75df886be5",
+    "vanilla": "8d3c8eb07a956b39d962b653b385f4de4877ae54200defc62bf6f98b9d91983b",
+    "stable": "ebe3b85fe865f1382259bcbb993c3bc882fe777f093a108d47f18780cfb443bb",
+    "candidate": "2bfbe7e41d01edcbc63682c8bf4984a5b938b1a7e10c9bdfd666e92d85551e49",
+    "stable-compat": "0ced8c640f701e7212ab173bce5bbf5124f071f1ae8f258323a054cc697772c1",
+    "vanilla-compat": "428c0079cef7a14a9cedb96808c366dcdf3cfea4250468ecee7a2643950e846a",
 }
-ROLES = {"old": ("vanilla", "stable"), "candidate": ("candidate",),
-         "fallback": ("stable-compat", "vanilla-compat")}
+ROLES = {"old": ("vanilla", "stable", "modern"), "candidate": ("candidate",),
+         "fallback": ("stable-compat", "vanilla-compat", "modern-compat")}
 
 
 class Build(NamedTuple):
@@ -76,8 +87,8 @@ def command(args, root, timeout=40):
 
 def expected_commit(name):
     if name == "candidate":
-        return command(["git", "rev-parse", "--verify", "HEAD"], REPO)
-    base = VANILLA if name.startswith("vanilla") else STABLE
+        return CANDIDATE
+    base = {"vanilla": VANILLA, "stable": STABLE, "modern": MODERN}[name.removesuffix("-compat")]
     return base + ("-compat" if name.endswith("-compat") else "")
 
 
@@ -85,8 +96,12 @@ def check_version(output, commit, name=None):
     base = commit.removesuffix("-compat")
     if not re.fullmatch("[a-f0-9]{40}", base) or base == "0" * 40:
         fail("invalid commit identity")
-    version = EXPECTED_VERSION if name == "candidate" else (
-        "0.1.0" if base == VANILLA else "0.3.1")
+    if name and expected_commit(name) != commit:
+        fail("unexpected release role or source commit")
+    version = {VANILLA: "0.1.0", STABLE: "0.3.1", MODERN: "0.4.5",
+               CANDIDATE: EXPECTED_VERSION}.get(base)
+    if not version:
+        fail("unreviewed source commit")
     if output != f"osu!RustMambo {version} ({commit})":
         fail("version, base commit or compatibility suffix mismatch")
     return version
@@ -99,7 +114,7 @@ def validate_binary(path, *, role):
     with path.open("rb") as src:
         digest = hashlib.file_digest(src, "sha256").hexdigest()
     for name in ROLES[role]:
-        if digest == RELEASES[name]:
+        if digest == RELEASES.get(name):
             return name
     fail(f"unreviewed {role} release digest")
 
@@ -130,19 +145,23 @@ def stage(path, role, root):
 
 
 def check_route(names):
-    if tuple(names) not in ROUTES or len({RELEASES[k] for k in names}) != 3:
+    if (tuple(names) not in ROUTES or any(k not in RELEASES for k in names)
+            or len({RELEASES[k] for k in names}) != 3):
         fail("unsupported route or duplicate binary")
 
 
-def http_json(port, path, payload=None):
+def http_json(port, path, payload=None, *, method=None, token=None, expected=(200, 201)):
     # Direct loopback only. Do not honor proxies or follow redirects.
     data = json.dumps(payload).encode() if payload is not None else None
     with closing(http.client.HTTPConnection(HOST, port, timeout=5)) as conn:
-        conn.request("POST" if data else "GET", path, data, {"Content-Type": "application/json"})
+        headers = {"Content-Type": "application/json"}
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        conn.request(method or ("POST" if data else "GET"), path, data, headers)
         response = conn.getresponse()
-        if response.status not in (200, 201):
+        if response.status not in expected:
             fail(f"{path} HTTP {response.status}")
-        return response.status, json.loads(response.read())
+        return response.status, json.loads(response.read()) if response.status < 400 else None
 
 
 def check_health(body, commit, port, name):
@@ -150,9 +169,7 @@ def check_health(body, commit, port, name):
     if not isinstance(body, dict) or any(body.get(k) != v for k, v in expected.items()):
         fail("health response does not identify the sandbox child")
     if "version" in body:
-        version = "0.1.0" if commit.startswith(VANILLA) else EXPECTED_VERSION
-        if body["version"] != version:
-            fail("health version mismatch")
+        check_version(f"osu!RustMambo {body['version']} ({commit})", commit)
 
 
 class Runtime:
@@ -227,12 +244,25 @@ class Runtime:
                     or (user.get("id"), user.get("username")) != (user_id, username)):
                 fail("profile does not match fallback registration")
 
+    def check_visibility(self, restricted):
+        for user_id, expected in ((2, 200), (3, 404 if restricted else 200)):
+            with closing(http.client.HTTPConnection(HOST, self.port, timeout=5)) as conn:
+                conn.request("GET", f"/api/users/{user_id}?mode=0")
+                response = conn.getresponse()
+                if response.status != expected:
+                    fail(f"{self.build.name} unexpected public profile visibility")
+                if expected == 200 and json.loads(response.read())["user"]["id"] != user_id:
+                    fail("public profile identity mismatch")
+
     def register(self):
+        return self.new_session()[:2]
+
+    def new_session(self):
         username = "FbQA" + secrets.token_hex(4)
         status, body = http_json(self.port, "/api/auth/register", {
             "username": username, "email": f"{username}@example.org",
             "password": secrets.token_hex(10), "country": "TH"})
-        return registration_id(status, body, username), username
+        return registration_id(status, body, username), username, body["token"]
 
 
 def registration_id(status, body, username):
@@ -252,20 +282,14 @@ def check_user(db, user_id, username):
         fail("fallback registration missing, changed or duplicated")
 
 
-def ledger_check(db, level=7):
-    files = sorted((REPO / "crates/core/migrations").glob("*.sql"))
-    versions = [int(f.name.split("_", 1)[0]) for f in files]
-    if versions != list(range(1, 8)):
-        fail("expected the reviewed local migrations 0001-0007")
-    expected = [(i, hashlib.sha384(f.read_bytes()).digest(), 1)
-                for i, f in enumerate(files[:level], 1)]
-    actual = db.execute("SELECT version, checksum, success FROM _sqlx_migrations "
-                        "ORDER BY version").fetchall()
-    if actual != expected:
-        fail(f"SQLx migration versions, status or SHA384 mismatch through {level:04}")
+def ledger_check(db, level=CURRENT):
+    try:
+        check_ledger(db, level)
+    except InvalidDatabase as exc:
+        fail(str(exc))
 
 
-def database(root, level=7):
+def database(root, level=CURRENT):
     path = root / "data/osu_aio.db"
     if not path.is_file() or path.resolve() != path:
         fail("missing or redirected sandbox database")
@@ -284,7 +308,12 @@ def database(root, level=7):
 
 
 def history(db):
-    return db.execute("SELECT * FROM scores ORDER BY id").fetchall()
+    rows = db.execute("SELECT * FROM scores ORDER BY id")
+    # Migration 0010 appends a nullable column. Compare every legacy field
+    # and require the new value to be NULL for each migrated score.
+    if "replay_hash" not in [column[0] for column in rows.description]:
+        return [(*row, None) for row in rows]
+    return rows.fetchall()
 
 
 def totals(db):
@@ -295,11 +324,17 @@ def totals(db):
     """).fetchone()
 
 
-def community(db):
+def community(db, static_only=False):
     # Rank recomputation may update today's snapshots. Compare the historical
     # row and the complete contents of all other seeded community tables.
     tables = ("user_friends", "user_medals", "clans", "clan_members", "admin_audit_logs",
-              "multiplayer_matches", "multiplayer_match_games", "multiplayer_match_scores")
+              "multiplayer_matches", "multiplayer_match_games", "multiplayer_match_scores",
+              "invite_codes", "password_reset_tokens", "web_sessions",
+              "beatmap_rank_requests", "score_flags")
+    if static_only:
+        # Only these two tables receive intentional writes in the modern drill.
+        # Their new rows are checked explicitly by verify_db.
+        tables = tuple(t for t in tables if t not in ("admin_audit_logs", "web_sessions"))
     return (
         db.execute("SELECT id, username, restricted FROM users WHERE id<=3 ORDER BY id").fetchall(),
         db.execute("SELECT * FROM user_rank_history WHERE pp=123.5").fetchall(),
@@ -321,7 +356,7 @@ def seed_scores(db):
     """)
 
 
-def seed_community(db):
+def seed_community(db, level=CURRENT):
     db.executescript("""
         INSERT INTO users(id,username,safe_name,email,password_hash,restricted)
             VALUES(3,'Friend','friend','friend@example.org','!',1);
@@ -339,6 +374,23 @@ def seed_community(db):
             VALUES(1,1,'Artist - Song [Insane]',0);
         INSERT INTO multiplayer_match_scores(game_id,user_id,slot,score)
             VALUES(1,2,0,900000);
+        INSERT INTO invite_codes(code,created_by,max_uses,uses) VALUES('qa',2,3,1);
+        INSERT INTO password_reset_tokens(token_id,token_hash,user_id,created_by,expires_at)
+            VALUES('qa','qa-reset',3,2,'2099-01-01');
+        INSERT INTO web_sessions(token_hash,user_id,expires_at)
+            VALUES('qa-session',2,'2099-01-01');
+    """)
+    if level == CURRENT:
+        seed_queues(db)
+
+
+def seed_queues(db):
+    db.executescript("""
+        INSERT INTO beatmaps(id,set_id,md5,title,artist,version,creator,status)
+            VALUES(7,7,'qa','Song','Artist','Hard','Mapper',0);
+        INSERT INTO beatmap_rank_requests(beatmap_md5,requested_by) VALUES('qa',2);
+        INSERT INTO score_flags(score_id,user_id,flag_type) VALUES(1,2,'replay_stealing');
+        UPDATE scores SET replay_hash='qa-replay' WHERE id=1;
     """)
 
 
@@ -368,6 +420,136 @@ def policy_check(root, target, expected):
     print(f"preflight {target.name}: {decision[-1]}")
 
 
+def check_session(server, account, restricted=False):
+    uid, username, token = account
+    _, data = http_json(server.port, "/api/auth/me", token=token, expected=(200,))
+    user = data["user"]
+    if (user["id"], user["username"]) != (uid, username) or user["restricted"] is not restricted:
+        fail("session identity or restriction changed")
+    http_json(server.port, f"/api/users/{uid}", expected=(404 if restricted else 200,))
+    _, rows = http_json(server.port, f"/api/users/search?q={username}", expected=(200,))
+    if not isinstance(rows, list) or any(row["id"] == uid for row in rows) == restricted:
+        fail("public search ignored account visibility")
+
+
+def restrict(server, actor, subject, value):
+    _, data = http_json(server.port, f"/api/admin/users/{subject[0]}/restrict",
+                        {"restricted": value}, method="PATCH", token=actor[2], expected=(200,))
+    if data["user"]["id"] != subject[0] or data["user"]["restricted"] is not value:
+        fail("incorrect moderation write")
+    check_session(server, subject, value)
+
+
+def check_session_row(db, account, present=True):
+    uid, _, token = account
+    digest = hashlib.sha256(token.encode()).hexdigest()
+    rows = db.execute("SELECT user_id,token_hash FROM web_sessions WHERE token_hash IN (?,?)",
+                      (digest, token)).fetchall()
+    if rows != ([(uid, digest)] if present else []):
+        fail("unexpected persisted web session")
+
+
+def modern_recovery(root, candidate, fallback, owner, scores):
+    # Keep credentials in process memory only. Snapshots are taken after logout
+    # so the restore drill cannot revive the revoked token.
+    if owner is None:
+        with Runtime(candidate, root) as server:
+            owner = server.new_session()
+    command([candidate.path, "--promote-owner", owner[1]], root)
+    with Runtime(candidate, root) as server:
+        server.check_visibility(True)
+        check_session(server, owner)
+        player = server.new_session()
+        revoked = server.new_session()
+        check_session(server, player)
+        restrict(server, owner, player, True)
+    expired = secrets.token_hex(24)
+    with closing(database(root)) as db:
+        for account in (owner, player, revoked):
+            check_session_row(db, account)
+        db.execute("INSERT INTO web_sessions(token_hash,user_id,expires_at) VALUES(?,?,'2000-01-01')",
+                   (hashlib.sha256(expired.encode()).hexdigest(), player[0]))
+        db.commit()
+        preserved = community(db, static_only=True)
+        prior_audit = db.execute("SELECT * FROM admin_audit_logs ORDER BY id").fetchall()
+        prior_sessions = db.execute("SELECT * FROM web_sessions ORDER BY token_hash").fetchall()
+        removed = {hashlib.sha256(t.encode()).hexdigest() for t in (expired, revoked[2])}
+        retained = [row for row in prior_sessions if row[0] not in removed]
+
+    policy_check(root, candidate, 0)
+    policy_check(root, fallback, 0)
+    with Runtime(fallback, root) as server:
+        server.check_visibility(True)
+        check_session(server, owner)
+        check_session(server, player, True)
+        check_session(server, revoked)
+        http_json(server.port, "/api/auth/me", token=expired, expected=(401,))
+        http_json(server.port, f"/api/admin/users/{player[0]}/restrict", {"restricted": False},
+                  method="PATCH", token=revoked[2], expected=(403,))
+        restrict(server, owner, player, False)
+        restrict(server, owner, player, True)
+        http_json(server.port, "/api/auth/logout", {}, token=revoked[2], expected=(200,))
+        written = server.new_session()
+
+    def verify_sessions(server):
+        server.check_visibility(True)
+        check_session(server, owner)
+        check_session(server, player, True)
+        check_session(server, written)
+        for token in (revoked[2], expired):
+            http_json(server.port, "/api/auth/me", token=token, expected=(401,))
+        server.read(written[:2])
+
+    def verify_db(expected_scores, expected_totals):
+        with closing(database(root)) as db:
+            if community(db, static_only=True) != preserved or history(db) != expected_scores:
+                fail("modern recovery changed history or community data")
+            if totals(db) != expected_totals:
+                fail("incorrect modern Vanilla/RX stats")
+            for account in (owner, player, written):
+                check_session_row(db, account)
+            check_session_row(db, revoked, False)
+            if db.execute("SELECT * FROM admin_audit_logs ORDER BY id LIMIT ?",
+                          (len(prior_audit),)).fetchall() != prior_audit:
+                fail("pre-existing audit rows changed")
+            sessions = db.execute("SELECT * FROM web_sessions ORDER BY token_hash").fetchall()
+            if any(row not in sessions for row in retained):
+                fail("session lost or expiry changed")
+            changes = db.execute("""SELECT actor_id,action FROM admin_audit_logs
+                WHERE target_type='user' AND target_id=? ORDER BY id""", (str(player[0]),)).fetchall()
+            if changes != [(owner[0], action) for action in
+                           ("restrict_user", "unrestrict_user", "restrict_user")]:
+                fail("moderation audit history differs")
+
+    initial = (100, 1, 50, 1, 0)
+    final = (100, 1, 75, 2, 0)
+    with Runtime(fallback, root) as server:
+        verify_sessions(server)
+        snapshot.backup(root, root / "backups")
+    verify_db(scores, initial)
+    with closing(database(root)) as db:
+        simulate_fallback_score(db)
+        updated = history(db)
+        if updated[:-1] != scores:
+            fail("invalid modern score fixture")
+    for cycle in (1, 2):
+        command([candidate.path, "--rebuild-stats"], root)
+        with Runtime(candidate, root) as server:
+            verify_sessions(server)
+        verify_db(updated, final)
+        print(f"modern re-upgrade {cycle}: session identity, logout, expiry, restrict, audit, RX ok")
+
+    snapshot.restore(next((root / "backups").glob("20*")), root)
+    verify_db(scores, initial)
+    with Runtime(candidate, root) as server:
+        verify_sessions(server)
+    snapshot.undo(next((root / "rollback").glob("restore-*")))
+    verify_db(updated, final)
+    with Runtime(candidate, root) as server:
+        verify_sessions(server)
+    print("modern restore and undo: web sessions, restrictions and 0010 data ok")
+
+
 def run_route(root, old, candidate, fallback):
     route = (old.name, candidate.name, fallback.name)
     check_route(route)
@@ -376,16 +558,37 @@ def run_route(root, old, candidate, fallback):
     # does not implement --migrate-only.
     vanilla = old.name == "vanilla"
     command([old.path, "--version" if vanilla else "--migrate-only"], root)
-    with closing(database(root, 2 if vanilla else 6)) as db:
+    level = {"vanilla": 2, "stable": 6, "modern": 9}[old.name]
+    owner = None
+    with closing(database(root, level)) as db:
         seed_scores(db)
+        if level == 9:
+            seed_community(db, level)
         original = history(db)
+    if level == 9:
+        with Runtime(old, root) as server:
+            server.check_visibility(True)
+            owner = server.new_session()
+            check_session(server, owner)
+        with closing(database(root, level)) as db:
+            check_session_row(db, owner)
+        policy_check(root, old, 2)
 
     command([candidate.path, "--rebuild-stats"], root)
     with closing(database(root)) as db:
         if history(db) != original or totals(db) != (100, 1, 50, 1, 0):
             fail("candidate upgrade changed history/totals")
-        seed_community(db)
+        if level == 9:
+            seed_queues(db)
+        else:
+            seed_community(db)
+        original = history(db)
         expected = community(db)
+
+    if route in MODERN_ROUTES:
+        modern_recovery(root, candidate, fallback, owner, original)
+        print("PASS " + " -> ".join((*route, "candidate")), flush=True)
+        return
 
     def verify(stage_name, scores, written=None, rx_totals=None):
         with closing(database(root)) as db:
@@ -395,17 +598,20 @@ def run_route(root, old, candidate, fallback):
                 check_user(db, *written)
             if rx_totals and totals(db) != rx_totals:
                 fail(f"{stage_name}: incorrect Vanilla/RX stats")
-        print(f"{stage_name}: ledger=0001-0007 integrity/FK=ok scores={len(scores)} "
+        print(f"{stage_name}: ledger=0001-{CURRENT:04} integrity/FK=ok scores={len(scores)} "
               f"community=ok registration={'verified' if written else 'pending'}")
 
     with Runtime(candidate, root) as server:
         server.read()
+        server.check_visibility(restricted=True)
+        snapshot.backup(root, root / "backups")
     verify("upgraded", original, rx_totals=(100, 1, 50, 1, 0))
     policy_check(root, candidate, 0)
     policy_check(root, fallback, 2)
 
     with Runtime(fallback, root) as server:
         server.read()
+        server.check_visibility(restricted=False)
         written = server.register()
         server.read(written)
     verify("fallback write", original, written)
@@ -426,6 +632,18 @@ def run_route(root, old, candidate, fallback):
         with Runtime(candidate, root) as server:
             server.read(written)
         verify(f"restart {cycle}", updated, written, (100, 1, 75, 2, 0))
+    # All sandbox writers are stopped. Exercise an actual restore and undo,
+    # distinguishing the snapshot from the checkpoint by the later API write.
+    snapshot.restore(next((root / "backups").glob("20*")), root)
+    verify("restored", original, rx_totals=(100, 1, 50, 1, 0))
+    with closing(database(root)) as db:
+        if db.execute("SELECT 1 FROM users WHERE id=? OR username=?", written).fetchone():
+            fail("post-backup registration appeared in restored snapshot")
+    snapshot.undo(next((root / "rollback").glob("restore-*")))
+    verify("undo restore", updated, written, (100, 1, 75, 2, 0))
+    with Runtime(candidate, root) as server:
+        server.read(written)
+        server.check_visibility(restricted=True)
     print("PASS " + " -> ".join((*route, "candidate")), flush=True)
 
 
@@ -446,13 +664,22 @@ def main():
             return
         fail("negative control was accepted as a fallback binary")
 
-    roles = ("old", "old", "candidate", "fallback", "fallback") if args.matrix else (
-        "old", "candidate", "fallback")
+    routes = ROUTES
+    roles = ("old", "candidate", "fallback")
+    if args.matrix:
+        order = ("vanilla", "stable", "candidate", "stable-compat", "vanilla-compat")
+        if len(args.binary) == 5:
+            print("Legacy matrix only. Supply both v0.4.5 binaries for all routes.")
+            routes = LEGACY_ROUTES
+        else:
+            order += ("modern", "modern-compat")
+        roles = tuple(next(role for role, allowed in ROLES.items() if name in allowed)
+                      for name in order)
     if len(args.binary) != len(roles):
         parser.error(f"expected {len(roles)} binaries")
     names = tuple(validate_binary(path, role=role) for path, role in zip(args.binary, roles))
     if args.matrix:
-        if names != ("vanilla", "stable", "candidate", "stable-compat", "vanilla-compat"):
+        if names != order:
             fail("matrix binaries are duplicated or out of order")
     else:
         check_route(names)
@@ -464,7 +691,7 @@ def main():
             if name != build.name:
                 fail("artifact changed after validation")
             builds[name] = build
-        for route in ROUTES if args.matrix else (names,):
+        for route in routes if args.matrix else (names,):
             with tempfile.TemporaryDirectory(dir=root) as sandbox:
                 run_route(Path(sandbox), *(builds[name] for name in route))
 

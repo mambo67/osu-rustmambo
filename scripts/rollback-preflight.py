@@ -14,18 +14,23 @@ import sqlite3
 import stat
 import subprocess
 import tempfile
+from typing import NamedTuple
+
+from recovery_schema import CURRENT, InvalidDatabase, check_ledger
+
+class Target(NamedTuple):
+    name: str
+    restrict: bool
+    sessions: bool
+
 
 # Reviewed release artifacts, not a mapping from self-reported versions.
-# Both binaries report 0.3.1 and share base 7cfffb65796f616287cb91b2c93e633e6a16eb4e.
-# A new build must be reviewed independently before its digest is accepted.
+# Review the digest and observed behavior together for every new build.
 TARGETS = {
-    "a42d030336cb43277f66a689dcecd4232b31ca2a218df34655272688a2bdeab6": ("7A.1", True),
-    "9564ca8ae538c0ce49f7069a31d1d0a0e3cc51cd1334c4368555c89eb0a87e9d": ("v0.3.1-compat", False),
+    "346655fb3bfcc59cf96bfe5cf82d920bcfdee6d827c5a081a4ba2e75df886be5": Target("v0.4.5-compat", True, True),
+    "2bfbe7e41d01edcbc63682c8bf4984a5b938b1a7e10c9bdfd666e92d85551e49": Target("v0.4.6-post-refactor", True, True),
+    "0ced8c640f701e7212ab173bce5bbf5124f071f1ae8f258323a054cc697772c1": Target("v0.3.1-compat", False, False),
 }
-# SHA256 over the seven ordered raw SQLx SHA384 checksums embedded in both builds.
-MIGRATION_SET = "4752cd47172d0f72826dac5df86cda3bff3dbce81faceed8a5cf50dca20c9447"
-MIGRATIONS = Path(__file__).resolve().parents[1] / "crates/core/migrations"
-CURRENT = 7
 LEDGER_COLUMNS = [
     ("version", "BIGINT", 0, None, 1),
     ("description", "TEXT", 1, None, 0),
@@ -34,10 +39,6 @@ LEDGER_COLUMNS = [
     ("checksum", "BLOB", 1, None, 0),
     ("execution_time", "BIGINT", 1, None, 0),
 ]
-
-
-class InvalidDatabase(Exception):
-    pass
 
 
 class Blocked(Exception):
@@ -66,17 +67,6 @@ def identify(binary, staged):
     return TARGETS[digest]
 
 
-def migrations():
-    files = sorted(MIGRATIONS.glob("*.sql"))
-    if [f.name.split("_")[0] for f in files] != [f"{i:04}" for i in range(1, CURRENT + 1)]:
-        raise InvalidDatabase("unsupported local migration set")
-    scripts = [f.read_bytes() for f in files]
-    checksums = [hashlib.sha384(script).digest() for script in scripts]
-    if hashlib.sha256(b"".join(checksums)).hexdigest() != MIGRATION_SET:
-        raise InvalidDatabase("migration files differ from reviewed builds")
-    return scripts, checksums
-
-
 def schema(db):
     # Include constraints, indexes and any unexpected views or triggers.
     return db.execute("""
@@ -101,20 +91,14 @@ def inspect_db(db):
     columns = db.execute("PRAGMA table_info(_sqlx_migrations)")
     if [row[1:] for row in columns] != LEDGER_COLUMNS:
         raise InvalidDatabase("invalid SQLx ledger schema")
-    scripts, checksums = migrations()
-    rows = db.execute("""SELECT version, success, checksum FROM _sqlx_migrations
-                         ORDER BY version LIMIT ?""", (CURRENT + 1,)).fetchall()
-    version = len(rows)
-    if version not in (2, 6, CURRENT) or rows != [
-        (i, 1, digest) for i, digest in enumerate(checksums[:version], 1)
-    ]:
-        raise InvalidDatabase("unsupported or inconsistent migration ledger")
+    version = db.execute("SELECT count(*) FROM _sqlx_migrations").fetchone()[0]
+    scripts = check_ledger(db, version)
     with closing(sqlite3.connect(":memory:")) as reference:
-        for script in scripts[:version]:
+        for script in scripts:
             reference.executescript(script.decode("utf-8"))
         if schema(db) != schema(reference):
             raise InvalidDatabase("schema does not match migration ledger")
-    if version < CURRENT:
+    if version < 7:
         return version, 0
     if db.execute("""SELECT 1 FROM users WHERE typeof(restricted) != 'integer'
                      OR restricted NOT IN (0,1) LIMIT 1""").fetchone():
@@ -126,11 +110,22 @@ def inspect_db(db):
 def moderation_digest(db, version):
     """Compare identity and audit content without printing or retaining rows."""
     digest = hashlib.sha256()
-    if version == CURRENT:
-        for query in ("SELECT id FROM users WHERE restricted=1 ORDER BY id",
-                      "SELECT * FROM admin_audit_logs ORDER BY id"):
+    # Newly introduced tables must be empty on upgrade. Only compare non-null
+    # replay hashes, since legacy scores have no replay_hash column.
+    queries = (
+        (7, "SELECT id FROM users WHERE restricted=1 ORDER BY id"),
+        (7, "SELECT * FROM admin_audit_logs ORDER BY id"),
+        (8, "SELECT * FROM invite_codes ORDER BY code"),
+        (8, "SELECT * FROM password_reset_tokens ORDER BY token_id"),
+        (9, "SELECT * FROM web_sessions ORDER BY token_hash"),
+        (10, "SELECT * FROM beatmap_rank_requests ORDER BY id"),
+        (10, "SELECT * FROM score_flags ORDER BY id"),
+        (10, "SELECT id,replay_hash FROM scores WHERE replay_hash IS NOT NULL ORDER BY id"),
+    )
+    for since, query in queries:
+        digest.update(query.encode() + b"\0")
+        if version >= since:
             for row in db.execute(query):
-                # Both passes use this Python process and SQLite scalar types.
                 digest.update(repr(row).encode("utf-8") + b"\n")
     return digest.digest()
 
@@ -159,12 +154,17 @@ def open_db(path):
 
 def check(path, binary, root=None):
     staged = root / "server" if root else None
-    name, enforces = identify(binary, staged)
+    target = identify(binary, staged)
     with closing(open_db(path)) as db:
         version, restricted = inspect_db(db)
-        print(f"target={name} migrations={version} restricted_users={restricted}")
-        if restricted and not enforces:
+        print(f"target={target.name} migrations={version} restricted_users={restricted}")
+        if restricted and not target.restrict:
             raise Blocked("target cannot enforce existing restrictions")
+        if version >= 9 and not target.sessions and db.execute(
+            "SELECT 1 FROM web_sessions WHERE expires_at > datetime('now') "
+            "OR datetime(expires_at) IS NULL LIMIT 1"
+        ).fetchone():
+            raise Blocked("target lacks persistent web sessions")
         if root:
             expected = moderation_digest(db, version)
             (root / "data").mkdir()

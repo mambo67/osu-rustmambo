@@ -252,7 +252,12 @@ jobs:
           mkdir -p dist-release "$PKG_ROOT"
 
           install -m 755 target/release/osu-aio-server "$PKG_ROOT/osu-aio-server"
-          install -m 644 config.example.toml README.md LICENSE "$PKG_ROOT/"
+          install -m 644 config.example.toml README.md SECURITY.md LICENSE "$PKG_ROOT/"
+          for file in docs/api-and-commands.md docs/development.md docs/operations.md \
+                      scripts/rollback-preflight.py scripts/recovery_schema.py \
+                      crates/core/migrations/*.sql; do
+            install -D -m 644 "$file" "$PKG_ROOT/$file"
+          done
           install -D -m 755 scripts/backup.sh "$PKG_ROOT/scripts/backup.sh"
           install -D -m 644 scripts/snapshot.py "$PKG_ROOT/scripts/snapshot.py"
           install -D -m 755 scripts/restore.sh "$PKG_ROOT/scripts/restore.sh"
@@ -367,6 +372,12 @@ jobs:
               osu-aio-server \
               config.example.toml \
               README.md \
+              SECURITY.md \
+              docs/api-and-commands.md \
+              docs/development.md \
+              docs/operations.md \
+              scripts/rollback-preflight.py \
+              scripts/recovery_schema.py \
               LICENSE \
               SHA256SUMS \
               scripts/backup.sh \
@@ -378,6 +389,10 @@ jobs:
               [ -f "$required" ] || { echo "::error::Missing package file: $required"; exit 1; }
             done
           )
+
+          # Compare packaged migrations with the resolved checkout in both directions.
+          diff -qr "$GITHUB_WORKSPACE/crates/core/migrations" "$PKG_ROOT/crates/core/migrations"
+          python3 -B "$PKG_ROOT/scripts/rollback-preflight.py" --help >/dev/null
 
           BIN="$(cd "$(dirname "$PKG_ROOT/osu-aio-server")" && pwd)/osu-aio-server"
           file "$BIN"
@@ -403,11 +418,15 @@ jobs:
 
           MIGRATE_DIR="$(mktemp -d)"
           (cd "$MIGRATE_DIR" && "$BIN" --migrate-only)
-          python3 - "$MIGRATE_DIR/data/osu_aio.db" <<'PY'
+          python3 -B - "$MIGRATE_DIR/data/osu_aio.db" "$PKG_ROOT/scripts" <<'PY'
           import sqlite3
           import sys
 
+          sys.path.insert(0, sys.argv[2])
+          from recovery_schema import check_ledger
+
           db = sqlite3.connect(sys.argv[1])
+          check_ledger(db)
           integrity = db.execute("PRAGMA integrity_check").fetchone()[0]
           if integrity != "ok":
               raise SystemExit(f"SQLite integrity check failed: {integrity}")
