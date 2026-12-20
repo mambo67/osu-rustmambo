@@ -22,6 +22,7 @@ from contextlib import closing, contextmanager
 from pathlib import Path
 
 import snapshot
+from recovery_schema import check_ledger
 
 CASES = ("idle", "game", "close", "failgame", "failclose", "multiple")
 HEADER = struct.Struct("<HBI")
@@ -192,8 +193,7 @@ def verify(server, scores, closed):
     with closing(sqlite3.connect(server.database.as_uri() + "?mode=ro", uri=True)) as db:
         check(db.execute("PRAGMA integrity_check").fetchall() == [("ok",)], "integrity")
         check(not db.execute("PRAGMA foreign_key_check").fetchall(), "foreign keys")
-        ledger = db.execute("SELECT version, success FROM _sqlx_migrations ORDER BY version")
-        check(ledger.fetchall() == [(i, 1) for i in range(1, 8)], "migration ledger")
+        check_ledger(db)
         matches = db.execute("SELECT name, ended_at IS NOT NULL FROM multiplayer_matches")
         check(matches.fetchall() == ([(server.name, closed)] if scores else []),
               "unexpected match count, room or ended_at")
@@ -287,6 +287,13 @@ def exercise(server, case):
             server.finish()
 
 
+def parse_commit(version):
+    match = re.fullmatch(r"osu!RustMambo \d+\.\d+\.\d+ \(([a-f0-9]{40})(-compat)?\)", version)
+    check(match and match[1] != "0" * 40, "expected a full commit SHA with optional -compat")
+    # Keep the suffix for the exact comparison with /api/health.
+    return match[1] + (match[2] or "")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
@@ -300,13 +307,12 @@ def main():
         root = Path(tmp).resolve()
         version = subprocess.check_output([binary, "--version"], cwd=root, text=True,
                                           env=environment(root), timeout=10).strip()
-        match = re.fullmatch(r"osu!RustMambo (\d+\.\d+\.\d+) \(([a-f0-9]{40})\)", version)
-        check(match, "expected a server build with a commit SHA")
+        commit = parse_commit(version)
         print(version)
         for i in range(args.repeat):
             for case in args.case or CASES:
                 with tempfile.TemporaryDirectory(dir=root) as sandbox:
-                    exercise(Server(Path(sandbox), binary, match[2]), case)
+                    exercise(Server(Path(sandbox), binary, commit), case)
                     print(f"PASS {case} {i + 1}/{args.repeat}", flush=True)
 
 

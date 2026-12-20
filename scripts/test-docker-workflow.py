@@ -291,6 +291,14 @@ def mutate_db(data):
         con.execute("UPDATE _sqlx_migrations SET checksum = X'00' WHERE version = 3")
         con.commit()
         con.close()
+    if "extra_failed" in faults or "invalid_status" in faults:
+        con = sqlite3.connect(db)
+        if "extra_failed" in faults:
+            con.execute("INSERT INTO _sqlx_migrations (version,description,success,checksum,execution_time) VALUES (11,'extra',0,X'00',0)")
+        else:
+            con.execute("UPDATE _sqlx_migrations SET success=2 WHERE version=10")
+        con.commit()
+        con.close()
     if "fk_violation" in faults:
         con = sqlite3.connect(db)
         con.execute("INSERT INTO child (user_id) VALUES (9999)")
@@ -784,6 +792,12 @@ class GateBehavior(SandboxCase):
         sb, _ = self.gate_fails(["bad_migration"], "sqlite")
         self.assert_clean(sb)
 
+    def test_strict_ledger(self):
+        for fault in ("extra_failed", "invalid_status"):
+            with self.subTest(fault=fault):
+                sb, _ = self.gate_fails([fault], "sqlite")
+                self.assert_clean(sb)
+
     def test_foreign_key_violation_failure(self):
         sb, _ = self.gate_fails(["fk_violation"], "sqlite")
         self.assert_clean(sb)
@@ -925,6 +939,20 @@ class WorkflowStructure(unittest.TestCase):
         cls.job = cls.release["jobs"]["docker"]
         cls.steps = cls.job["steps"]
         cls.release_text = RELEASE_YML.read_text()
+
+    def test_package_includes_and_checks_recovery_files(self):
+        jobs = self.release["jobs"]
+        def script(job, step):
+            return next(s["run"] for s in jobs[job]["steps"] if s.get("name") == step)
+
+        package = script("build", "Package release archive")
+        verify = script("verify-ubuntu-24-04", "Verify package checksums and contents")
+        for file in ("SECURITY.md", "docs/api-and-commands.md", "docs/operations.md",
+                     "docs/development.md", "scripts/rollback-preflight.py",
+                     "scripts/recovery_schema.py", "crates/core/migrations"):
+            with self.subTest(file=file):
+                self.assertIn(file, package)
+                self.assertIn(file, verify)
 
     def test_release_job_least_privilege_and_needs(self):
         self.assertEqual(self.job["permissions"], {"contents": "read", "packages": "write"})

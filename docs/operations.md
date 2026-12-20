@@ -27,8 +27,18 @@ See [SECURITY.md](../SECURITY.md) for reporting vulnerabilities.
 ### RX migration and rollback safety
 
 The original pre-RX executable cannot open a database upgraded past migration 0002.
-The compatibility builder embeds all current migrations into older code. That
-preserves data, but the old code does not enforce account restrictions.
+Use the reviewed v0.4.5-compat build for a rollback that requires account
+restrictions and persistent web sessions. Its source is pinned to v0.4.5
+(`3584f82`) with migration 0010 embedded. The original v0.4.5 executable only
+knows through 0009 and is blocked as a rollback target.
+
+The modern fallback preserves existing rank requests, review flags and replay
+hashes. It lacks the v0.4.6 review workflows and does not generate the new
+review metadata for plays submitted while it runs. Account for this gap when
+deciding whether to accept new plays. Reuse the existing database for a binary
+rollback. Restoring an older snapshot can discard recent restrictions or bring
+back revoked web sessions. Reconcile moderation and session changes before
+allowing traffic.
 
 #### Moderation preflight
 
@@ -42,25 +52,31 @@ python3 -B scripts/rollback-preflight.py "$database" "$target_binary" --rehearse
 
 The gate reads committed WAL data in one transaction. It verifies integrity,
 foreign keys, the SQLx ledger and checksums, and the schema for the reviewed
-Vanilla (0002), v0.3.1 (0006) and current (0007) snapshots. The rehearsal first
+Vanilla (0002), v0.3.1 (0006) and 0007 through 0010 snapshots.
+Keep `scripts/recovery_schema.py` beside the scripts and use the reviewed SQL
+files in `crates/core/migrations`. When adding a migration, review the SQL,
+the supported upgrade paths, the combined checksum and the preservation tests
+before changing the pins. The rehearsal first
 checks the staged executable and the source snapshot. Only on success does it
 run `--migrate-only` on a disposable copy of that snapshot. It checks the
-resulting schema, restricted account IDs and full audit log for changes. No installed binary is switched. No service is started.
+resulting schema, restricted account IDs, audit records, invitations, reset tokens,
+sessions, rank requests, score flags and replay hashes for changes. No installed binary is switched. No service is started.
 
 | Exit | Meaning |
 | --- | --- |
 | 0 | Allowed for this exact artifact and snapshot. With `--rehearse`, the isolated migration also passed. |
 | 1 | Database, migration, integrity or rehearsal error. Stop and investigate. |
-| 2 | Blocked. The executable is unverified or cannot enforce existing restrictions. |
+| 2 | Blocked. The executable is unverified, lacks required restrictions or cannot maintain active sessions. |
 
 The trust anchor is the SHA256 allowlist in `scripts/rollback-preflight.py`.
-Keep the checkout and migration files under trusted change control. The two
-reviewed artifacts share the base commit `7cfffb6` and report version 0.3.1.
-
-| Reviewed artifact | SHA256 | Enforces restrictions |
-| --- | --- | --- |
-| 7A.1 sandbox Release | `a42d030336cb43277f66a689dcecd4232b31ca2a218df34655272688a2bdeab6` | Yes |
-| v0.3.1-compat Release | `9564ca8ae538c0ce49f7069a31d1d0a0e3cc51cd1334c4368555c89eb0a87e9d` | No |
+Keep the checkout and migration files under trusted change control. The
+reviewed post-refactor QA candidate uses source commit `f6957db` and version
+0.4.6. The published v0.4.6 tag points at `6b3910e`, a different build.
+The v0.3.1-compat target uses `7cfffb6` with migrations through 0010. It cannot
+enforce restrictions. Legacy fallbacks also lack invite controls, persistent
+web sessions and anti-cheat review. A moderation check alone cannot establish
+full feature compatibility. The gate blocks v0.3.1-compat when restricted
+users or active web sessions exist. Vanilla-compat is only a test artifact.
 
 An unknown digest blocks even with zero restricted users. A rebuild can produce
 a new digest. Before reviewing a new pin, establish its build provenance, check
@@ -88,21 +104,23 @@ manifest. The reviewed sandbox build is not an approval to deploy.
    copy, verify migration history and enforcement, and test restart and reads
    in isolation. Reopen access only after verification and separate approval.
 
-Run the behavioral suite with both reviewed artifacts. Without the two paths
-only the portable checks run. The technical compatibility harness
+Pass all three paths to run the behavioral suite. Omitting paths skips
+the corresponding artifact checks. The technical compatibility harness
 `scripts/test-rx-rollback.py` is a separate synthetic-data test. It deliberately
 exercises older behavior and does not authorize a rollback.
 
 ```bash
-python3 -B scripts/test-rollback-preflight.py --candidate "$candidate" --fallback "$fallback"
+python3 -B scripts/test-rollback-preflight.py --candidate "$candidate" --fallback "$stable_compat" --modern "$modern_compat"
 ```
 
 #### Release rollback matrix (sandbox only)
 
 Run Python 3.11+ and GNU `readelf` in the development checkout. Use the original
-Vanilla and v0.3.1 releases for the two starting schemas. Both compatibility
-builds must embed all seven migrations. The candidate must match the workspace
-version and Git HEAD. The harness checks each SHA256 against the reviewed
+Vanilla, v0.3.1 and v0.4.5 builds for the three starting schemas. All compatibility
+builds must embed all ten migrations. The candidate must match the workspace
+version and reviewed source commit in the harness. The local Linux QA builds
+use locked dependencies and the release profile with
+`CARGO_PROFILE_RELEASE_LTO=false` and `CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16`. The harness checks each SHA256 against the reviewed
 Release artifacts in `scripts/test-rx-rollback.py` before running any probe.
 Rebuilding or changing the candidate commit requires review of the new
 artifact and its provenance. Never copy pins from an unverified input.
@@ -111,9 +129,9 @@ The separate moderation allowlist remains authoritative for operational use.
 ```bash
 python3 -B scripts/test-rollback-harness.py
 python3 -B scripts/test-rx-rollback.py --matrix \
-  "$vanilla" "$stable" "$candidate" "$stable_compat" "$vanilla_compat"
+  "$vanilla" "$stable" "$candidate" "$stable_compat" "$vanilla_compat" "$modern" "$modern_compat"
 # Single route
-python3 -B scripts/test-rx-rollback.py "$vanilla" "$candidate" "$stable_compat"
+python3 -B scripts/test-rx-rollback.py "$modern" "$candidate" "$modern_compat"
 ```
 
 | Initial database | Fallback after candidate upgrade | Recovery |
@@ -121,14 +139,25 @@ python3 -B scripts/test-rx-rollback.py "$vanilla" "$candidate" "$stable_compat"
 | Vanilla 0002 | v0.3.1-compat | Candidate twice |
 | Vanilla 0002 | Vanilla-compat | Candidate twice |
 | v0.3.1 0006 | v0.3.1-compat | Candidate twice |
+| Vanilla 0002 | v0.4.5-compat | Candidate twice |
+| v0.3.1 0006 | v0.4.5-compat | Candidate twice |
+| v0.4.5 0009 | v0.4.5-compat | Candidate twice |
+
+The original five-path invocation runs only the first three routes. The
+modern routes check real bearer sessions, logout, expiry, staff permissions,
+restriction changes, public search and profile visibility, and audit history.
+The 0009 route also carries a session from the original v0.4.5 server through
+the migration to 0010.
 
 Each route uses fresh temporary files and loopback ports. It checks the
 moderation gate separately, then exercises the fallback on synthetic restricted
 data. Registration is a real HTTP write. The additional RX score is a SQL
 fixture. Recovery explicitly runs `--rebuild-stats` and checks the player ID,
 username, scores, community data, migration checksums and SQLite integrity
-after restarts. Vanilla-compat can terminate by SIGTERM (reported as
-`LEGACY_SIGNAL_TERMINATION`). The candidate and v0.3.1-compat must exit cleanly.
+after restarts. Each route also verifies public profile visibility and tests
+online backup, offline restore, undo and restart.
+Vanilla-compat can terminate by SIGTERM (reported as
+`LEGACY_SIGNAL_TERMINATION`). All other builds must exit cleanly.
 Never run the original Vanilla `--version` probe in a live server directory
 because it opens and migrates SQLite before reading the flag.
 
@@ -170,4 +199,8 @@ Inside the container the server binds `0.0.0.0` via `OSU_HOST` (native installs 
 
 Follow [the moderation preflight](#moderation-preflight) for every target. Building a fallback grants no automatic approval.
 
-`scripts/build-rx-fallback.sh <output> [--debug] [--base current|vanilla]` builds a schema-compatible fallback from an older commit embedding **all** current migrations byte-for-byte (ledger checksums verified before export). `--base current` (pinned v0.3.1 commit, never HEAD) is the primary rollback path; `--base vanilla` is the legacy pre-RX path. Data (RX, friends, medals, clans, rank history, restricted flags, audit logs, match history) is preserved across fallback and re-upgrade, but fallback code predates restrict enforcement — restricted accounts regain public features while it runs, so it is **not** a moderation-safe fallback.
+Use `scripts/build-rx-fallback.sh "$unused_absolute_path" --base modern`
+to build the v0.4.5-compat release. The default is now `modern`. The explicit
+`--base current` retains the historical v0.3.1 mapping and `--base vanilla`
+selects the pre-RX base. The builder checks the full migration ledger before
+export. Building a new executable does not add its digest to the trust list.

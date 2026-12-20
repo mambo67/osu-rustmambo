@@ -18,6 +18,17 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  recovery:
+    name: Recovery schema and rollback controls
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+      - name: Check reviewed migrations and offline controls without release artifacts
+        run: |
+          python3 -B scripts/test-rollback-harness.py
+          python3 -B scripts/test-rollback-preflight.py
+
   frontend:
     name: Frontend tests, typecheck, and build
     runs-on: ubuntu-22.04
@@ -123,6 +134,9 @@ jobs:
 
       - name: Show release binary version
         run: ./target/release/osu-aio-server --version
+
+      - name: Check MP shutdown, restart and online snapshot with the release binary
+        run: python3 -B scripts/test-mp-shutdown.py target/release/osu-aio-server
 
       - name: Install frontend dependencies for integration tests
         working-directory: frontend

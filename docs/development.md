@@ -107,7 +107,8 @@ The Linux release archive contains:
 
 - `osu-aio-server`
 - `config.example.toml`
-- `README.md`
+- `README.md`, `SECURITY.md` and the three guides in `docs/`
+- `scripts/rollback-preflight.py`, `scripts/recovery_schema.py` and `crates/core/migrations/*.sql`
 - `LICENSE`
 - `SHA256SUMS`
 - `scripts/backup.sh`
@@ -116,6 +117,11 @@ The Linux release archive contains:
 - `scripts/healthcheck.sh`
 - `deploy/osu-rustmambo.service`
 - `deploy/cloudflared-osu-rustmambo.service`
+
+Keep the extracted layout intact. The preflight tool uses the bundled SQL files
+and requires Python 3.11 or later. See [recovery instructions](operations.md#moderation-preflight).
+Only separately reviewed binary digests pass the gate. Publishing a new build
+does not grant it rollback approval.
 
 Production-only files such as `config.toml`, `.env`, tokens, databases, `data/`, `backups/`, `rollback/`, logs, `node_modules/`, and `.git/` are deliberately excluded.
 
