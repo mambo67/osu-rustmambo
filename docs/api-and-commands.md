@@ -1,0 +1,128 @@
+# Commands, Ranking Policy & Web API
+
+Back to [README](../README.md).
+
+## In-Game Commands
+
+Send commands in `#osu` (public channels) or via PM to **BanchoBot**:
+
+| Command | Role | Description |
+|---|---|---|
+| `/np` *(PM to BanchoBot)* | All | Show Star Rating and FC PP (`100% / 99% / 98% / 95%`) for the current beatmap & mods |
+| `!np [+mods]` / `!pp [+mods]` | All | Calculate Star Rating and PP for the selected beatmap (e.g., `!np +HDHR`) |
+| `!rs [user] [rx]` / `!last [user] [rx]` | All | Most recent score (add `rx` for the latest Relax play) |
+| `!top [user] [rx]` | All | Top 3 ranking-eligible plays (Vanilla, or Relax with `rx`) |
+| `!stats [user] [rx]` | All | Global/country rank, PP, accuracy and playcount (never email) |
+| `!with <mods>` | All | Star Rating + FC PP (`100% / 99% / 98% / 95%`) for the last `/np` or selected map with other mods (e.g. `!with HDDT`, `!with NM`) |
+| `!roll [max]` | All | Roll a random number between `1` and `max` (default `100`) |
+| `!help` | All | List available commands for your role |
+| `!sync` | Admin / Owner | Re-sync the selected beatmap's metadata and status from Bancho mirrors |
+| `!rank <status>` | Admin / Owner | Set beatmap status (`ranked`, `approved`, `qualified`, `loved`, `unranked`) |
+| `!announce <msg\|clear>` | Admin / Owner | Broadcast a live Bancho notification and pin/clear the homepage announcement banner |
+| `!setrole <user> <role>` | Owner | Assign a user's role (`owner`, `admin`, `mod`, `bat`, `supporter`, `player`) |
+
+### Spectator Mode
+
+Spectator mode uses the standard Bancho packets (`StartSpectating`/`StopSpectating`/`SpectateFrames` capped at 64 KiB/`CantSpectate`); frames are forwarded to the host's spectators and `#spectator` chat is isolated per host. Medals (First Steps, Perfectionist, Flawless, 100/200/300pp Club, 4★/5★/6★ Clear, Relaxed, Modded) unlock automatically on verified passed scores and show on profiles. The optional Discord score feed (`score_webhook_url_file` + `score_webhook_min_pp` in `config.toml`, see `config.example.toml`) posts embeds for new map #1s and high-PP PBs; the webhook URL is read from a permission-600 file, only `discord.com`/`discordapp.com` webhook URLs are accepted, and the URL is never logged or exposed via the API.
+
+### Multiplayer Lobby
+
+Full osu!stable multiplayer (Bancho v19) runs in memory on the server: lobby listing with masked room passwords (`""` = open, `" "` = protected; the real password is only sent to room members), create/join/part, slot move/lock (locking an occupied slot kicks), ready/not-ready/no-map, team switching, host settings/password changes (resetting Ready), freemods with speed mods on the match, host transfer, invites via `osump://` PM links, and the full gameplay lifecycle (start → load complete → all loaded → skip → score frames with the slot byte forced to the sender's real slot → failed → complete → back to lobby). `#multiplayer` chat is isolated per room and supports the full referee command set (host/admin): `!mp help`, `!mp settings`, `!mp map <beatmap_id>`, `!mp mods <mods|freemod>`, `!mp freemod <on|off>`, `!mp kick <username>`, `!mp start [seconds]` (cancellable countdown), `!mp timer <seconds>`, `!mp aborttimer`, `!mp abort`, `!mp host <username>` and `!mp hostrotate <on|off>` (auto-rotate host after each finished game). Finished games are persisted as **Match History** (`GET /api/matches`, `GET /api/matches/{id}` — scores per game, never room passwords or emails) and shown under the live rooms on the web **Multiplayer** tab.
+
+## Ranking Policy, Anti-Cheat & osu!standard (RX)
+
+### Replay Verification & Ranking Eligibility
+
+- Every submitted replay (`.osr` header or raw osu!stable LZMA stream) is decompressed safely via `lzma-rs` (16 MiB cap) and validated against `bmk` beatmap MD5 (full `.osr` headers also cross-check mode byte, player name, hit counts, score, max combo, and mods; raw LZMA carries no header to cross-check). For `osu!standard` (`simulated_verified`) and standard Relax (`cursor_simulated`) the replay is additionally simulated against the `.osu` file (`rosu-pp` / `rosu-map`) covering **Hit Circles, Slider Heads/Ticks/Repeats/LastTick, Spinners, OD hit windows, achievable combo, and ScoreV1 bounds** (keeping `mod_score_multiplier = 0.0` for `MOD_RELAX` to match real `osu!stable` Relax scoring). Taiko/Catch/Mania replays currently receive only structural verification (`structural_only`: LZMA/.osr structure and frame syntax, plus a submitted-mode vs difficulty-mode check where osu!standard difficulties may convert) with no frame-by-frame simulation.
+- Scores record explicit verification tiers (`simulated_verified`, `cursor_simulated`, `structural_only`, `unverified`) and follow strict, ruleset-isolated ranking eligibility policies:
+  - **Vanilla Competitive Ranking (`is_score_ranking_eligible`):** Competitive PP, `ranked_score`, `top_scores`, `/api/leaderboard`, `global_rank`, and Bancho rankings include *only* personal-best ranked plays (`status = 2`) with no unranked mods (`Relax`, `Autoplay`, `Autopilot`, `Cinema`, `Target`, `ScoreV2`) and `verification_status = 'simulated_verified'` (currently `osu!standard` `mode = 0`; subsidiary modes `Taiko`/`Catch`/`Mania` are unranked until frame simulation is implemented).
+  - **Standalone `osu!standard (RX)` Leaderboard (`is_score_rx_ranking_eligible`, `user_stats_rx`):** Personal-best ranked `osu!standard` plays with `MOD_RELAX` (`mods & 128 != 0`), excluding `Autoplay`/`Autopilot`/`Cinema`/`Target`/`ScoreV2`, and verified via `cursor_simulated` earn `rosu-pp` Relax PP in a dedicated `user_stats_rx` table exposed via `?rx=1` (`/api/leaderboard?mode=0&rx=1`, `/api/users/{id}?mode=0&rx=1`, `/api/scores/recent?rx=1`), keeping Vanilla stats and Bancho Vanilla sessions isolated. RX plays submitted without a replay payload are saved as `'unverified'` history with `ranking_eligible: false` and `0` PP.
+  - **Unranked & History Preservation:** Players with zero ranking-eligible scores in a ruleset receive `global_rank: null` (`Unranked`) and are omitted from competitive leaderboards. Legacy `'unverified'` and non-eligible plays remain preserved in `recent_scores` and score history — never deleted, never reclassified, and never allowed to inflate competitive stats.
+- **Map Status Rules:** Qualified and Loved maps can retain local personal bests (`pp = 0.0`), while only Ranked and Approved cached maps count toward global rank, competitive PP, ranked score, and eligible activity. Legacy PBs with no cached metadata retain their prior classification until a map is cached. Updating a map's status recalculates the affected players in the same transaction; when a map is promoted to Ranked/Approved (admin panel or `!rank`), a background task recomputes PP from the cached `.osu` for existing scores on that map and refreshes the affected players' Vanilla/RX stats without blocking the admin response.
+
+### osu!standard (RX) Web & In-Game Beatmap Leaderboards
+
+- On the song selection screen in `osu!stable`, select `osu!standard` and enable Relax. The `/web/osu-osz2-getscores.php` request with `m=0` and the Relax bit in `mods` selects the separate RX board (other mods can accompany RX; turning Relax off returns to Vanilla).
+- The Mods view (`v=2`) filters stored personal bests by the exact mod combination and does not promote a lower, non-PB play.
+- The board orders RX map scores by **`pp DESC, score DESC, id ASC`** (and selects RX personal bests by higher `pp` first, tie-broken by `score`, since `osu!stable` Relax does not scale score with combo or difficulty mods). Vanilla map scores continue ordering by `score DESC, id ASC`.
+- The top 50 and the player's own row use the same ranking, even when the player is outside that page (a missing personal best leaves the row blank). Global PP rankings and live Bancho stats are unchanged by opening the board.
+
+### Known Replay Limitations
+
+- Beatmap stack offsets (`+8.0px` tolerance), ScoreV1 notelock overlaps, and sub-frame spinner bonus spin precision use conservative tolerances.
+- `Relax` only checks cursor/slider reachability (`cursor_simulated`).
+- `Taiko`, `Catch`, `Mania`, and `Autopilot` are not frame-simulated. Subsidiary-mode `structural_only` plays are saved in score history as unranked (excluded from competitive leaderboards and global rank until frame simulation is implemented), because raw LZMA frames cannot be bound to the claimed hit counts/score the way `osu!standard` simulation binds them.
+- Behavioral heuristics v1 (`timewarp_cadence`, `duration_shortfall`, `cursor_teleport`, and `replay_stealing` via SHA-256 `replay_hash`) run **flag-only** and feed the Staff Review Queue (`GET /api/admin/flags`) for manual review (download `.osr`, Dismiss, or Restrict User). Scores are never auto-rejected or auto-restricted.
+
+## Web API
+
+All JSON error responses use the shape `{ "error": "..." }`. Public endpoints never expose private account data (such as `email`, password hashes, or session tokens).
+
+### Public endpoints
+
+| Endpoint | Description |
+| --- | --- |
+| `GET /api/health` | Server status, name, domain, port and embedded Git commit |
+| `GET /api/stats` | Online/registered users, total scores and cached beatmaps |
+| `GET /api/online` | Players currently online on Bancho |
+| `GET /api/leaderboard?mode=0..3&limit=&rx=1&country=TH` | Global leaderboard (`rx=1` selects the isolated osu!standard Relax board). Optional `country` (2 ASCII letters, case-insensitive, otherwise `400`) filters to that country with ranks restarting at 1 |
+| `GET /api/scores/recent?limit=&rx=1` | Recent ranking-eligible score activity (each row includes `beatmap_set_id` for cover art, `null` when the map is not cached) |
+| `GET /api/scores/{id}` | Full public score detail: player, beatmap metadata, hit counts (`300/100/50/Miss`), mods, grade, accuracy, PP, `rx`, verification tier, `ranking_eligible`, `has_replay` (never `email`; BanchoBot scores and unknown ids return `404`) |
+| `GET /api/replays/{score_id}` | Download a stored `.osr` replay |
+| `GET /api/users/search?q=&limit=` | Case-insensitive player search (public fields only; BanchoBot excluded) |
+| `GET /api/users/{id}?mode=0..3&rx=1` | Public player profile (never `email`), stats, top and recent scores (with `beatmap_set_id`), plus `bio`, `global_rank`, `country_rank` (same eligibility rules, `null` when Unranked), `grade_counts` (`{ssh, ss, sh, s, a}` from best ranking-eligible PBs), `has_banner`, `rank_history` (daily `{day, global_rank, pp, accuracy}` snapshots, last 90 days), `medals` (unlocked achievements) and `clan` (`{id, tag, name}` or `null`) |
+| `GET /api/clans` | Clan leaderboard by total member PP (`total_pp DESC, member_count DESC`); `GET /api/leaderboard` and `GET /api/scores/recent` rows also carry `clan_tag` |
+| `GET /api/clans/{id}` | Clan detail + members (`clan_role`, `pp`, `online`; never `email`) |
+| `GET /api/multiplayer` | Live multiplayer rooms (`has_password` only — never the room `password` or `email`), slots with status/team/user/mods |
+| `GET /api/matches` | Recent multiplayer match history (public summary; never room passwords or emails) |
+| `GET /api/matches/{id}` | Single multiplayer match detail including per-game scores (never room passwords or emails; `404` if unknown) |
+| `GET /api/beatmaps` | Cached beatmap list (used by the Staff panel) |
+| `GET /api/beatmaps/search?q=&mode=&status=&min_stars=&max_stars=&sort=&has_scores=&limit=&offset=` | Beatmap browser search over locally cached metadata only (never queries a mirror). `q` matches title/artist/version/creator as a case-insensitive substring (LIKE wildcards are escaped); `mode` is `0..=3`; `status` is `2`=Ranked, `3`=Approved, `4`=Qualified, `5`=Loved, `0`=Pending; `sort` is `default` (scores first, then Ranked → Approved → Qualified → Loved → Pending, then stars), `stars_desc`, `stars_asc`, `bpm_desc`, or `title_asc`; `has_scores=1` (or `true`) keeps only maps with real player scores on this server; `limit` defaults to 24 (clamped to `1..=50`), `offset` defaults to 0. Returns `{ "items": [...], "total": n, "limit": n, "offset": n }`, where each item has the public map fields plus `score_count` (scores stored on this server, excluding BanchoBot) |
+| `GET /api/beatmaps/{md5}?mode=0..3&rx=1&limit=` | Beatmap metadata plus its local leaderboard and `difficulties` (all cached difficulties of the same `set_id`, ordered by mode then stars, for the difficulty switcher; `[]` when `set_id <= 0`). Returns `404` when the map is not cached locally (never synced or unsubmitted); this public endpoint deliberately does not fetch from a mirror on demand |
+| `GET /a/{id}` | Player avatar image with `X-Content-Type-Options: nosniff` (also served on the `a.` avatar subdomain for osu!stable); falls back to a generated default avatar when none was uploaded |
+| `GET /b/{id}` | Custom profile banner image with `X-Content-Type-Options: nosniff`; `404` when the player has no banner (check `has_banner` on the profile first) |
+
+### Authenticated endpoints
+
+Send the web session token as `Authorization: Bearer <token>`.
+
+| Endpoint | Auth | Description |
+| --- | --- | --- |
+| `POST /api/auth/register` | — | Register an account and receive a session token (requires `invite_code` when `require_invite = true`) |
+| `POST /api/auth/login` | — | Log in and receive a session token |
+| `POST /api/auth/reset-password` | — | Consume a single-use admin-issued reset token (`new_password` 8–128 chars, rate-limited); revokes all web sessions and disconnects Bancho |
+| `GET /api/auth/me` | User | Current account (includes the account's own email) |
+| `POST /api/auth/logout` | User | Invalidate the current session token |
+| `POST /api/users/me/avatar` | User | Upload a custom avatar (multipart field `avatar` or raw body). Accepts PNG/JPEG/WebP up to 2 MiB; the image is decoded with allocation/dimension limits, center-cropped to a square, resized to **256×256**, encoded as **PNG** (preserving transparency) and stored atomically. Returns a versioned `avatar_url` |
+| `DELETE /api/users/me/avatar` | User | Remove the custom avatar and return to the default |
+| `POST /api/users/me/banner` | User | Upload a custom profile banner (multipart field `banner` or raw body). Accepts PNG/JPEG/WebP up to 4 MiB; decoded with allocation/dimension limits, center-cropped, resized to **1200×320**, encoded as **PNG** and stored atomically under `data/banners/` (included in backup snapshots). Returns a versioned `banner_url` |
+| `DELETE /api/users/me/banner` | User | Remove the custom profile banner |
+| `PATCH /api/users/me/profile` | User | Edit own `bio` (plain text, ≤ 500 chars, no control characters except newlines) and/or `country` (2-letter code, not `XX`); syncs the Bancho session country when online |
+| `POST /api/users/me/password` | User | Change password (`current_password` verified, `new_password` 8–128 chars, rate-limited); revokes the account's other web sessions and disconnects any active Bancho session |
+| `GET /api/users/me/friends` | User | Own friends (`id`, `username`, `country`, `role`, `online`, `mutual`; never `email`) |
+| `POST /api/users/{id}/friend` | User | Add a friend; syncs the Bancho `FriendsList` packet when online. Returns `{ok, friend: true, mutual}` |
+| `DELETE /api/users/{id}/friend` | User | Remove a friend; syncs Bancho when online. Returns `{ok, friend: false, mutual: false}` |
+| `POST /api/clans` | User | Create a clan (`name` 3–24 chars, `tag` 2–6 ASCII alphanumeric, `description` ≤ 200); creator becomes owner. `409` when name/tag is taken or already in a clan |
+| `POST /api/clans/{id}/join` | User | Join a clan (`404` missing, `409` already in a clan) |
+| `POST /api/clans/leave` | User | Leave current clan; owner transfers to earliest member, last member deletes the clan |
+| `DELETE /api/clans/{id}` | User | Disband own clan (owner only, `403` otherwise) |
+| `POST /api/beatmaps/{md5}/rank-request` | User | Request Ranked (`2`) or Loved (`5`) status for a cached beatmap (`note` ≤ 140 chars; rate-limited 5/min/user; `409` if already pending) |
+| `POST /api/beatmaps/sync?md5=` | Admin/Owner | Re-sync one beatmap (with `md5`) or all cached beatmaps from the Bancho mirrors |
+| `GET /api/admin/rank-requests` | Admin/Owner | List beatmap rank requests (`status=pending` or `all`, `limit` 1..=100) |
+| `POST /api/admin/rank-requests/{id}/resolve` | Admin/Owner | Approve (updates map status, records audit log, triggers PP recalc for Ranked/Approved) or reject a rank request |
+| `GET /api/admin/flags` | Admin/Owner | List flag-only anti-cheat heuristic flags (`status=pending` or `all`, `limit` 1..=100) for manual review |
+| `POST /api/admin/flags/{id}/resolve` | Admin/Owner | Dismiss a flag or restrict the flagged player (blocks BanchoBot/self/Owner; audited; kicks active sessions) |
+| `GET /api/admin/users` | Admin/Owner | List accounts for the Staff panel |
+| `PATCH /api/admin/users/{id}/role` | Owner | Change a user's role |
+| `PATCH /api/admin/users/{id}/restrict` | Admin/Owner | Restrict or unrestrict a player (cannot target BanchoBot, yourself, or Owners); kicks active Bancho/multiplayer/spectator sessions |
+| `GET /api/admin/audit` | Admin/Owner | List recent admin audit log entries (role changes, restrict/unrestrict, beatmap status overrides) |
+| `POST /api/admin/users/{id}/reset-token` | Admin/Owner | Issue a single-use 1-hour password reset token for a user (disallows BanchoBot; Admins cannot reset Admins/Owners; audited) |
+| `PUT /api/admin/announcement` | Admin/Owner | Set (`message`) or clear (`null`/empty) the live homepage announcement banner and broadcast via Bancho (audited) |
+| `POST /api/admin/invites` | Admin/Owner | Create an invite code (`max_uses` 1..=100, `expires_in_hours` 1..=720; audited) |
+| `GET /api/admin/invites` | Admin/Owner | List invite codes and their usage/revocation status |
+| `DELETE /api/admin/invites/{code}` | Admin/Owner | Revoke an invite code (audited) |
+| `PATCH /api/admin/beatmaps/{md5}/status` | Admin/Owner | Override a cached beatmap's ranked status |
+
+### Mirror negative cache
+
+Beatmap lookups that do reach the Bancho mirrors (score submission, osu!direct, in-game `!np`, admin sync) use a negative cache so repeated misses do not hammer the mirrors: when every mirror explicitly answers **404/410**, the miss is cached for **15 minutes**; transient failures (timeouts, 5xx, network errors) are cached for only **30 seconds**. An explicit re-sync — the in-game `!sync` command or `POST /api/beatmaps/sync` — bypasses the negative cache and always re-queries the mirrors, and a successful fetch evicts the cached miss.
