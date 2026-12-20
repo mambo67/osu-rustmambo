@@ -524,3 +524,8 @@ export function restrictUser(
     },
   );
 }
+
+export async function setLiveAnnouncement(token: string, message: string | null): Promise<boolean> {
+  const res = await fetch("/api/admin/announcement", { method: "PUT", headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` }, body: JSON.stringify({ message }) });
+  return res.ok;
+}

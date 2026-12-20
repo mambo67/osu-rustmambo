@@ -132,7 +132,7 @@ Full osu!stable multiplayer (Bancho v19) runs in memory on the server: lobby lis
 - Beatmap stack offsets (`+8.0px` tolerance), ScoreV1 notelock overlaps, and sub-frame spinner bonus spin precision use conservative tolerances.
 - `Relax` only checks cursor/slider reachability (`cursor_simulated`).
 - `Taiko`, `Catch`, `Mania`, and `Autopilot` are not frame-simulated. Subsidiary-mode `structural_only` plays are saved in score history as unranked (excluded from competitive leaderboards and global rank until frame simulation is implemented), because raw LZMA frames cannot be bound to the claimed hit counts/score the way `osu!standard` simulation binds them.
-- Behavioral heuristics (aim-assist, timewarp, replay-stealing) are not yet implemented.
+- Behavioral heuristics v1 (`timewarp_cadence`, `duration_shortfall`, `cursor_teleport`, and `replay_stealing` via SHA-256 `replay_hash`) run **flag-only** and feed the Staff Review Queue (`GET /api/admin/flags`) for manual review (download `.osr`, Dismiss, or Restrict User). Scores are never auto-rejected or auto-restricted.
 
 ## Web API
 
@@ -186,7 +186,12 @@ Send the web session token as `Authorization: Bearer <token>`.
 | `POST /api/clans/{id}/join` | User | Join a clan (`404` missing, `409` already in a clan) |
 | `POST /api/clans/leave` | User | Leave current clan; owner transfers to earliest member, last member deletes the clan |
 | `DELETE /api/clans/{id}` | User | Disband own clan (owner only, `403` otherwise) |
+| `POST /api/beatmaps/{md5}/rank-request` | User | Request Ranked (`2`) or Loved (`5`) status for a cached beatmap (`note` ≤ 140 chars; rate-limited 5/min/user; `409` if already pending) |
 | `POST /api/beatmaps/sync?md5=` | Admin/Owner | Re-sync one beatmap (with `md5`) or all cached beatmaps from the Bancho mirrors |
+| `GET /api/admin/rank-requests` | Admin/Owner | List beatmap rank requests (`status=pending` or `all`, `limit` 1..=100) |
+| `POST /api/admin/rank-requests/{id}/resolve` | Admin/Owner | Approve (updates map status, records audit log, triggers PP recalc for Ranked/Approved) or reject a rank request |
+| `GET /api/admin/flags` | Admin/Owner | List flag-only anti-cheat heuristic flags (`status=pending` or `all`, `limit` 1..=100) for manual review |
+| `POST /api/admin/flags/{id}/resolve` | Admin/Owner | Dismiss a flag or restrict the flagged player (blocks BanchoBot/self/Owner; audited; kicks active sessions) |
 | `GET /api/admin/users` | Admin/Owner | List accounts for the Staff panel |
 | `PATCH /api/admin/users/{id}/role` | Owner | Change a user's role |
 | `PATCH /api/admin/users/{id}/restrict` | Admin/Owner | Restrict or unrestrict a player (cannot target BanchoBot, yourself, or Owners); kicks active Bancho/multiplayer/spectator sessions |
@@ -405,7 +410,7 @@ SANDBOX_API_BASE=http://127.0.0.1:18080 npm run test:integration
 Release tags must use `vX.Y.Z` or a prerelease form such as `vX.Y.Z-rc.1`. Before a tag is pushed, the workspace version in `Cargo.toml`, the locked workspace versions in `Cargo.lock`, `frontend/package.json`, and `frontend/package-lock.json` must all match:
 
 ```bash
-bash scripts/check-version-consistency.sh v0.4.5
+bash scripts/check-version-consistency.sh v0.4.6
 ```
 
 The `.github/workflows/release.yml` workflow:
@@ -424,7 +429,7 @@ The `.github/workflows/release.yml` workflow:
 Use an existing tag; the workflow does not create tags. Manual dispatch requires a tag that includes the release verification scripts (`v0.1.2` onward; earlier tags `v0.1.0` and `v0.1.1` predate them):
 
 ```bash
-gh workflow run release.yml -f tag=v0.4.5
+gh workflow run release.yml -f tag=v0.4.6
 ```
 
 To intentionally replace an existing release, add `-f overwrite=true`. Leave it unset for a normal release. The workflow re-checks the tag and commit immediately before publishing.
@@ -443,8 +448,8 @@ Download both the `.tar.gz` and the release `SHA256SUMS` asset, then verify the 
 
 ```bash
 sha256sum -c SHA256SUMS
-tar -xzf osu-rustmambo-v0.4.5-linux-x86_64.tar.gz
-cd osu-rustmambo-v0.4.5-linux-x86_64
+tar -xzf osu-rustmambo-v0.4.6-linux-x86_64.tar.gz
+cd osu-rustmambo-v0.4.6-linux-x86_64
 sha256sum -c SHA256SUMS
 ./osu-aio-server --version
 ```

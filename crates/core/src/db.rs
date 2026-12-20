@@ -11,8 +11,9 @@ use crate::models::{
     BeatmapDifficulty, BeatmapRecord, BeatmapScoreEntry, BeatmapSearchRow, ChannelRecord,
     ClanMemberEntry, ClanSummary, FriendEntry, GradeCounts, LeaderboardEntry, MatchGameEntry,
     MatchHistoryEntry, MatchScoreEntry, NewMatchScore, NewScoreInput, RankHistoryPoint,
-    RecentScoreActivity, ReplayScoreMetadata, ScoreDetail, ScoreSubmissionOutcome,
-    ServerOverviewStats, UserRecord, UserScoreEntry, UserStatsRecord, PRIV_FULL_OWNER, PRIV_PLAYER,
+    RankRequestEntry, RecentScoreActivity, ReplayScoreMetadata, ScoreDetail, ScoreFlagEntry,
+    ScoreSubmissionOutcome, ServerOverviewStats, UserRecord, UserScoreEntry, UserStatsRecord,
+    PRIV_FULL_OWNER, PRIV_PLAYER,
 };
 use crate::CoreError;
 
@@ -1463,8 +1464,8 @@ impl Database {
                 "INSERT INTO scores (
                     user_id, beatmap_md5, mode, score, max_combo,
                     count_300, count_100, count_50, count_miss, count_katu, count_geki,
-                    perfect, mods, grade, accuracy, pp, status, verification_status
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+                    perfect, mods, grade, accuracy, pp, status, verification_status, replay_hash
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
             )
             .bind(input.user_id)
             .bind(&input.beatmap_md5)
@@ -1484,6 +1485,7 @@ impl Database {
             .bind(if new_eligible { input.pp } else { 0.0 })
             .bind(score_status)
             .bind(&input.verification_status)
+            .bind(&input.replay_hash)
             .execute(&mut *conn)
             .await?;
 
@@ -2263,6 +2265,247 @@ impl Database {
         }
         tx.commit().await?;
         self.get_beatmap_by_md5(md5).await
+    }
+
+    pub async fn get_first_places(
+        &self,
+        user_id: i64,
+        mode: i64,
+        rx: bool,
+        limit: i64,
+    ) -> Result<(i64, Vec<UserScoreEntry>), CoreError> {
+        if rx && mode != 0 {
+            return Ok((0, Vec::new()));
+        }
+        let pred = if rx { LOCAL_RX_PB } else { LOCAL_PB };
+        let order = if rx {
+            "s.pp DESC, s.score DESC, s.id ASC"
+        } else {
+            "s.score DESC, s.id ASC"
+        };
+        let eff_mode = if rx { 0 } else { mode };
+        let cte = format!(
+            "WITH ranked AS (
+                SELECT s.id, s.user_id,
+                       ROW_NUMBER() OVER (PARTITION BY s.beatmap_md5 ORDER BY {order}) AS rn
+                FROM scores s
+                JOIN beatmaps bm ON bm.md5 = s.beatmap_md5 AND bm.status IN (2, 3)
+                WHERE s.mode = ?2
+                  AND s.user_id != 1
+                  AND s.user_id NOT IN (SELECT id FROM users WHERE restricted != 0)
+                  AND {pred}
+             )"
+        );
+        let count_sql = format!(
+            "{cte} SELECT COUNT(*) FROM ranked WHERE ranked.rn = 1 AND ranked.user_id = ?1"
+        );
+        let count: i64 = sqlx::query_scalar(&count_sql)
+            .bind(user_id)
+            .bind(eff_mode)
+            .fetch_one(&self.pool)
+            .await?;
+        if count == 0 {
+            return Ok((0, Vec::new()));
+        }
+        let list_sql = format!(
+            "{cte}
+             SELECT s.id, s.beatmap_md5, b.set_id AS beatmap_set_id,
+                    COALESCE(b.artist || ' - ' || b.title, s.beatmap_md5) AS beatmap_title,
+                    COALESCE(b.version, 'Unknown') AS beatmap_version,
+                    s.mode, s.score, s.max_combo, s.mods, s.grade, s.accuracy, s.pp,
+                    s.status, s.verification_status, 1 AS ranking_eligible, s.created_at
+             FROM ranked
+             JOIN scores s ON s.id = ranked.id
+             LEFT JOIN beatmaps b ON b.md5 = s.beatmap_md5
+             WHERE ranked.rn = 1 AND ranked.user_id = ?1
+             ORDER BY s.pp DESC, s.score DESC, s.id DESC
+             LIMIT ?3"
+        );
+        let rows = sqlx::query_as::<_, UserScoreEntry>(&list_sql)
+            .bind(user_id)
+            .bind(eff_mode)
+            .bind(limit.clamp(1, 50))
+            .fetch_all(&self.pool)
+            .await?;
+        Ok((count, rows))
+    }
+    pub async fn has_pending_rank_request(&self, md5: &str) -> Result<bool, CoreError> {
+        Ok(sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM beatmap_rank_requests WHERE beatmap_md5=?1 AND status='pending'",
+        )
+        .bind(md5)
+        .fetch_one(&self.pool)
+        .await?
+            > 0)
+    }
+    pub async fn create_rank_request(
+        &self,
+        md5: &str,
+        user_id: i64,
+        target: i64,
+        note: &str,
+    ) -> Result<i64, CoreError> {
+        let r=sqlx::query("INSERT INTO beatmap_rank_requests(beatmap_md5,requested_by,target_status,note) VALUES(?1,?2,?3,?4)").bind(md5).bind(user_id).bind(target).bind(note).execute(&self.pool).await?;
+        Ok(r.last_insert_rowid())
+    }
+    pub async fn list_rank_requests(
+        &self,
+        all: bool,
+        limit: i64,
+    ) -> Result<Vec<RankRequestEntry>, CoreError> {
+        let cond = if all { "1=1" } else { "r.status='pending'" };
+        let sql=format!("SELECT r.id,r.beatmap_md5,b.id AS beatmap_id,b.set_id AS beatmap_set_id,b.artist,b.title,b.version,b.stars,b.mode,b.status AS current_status,r.target_status,r.note,r.requested_by,u.username AS requester_username,r.status,r.created_at,r.reviewed_by,r.reviewed_at FROM beatmap_rank_requests r JOIN beatmaps b ON b.md5=r.beatmap_md5 JOIN users u ON u.id=r.requested_by WHERE {cond} ORDER BY r.created_at DESC,r.id DESC LIMIT ?1");
+        Ok(sqlx::query_as(&sql)
+            .bind(limit.clamp(1, 100))
+            .fetch_all(&self.pool)
+            .await?)
+    }
+    /// Returns Ok(Some(md5)) approved/rejected, Ok(None) not found, Err Validation "conflict"
+    pub async fn resolve_rank_request(
+        &self,
+        id: i64,
+        actor: i64,
+        approve: bool,
+        new_status: Option<i64>,
+    ) -> Result<Option<(String, i64)>, CoreError> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let row:Option<(String,i64,String,i64)>=sqlx::query_as("SELECT beatmap_md5,target_status,status,(SELECT status FROM beatmaps WHERE md5=beatmap_rank_requests.beatmap_md5) FROM beatmap_rank_requests WHERE id=?1").bind(id).fetch_optional(&mut *tx).await?;
+        let Some((md5, target, status, prev)) = row else {
+            return Ok(None);
+        };
+        if status != "pending" {
+            return Err(CoreError::Validation("conflict".into()));
+        }
+        if approve {
+            let ns = new_status.unwrap_or(target);
+            sqlx::query("UPDATE beatmap_rank_requests SET status='approved',reviewed_by=?2,reviewed_at=datetime('now') WHERE id=?1").bind(id).bind(actor).execute(&mut *tx).await?;
+            sqlx::query("UPDATE beatmaps SET status=?2 WHERE md5=?1")
+                .bind(&md5)
+                .bind(ns)
+                .execute(&mut *tx)
+                .await?;
+            if prev != ns {
+                Self::refresh_map_players(&mut tx, &md5).await?;
+            }
+            Self::insert_audit_log_on_conn(
+                &mut tx,
+                actor,
+                "approve_rank_request",
+                "beatmap",
+                &md5,
+                &format!("request {id} status {prev} -> {ns}"),
+            )
+            .await?;
+            tx.commit().await?;
+            Ok(Some((md5, ns)))
+        } else {
+            sqlx::query("UPDATE beatmap_rank_requests SET status='rejected',reviewed_by=?2,reviewed_at=datetime('now') WHERE id=?1").bind(id).bind(actor).execute(&mut *tx).await?;
+            Self::insert_audit_log_on_conn(
+                &mut tx,
+                actor,
+                "reject_rank_request",
+                "beatmap",
+                &md5,
+                &format!("request {id}"),
+            )
+            .await?;
+            tx.commit().await?;
+            Ok(Some((md5, prev)))
+        }
+    }
+    pub async fn find_prior_replay_hash_owner(
+        &self,
+        md5: &str,
+        hash: &str,
+        user_id: i64,
+    ) -> Result<Option<(i64, i64)>, CoreError> {
+        Ok(sqlx::query_as("SELECT id,user_id FROM scores WHERE beatmap_md5=?1 AND replay_hash=?2 AND user_id!=?3 ORDER BY id ASC LIMIT 1").bind(md5).bind(hash).bind(user_id).fetch_optional(&self.pool).await?)
+    }
+    pub async fn insert_score_flag(
+        &self,
+        score_id: i64,
+        user_id: i64,
+        flag_type: &str,
+        severity: &str,
+        details: &str,
+    ) -> Result<(), CoreError> {
+        sqlx::query("INSERT INTO score_flags(score_id,user_id,flag_type,severity,details) VALUES(?1,?2,?3,?4,?5)").bind(score_id).bind(user_id).bind(flag_type).bind(severity).bind(details).execute(&self.pool).await?;
+        Ok(())
+    }
+    pub async fn list_score_flags(
+        &self,
+        all: bool,
+        limit: i64,
+    ) -> Result<Vec<ScoreFlagEntry>, CoreError> {
+        let cond = if all { "1=1" } else { "f.status='pending'" };
+        let sql=format!("SELECT f.id,f.score_id,f.user_id,u.username,u.country,(u.restricted != 0) AS user_restricted,CASE WHEN (u.privileges & 64)!=0 THEN 'owner' WHEN (u.privileges & 48)!=0 THEN 'admin' ELSE 'player' END AS user_role,s.beatmap_md5,COALESCE(b.artist,'') AS artist,COALESCE(b.title,s.beatmap_md5) AS title,COALESCE(b.version,'Unknown') AS version,s.mode,s.mods,s.pp,s.accuracy,s.max_combo,s.grade,0 AS has_replay,f.flag_type,f.severity,f.details,f.status,f.created_at,f.reviewed_by,f.reviewed_at FROM score_flags f JOIN users u ON u.id=f.user_id JOIN scores s ON s.id=f.score_id LEFT JOIN beatmaps b ON b.md5=s.beatmap_md5 WHERE {cond} ORDER BY f.created_at DESC,f.id DESC LIMIT ?1");
+        Ok(sqlx::query_as(&sql)
+            .bind(limit.clamp(1, 100))
+            .fetch_all(&self.pool)
+            .await?)
+    }
+    /// Ok(Some(target_user_id)), Ok(None) not found, Err Validation conflict/owner/self/bot
+    pub async fn resolve_score_flag(
+        &self,
+        id: i64,
+        actor: i64,
+        restrict: bool,
+    ) -> Result<Option<i64>, CoreError> {
+        use crate::models::is_owner;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let row: Option<(i64, String)> =
+            sqlx::query_as("SELECT user_id,status FROM score_flags WHERE id=?1")
+                .bind(id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        let Some((target, status)) = row else {
+            return Ok(None);
+        };
+        if status != "pending" {
+            return Err(CoreError::Validation("conflict".into()));
+        }
+        if restrict {
+            if target == 1 {
+                return Err(CoreError::Validation("cannot restrict BanchoBot".into()));
+            }
+            if target == actor {
+                return Err(CoreError::Validation("cannot restrict yourself".into()));
+            }
+            let privs: i64 = sqlx::query_scalar("SELECT privileges FROM users WHERE id=?1")
+                .bind(target)
+                .fetch_one(&mut *tx)
+                .await?;
+            if is_owner(privs) {
+                return Err(CoreError::Validation("cannot restrict an owner".into()));
+            }
+            sqlx::query("UPDATE users SET restricted=1 WHERE id=?1")
+                .bind(target)
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query("UPDATE score_flags SET status='actioned',reviewed_by=?2,reviewed_at=datetime('now') WHERE user_id=?1 AND status='pending'").bind(target).bind(actor).execute(&mut *tx).await?;
+            Self::insert_audit_log_on_conn(
+                &mut tx,
+                actor,
+                "restrict_from_flag",
+                "user",
+                &target.to_string(),
+                &format!("flag {id}"),
+            )
+            .await?;
+        } else {
+            sqlx::query("UPDATE score_flags SET status='dismissed',reviewed_by=?2,reviewed_at=datetime('now') WHERE id=?1").bind(id).bind(actor).execute(&mut *tx).await?;
+            Self::insert_audit_log_on_conn(
+                &mut tx,
+                actor,
+                "dismiss_score_flag",
+                "user",
+                &target.to_string(),
+                &format!("flag {id}"),
+            )
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(Some(target))
     }
 
     /// Lists cached beatmaps ordered by most recently added/updated.
@@ -3211,6 +3454,7 @@ mod tests {
             passed: true,
             beatmap_ranked: true,
             verification_status: "cursor_simulated".to_string(),
+            replay_hash: None,
         })
         .await
         .unwrap();
@@ -3236,6 +3480,7 @@ mod tests {
             passed: true,
             beatmap_ranked: true,
             verification_status: "simulated_verified".to_string(),
+            replay_hash: None,
         })
         .await
         .unwrap();
@@ -3279,6 +3524,7 @@ mod tests {
             passed: true,
             beatmap_ranked: true,
             verification_status: "simulated_verified".to_string(),
+            replay_hash: None,
         })
         .await
         .unwrap();
@@ -3475,6 +3721,7 @@ mod tests {
             passed: true,
             beatmap_ranked: true,
             verification_status: "cursor_simulated".to_string(),
+            replay_hash: None,
         })
         .await
         .unwrap();
@@ -3500,6 +3747,7 @@ mod tests {
             passed: true,
             beatmap_ranked: true,
             verification_status: "simulated_verified".to_string(),
+            replay_hash: None,
         })
         .await
         .unwrap();
@@ -3672,6 +3920,7 @@ mod tests {
             passed: true,
             beatmap_ranked: true,
             verification_status: "cursor_simulated".to_string(),
+            replay_hash: None,
         })
         .await
         .unwrap();
@@ -3697,6 +3946,7 @@ mod tests {
                 passed: true,
                 beatmap_ranked: true,
                 verification_status: "cursor_simulated".to_string(),
+                replay_hash: None,
             })
             .await
             .unwrap();
@@ -3725,6 +3975,7 @@ mod tests {
             passed: true,
             beatmap_ranked: true,
             verification_status: "cursor_simulated".to_string(),
+            replay_hash: None,
         })
         .await
         .unwrap();
@@ -3862,6 +4113,7 @@ mod tests {
                 passed: true,
                 beatmap_ranked: true,
                 verification_status: verification.to_string(),
+                replay_hash: None,
             };
 
         db.save_score_and_update_stats(&make_input(clean_md5, 1, 0, "structural_only", 12.0))
@@ -4152,6 +4404,7 @@ mod tests {
                         } else {
                             "simulated_verified".to_string()
                         },
+                        replay_hash: None,
                     };
                     db.save_score_and_update_stats(&input).await.unwrap();
                 }));

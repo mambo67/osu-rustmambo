@@ -18,18 +18,19 @@ pub use models::{
     BeatmapDifficulty, BeatmapRecord, BeatmapScoreEntry, BeatmapSearchRow, ChannelRecord,
     ClanMemberEntry, ClanSummary, FriendEntry, GradeCounts, LeaderboardEntry, MatchGameEntry,
     MatchHistoryEntry, MatchScoreEntry, NewMatchScore, NewScoreInput, RankHistoryPoint,
-    RecentScoreActivity, ReplayScoreMetadata, ScoreDetail, ScoreSubmissionOutcome,
-    ServerOverviewStats, UserRecord, UserScoreEntry, UserStatsRecord, MOD_RELAX, PRIV_ADMIN,
-    PRIV_BAT, PRIV_DEVELOPER, PRIV_FULL_OWNER, PRIV_MOD, PRIV_OWNER, PRIV_PLAYER, PRIV_SUPPORTER,
-    UNRANKED_MODS_MASK, UNRANKED_RX_MODS_MASK,
+    RankRequestEntry, RecentScoreActivity, ReplayScoreMetadata, ScoreDetail, ScoreFlagEntry,
+    ScoreSubmissionOutcome, ServerOverviewStats, UserRecord, UserScoreEntry, UserStatsRecord,
+    MOD_RELAX, PRIV_ADMIN, PRIV_BAT, PRIV_DEVELOPER, PRIV_FULL_OWNER, PRIV_MOD, PRIV_OWNER,
+    PRIV_PLAYER, PRIV_SUPPORTER, UNRANKED_MODS_MASK, UNRANKED_RX_MODS_MASK,
 };
 pub use pp::{
     calculate_pp_breakdown, calculate_pp_from_file, format_mods, parse_mods_str, PpBreakdown,
     PpSummary,
 };
 pub use replay::{
-    encode_osr_file, simulate_replay_against_beatmap, verify_replay_payload, ExpectedReplayMeta,
-    ReplayError, ReplayFrame, ReplaySimulationResult, ReplayVerificationTier, VerifiedReplay,
+    encode_osr_file, evaluate_replay_heuristics, simulate_replay_against_beatmap,
+    verify_replay_payload, ExpectedReplayMeta, HeuristicFlag, ReplayError, ReplayFrame,
+    ReplaySimulationResult, ReplayVerificationTier, VerifiedReplay,
 };
 
 use thiserror::Error;
