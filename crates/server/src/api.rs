@@ -558,7 +558,18 @@ pub async fn get_user(
         .map(|s| serialize_user_score(&state.config.data_dir, s))
         .collect();
 
+    let (first_place_count, first_places_raw) = state
+        .db
+        .get_first_places(user.id, mode, rx, 10)
+        .await
+        .unwrap_or_default();
+    let first_places: Vec<serde_json::Value> = first_places_raw
+        .iter()
+        .map(|s| serialize_user_score(&state.config.data_dir, s))
+        .collect();
     Json(serde_json::json!({
+        "first_place_count": first_place_count,
+        "first_places": first_places,
         "user": public_user,
         "mode": mode,
         "rx": rx,
@@ -1380,9 +1391,14 @@ pub async fn beatmap_board(
         .get_beatmap_difficulties(map.set_id)
         .await
         .unwrap_or_default();
+    let pending_rank_request = state
+        .db
+        .has_pending_rank_request(&md5)
+        .await
+        .unwrap_or(false);
     Json(serde_json::json!({
         "beatmap": map, "mode": mode, "rx": rx, "scores": scores,
-        "difficulties": difficulties
+        "difficulties": difficulties, "pending_rank_request": pending_rank_request
     }))
     .into_response()
 }
@@ -2320,4 +2336,197 @@ pub async fn admin_set_announcement(
         }
     }
     Json(serde_json::json!({ "ok": true, "live_announcement": trimmed })).into_response()
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RankRequestBody {
+    pub target_status: Option<i64>,
+    pub note: Option<String>,
+}
+pub async fn create_rank_request(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(md5): Path<String>,
+    Json(req): Json<RankRequestBody>,
+) -> Response {
+    let me = match require_auth_user(&state, &headers).await {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    if me.restricted != 0 {
+        return json_error(
+            StatusCode::FORBIDDEN,
+            "restricted users cannot request ranking",
+        );
+    }
+    if !state.allow_rank_request(me.id) {
+        return json_error(StatusCode::TOO_MANY_REQUESTS, "too many rank requests");
+    }
+    if !is_valid_md5(&md5) {
+        return json_error(StatusCode::BAD_REQUEST, "invalid beatmap md5");
+    }
+    let bm = match state.db.get_beatmap_by_md5(&md5).await {
+        Ok(Some(b)) => b,
+        Ok(None) => return json_error(StatusCode::NOT_FOUND, "beatmap not found"),
+        Err(e) => return internal_error("request failed", e),
+    };
+    let target = req.target_status.unwrap_or(2);
+    if !matches!(target, 2 | 5) {
+        return json_error(StatusCode::BAD_REQUEST, "target_status must be 2 or 5");
+    }
+    let note = req.note.unwrap_or_default();
+    let note = note.trim().to_string();
+    if note.chars().count() > 140 || note.chars().any(char::is_control) {
+        return json_error(StatusCode::BAD_REQUEST, "invalid note");
+    }
+    if (matches!(bm.status, 2 | 3) && target == 2) || bm.status == target {
+        return json_error(StatusCode::BAD_REQUEST, "beatmap already has that status");
+    }
+    match state.db.create_rank_request(&md5,me.id,target,&note).await {
+        Ok(id)=>(StatusCode::CREATED, Json(serde_json::json!({"id":id,"beatmap_md5":md5,"target_status":target,"note":note,"status":"pending"}))).into_response(),
+        Err(e) if e.to_string().contains("UNIQUE")=>json_error(StatusCode::CONFLICT,"a rank request is already pending for this beatmap"),
+        Err(e)=>internal_error("request failed",e),
+    }
+}
+#[derive(Debug, Deserialize)]
+pub struct QueueQuery {
+    pub status: Option<String>,
+    pub limit: Option<i64>,
+}
+pub async fn admin_list_rank_requests(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<QueueQuery>,
+) -> Response {
+    if let Err(r) = require_staff(&state, &headers, false).await {
+        return r;
+    }
+    match state
+        .db
+        .list_rank_requests(q.status.as_deref() == Some("all"), q.limit.unwrap_or(50))
+        .await
+    {
+        Ok(rows) => Json(serde_json::json!({"requests":rows})).into_response(),
+        Err(e) => internal_error("request failed", e),
+    }
+}
+#[derive(Debug, Deserialize)]
+pub struct ResolveRankRequest {
+    pub action: String,
+    pub status: Option<i64>,
+}
+pub async fn admin_resolve_rank_request(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    Json(req): Json<ResolveRankRequest>,
+) -> Response {
+    let actor = match require_staff(&state, &headers, false).await {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    let approve = match req.action.as_str() {
+        "approve" => true,
+        "reject" => false,
+        _ => return json_error(StatusCode::BAD_REQUEST, "invalid action"),
+    };
+    if approve {
+        if let Some(st) = req.status {
+            if !matches!(st, 2 | 3 | 5) {
+                return json_error(StatusCode::BAD_REQUEST, "invalid status");
+            }
+        }
+    }
+    match state
+        .db
+        .resolve_rank_request(id, actor.id, approve, req.status)
+        .await
+    {
+        Ok(Some((md5, ns))) => {
+            if approve && matches!(ns, 2 | 3) {
+                spawn_pp_recalc(state.clone(), md5);
+            }
+            Json(serde_json::json!({"ok":true})).into_response()
+        }
+        Ok(None) => json_error(StatusCode::NOT_FOUND, "rank request not found"),
+        Err(osu_aio_core::CoreError::Validation(m)) if m == "conflict" => {
+            json_error(StatusCode::CONFLICT, "rank request already resolved")
+        }
+        Err(e) => internal_error("request failed", e),
+    }
+}
+pub async fn admin_list_flags(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<QueueQuery>,
+) -> Response {
+    if let Err(r) = require_staff(&state, &headers, false).await {
+        return r;
+    }
+    match state
+        .db
+        .list_score_flags(q.status.as_deref() == Some("all"), q.limit.unwrap_or(50))
+        .await
+    {
+        Ok(mut rows) => {
+            for f in &mut rows {
+                f.has_replay = replay_file_exists(&state.config.data_dir, f.score_id);
+            }
+            Json(serde_json::json!({"flags":rows})).into_response()
+        }
+        Err(e) => internal_error("request failed", e),
+    }
+}
+#[derive(Debug, Deserialize)]
+pub struct ResolveFlag {
+    pub action: String,
+}
+pub async fn admin_resolve_flag(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    Json(req): Json<ResolveFlag>,
+) -> Response {
+    let actor = match require_staff(&state, &headers, false).await {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    let restrict = match req.action.as_str() {
+        "restrict" => true,
+        "dismiss" => false,
+        _ => return json_error(StatusCode::BAD_REQUEST, "invalid action"),
+    };
+    match state.db.resolve_score_flag(id, actor.id, restrict).await {
+        Ok(Some(target)) => {
+            if restrict {
+                if let Some(token) = state
+                    .user_tokens
+                    .get(&(target as i32))
+                    .map(|t| t.value().clone())
+                {
+                    if let Some(mut sess) = state.sessions.get_mut(&token) {
+                        sess.restricted = true;
+                        let mut w = bancho_protocol::PacketWriter::new();
+                        w.write_notification("Your account has been restricted.");
+                        sess.enqueue(&w.finish());
+                    }
+                }
+                state.disconnect_user(target as i32);
+            }
+            Json(serde_json::json!({"ok":true})).into_response()
+        }
+        Ok(None) => json_error(StatusCode::NOT_FOUND, "flag not found"),
+        Err(osu_aio_core::CoreError::Validation(m)) if m == "conflict" => {
+            json_error(StatusCode::CONFLICT, "flag already resolved")
+        }
+        Err(osu_aio_core::CoreError::Validation(m)) => json_error(
+            if m.contains("owner") {
+                StatusCode::FORBIDDEN
+            } else {
+                StatusCode::BAD_REQUEST
+            },
+            m,
+        ),
+        Err(e) => internal_error("request failed", e),
+    }
 }

@@ -24,20 +24,27 @@ interface Props {
   onOpenDifficulty?: (md5: string, mode: number) => void;
   onPlayer: (id: number) => void;
   onBack: () => void;
+  viewerToken?: string;
 }
 
-export function BeatmapView({ md5, mode, rx, onMode, onOpenDifficulty, onPlayer, onBack }: Props) {
+export function BeatmapView({ md5, mode, rx, onMode, onOpenDifficulty, onPlayer, onBack, viewerToken }: Props) {
   const [data, setData] = useState<BeatmapBoard | null>(null);
   const [error, setError] = useState("");
   const [notCached, setNotCached] = useState(false);
   const [attempt, setAttempt] = useState(0);
   const [detailScoreId, setDetailScoreId] = useState<number | null>(null);
+  const [rankTarget, setRankTarget] = useState(2);
+  const [rankNote, setRankNote] = useState("");
+  const [rankMsg, setRankMsg] = useState("");
+  const [rankSent, setRankSent] = useState(false);
   const tab = resolveRulesetTab(mode, rx);
   useEffect(() => {
     const controller = new AbortController();
     setData(null);
     setError("");
     setNotCached(false);
+    setRankSent(false);
+    setRankMsg("");
     void loadBeatmap(md5, mode, rx, { signal: controller.signal }).then(result => {
       if (controller.signal.aborted) return;
       if (result.ok) setData(result.data);
@@ -135,6 +142,57 @@ export function BeatmapView({ md5, mode, rx, onMode, onOpenDifficulty, onPlayer,
                 ↓ Download .osz
               </a>
             )}
+          </div>
+        </div>
+      )}
+      {viewerToken && map && ![2, 3].includes(map.status) && (
+        <div className="profile-section">
+          <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+            {(data?.pending_rank_request || rankSent) ? (
+              <span className="map-status">Rank Request Pending</span>
+            ) : (
+              <>
+                <select
+                  aria-label="Rank request target"
+                  value={rankTarget}
+                  onChange={e => setRankTarget(Number(e.target.value))}
+                >
+                  <option value={2}>Ranked</option>
+                  <option value={5}>Loved</option>
+                </select>
+                <input
+                  aria-label="Rank request note"
+                  maxLength={140}
+                  value={rankNote}
+                  onChange={e => setRankNote(e.target.value)}
+                  placeholder="Note (optional)"
+                />
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={async () => {
+                    const r = await fetch(`/api/beatmaps/${md5}/rank-request`, {
+                      method: "POST",
+                      headers: {
+                        "Content-Type": "application/json",
+                        Authorization: `Bearer ${viewerToken}`,
+                      },
+                      body: JSON.stringify({ target_status: rankTarget, note: rankNote }),
+                    });
+                    if (r.ok) {
+                      setRankSent(true);
+                      setRankMsg("Rank request submitted.");
+                    } else {
+                      const err = await r.json().catch(() => null);
+                      setRankMsg(err?.error || "Rank request failed.");
+                    }
+                  }}
+                >
+                  Request Rank
+                </button>
+              </>
+            )}
+            {rankMsg && <span className="muted">{rankMsg}</span>}
           </div>
         </div>
       )}

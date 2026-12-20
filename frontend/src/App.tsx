@@ -1048,6 +1048,7 @@ export default function App() {
                 openMap(diffMd5, diffMode, diffMode === 0 && profileRx)
               }
               onPlayer={id => openProfile(id, profileMode, profileRx)}
+              viewerToken={currentUser ? token : ""}
               onBack={() => window.history.state?.fromScore ? window.history.back() : closeProfile()}
             />
           ) : activeView === "profile" && selectedPlayerId ? (
@@ -1390,6 +1391,13 @@ export default function App() {
               onRevokeInvite={handleRevokeInvite}
               onIssueResetToken={handleIssueResetToken}
               onDismissResetToken={() => setIssuedResetToken(null)}
+              token={token}
+              currentAnnouncement={stats?.live_announcement}
+              onAnnouncementChanged={() => { fetch("/api/stats").then(r=>r.json()).then(setStats).catch(()=>{}); }}
+              onQueueResolved={() => {
+                if (token) void loadStaffData(token);
+                fetch("/api/stats").then(r=>r.json()).then(setStats).catch(()=>{});
+              }}
             />
           )}
         </main>

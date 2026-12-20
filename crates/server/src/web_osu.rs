@@ -9,11 +9,11 @@ use axum::{
 use bancho_protocol::PacketWriter;
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use osu_aio_core::{
-    calculate_pp_from_file, format_mods, is_relax_mod, is_score_ranking_eligible,
-    is_score_rx_ranking_eligible, is_valid_discord_webhook_url, rijndael256,
-    simulate_replay_against_beatmap, verify_replay_payload, BeatmapScoreEntry, ExpectedReplayMeta,
-    MedalScoreInput, NewScoreInput, ReplayError, ReplayVerificationTier, StandingsScope,
-    UNRANKED_RX_MODS_MASK,
+    calculate_pp_from_file, evaluate_replay_heuristics, format_mods, is_relax_mod,
+    is_score_ranking_eligible, is_score_rx_ranking_eligible, is_valid_discord_webhook_url,
+    rijndael256, simulate_replay_against_beatmap, verify_replay_payload, BeatmapScoreEntry,
+    ExpectedReplayMeta, MedalScoreInput, NewScoreInput, ReplayError, ReplayVerificationTier,
+    StandingsScope, UNRANKED_RX_MODS_MASK,
 };
 use serde::Deserialize;
 use tracing::{info, warn};
@@ -555,6 +555,7 @@ pub async fn submit_score(
         "unverified".to_string()
     };
 
+    let mut object_time_span_ms = None;
     let pp = if let Some(ref path) = osu_path {
         let pp_path = path.clone();
         let pp_result = {
@@ -649,6 +650,7 @@ pub async fn submit_score(
                     match sim_result {
                         Ok(sim) => {
                             verification_status = sim.tier.as_str().to_string();
+                            object_time_span_ms = sim.object_time_span_ms;
                         }
                         Err(e) => {
                             warn!(
@@ -674,6 +676,15 @@ pub async fn submit_score(
         0.0
     };
 
+    let replay_hash = verified_replay
+        .as_ref()
+        .map(|v| osu_aio_core::auth::sha256_hex(&v.raw_lzma_bytes));
+    let heuristic_flags = verified_replay
+        .as_ref()
+        .map(|v| {
+            evaluate_replay_heuristics(v, mods as u32, mode as u8, passed, object_time_span_ms)
+        })
+        .unwrap_or_default();
     let verified_replay_bytes = verified_replay.map(|v| v.raw_lzma_bytes);
 
     let old_total_score = if is_std_rx {
@@ -718,6 +729,7 @@ pub async fn submit_score(
             passed,
             beatmap_ranked: leaderboard_ranked,
             verification_status: verification_status.clone(),
+            replay_hash: replay_hash.clone(),
         })
         .await
     {
@@ -728,6 +740,38 @@ pub async fn submit_score(
         }
     };
 
+    // Anti-cheat heuristics: flag-only, never affects the score.
+    {
+        let mut all_flags = heuristic_flags;
+        if let Some(rhash) = &replay_hash {
+            if let Ok(Some((prior_id, prior_uid))) = state
+                .db
+                .find_prior_replay_hash_owner(&beatmap_md5, rhash, user.id)
+                .await
+            {
+                all_flags.push(osu_aio_core::HeuristicFlag {
+                    flag_type: "replay_stealing",
+                    severity: "high",
+                    details: format!("prior score #{prior_id} by user #{prior_uid}"),
+                });
+            }
+        }
+        for f in all_flags {
+            if let Err(e) = state
+                .db
+                .insert_score_flag(
+                    outcome.score_id,
+                    user.id,
+                    f.flag_type,
+                    f.severity,
+                    &f.details,
+                )
+                .await
+            {
+                warn!("failed to insert score flag: {e}");
+            }
+        }
+    }
     // Medals: evaluate on every successful submit (fail/unverified earn none).
     let ranking_eligible = passed
         && matches!(beatmap_status, 2 | 3)

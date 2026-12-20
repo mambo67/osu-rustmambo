@@ -721,6 +721,7 @@ async fn e2e_profile_history_keeps_legacy_and_relax_plays_out_of_rankings() {
                 passed: true,
                 beatmap_ranked: true,
                 verification_status: verification_status.to_string(),
+                replay_hash: None,
             })
             .await
             .unwrap();
@@ -4188,6 +4189,7 @@ async fn admin_restrict_audit_match_history_and_pp_recalc() {
             passed: true,
             beatmap_ranked: true,
             verification_status: "simulated_verified".to_string(),
+            replay_hash: None,
         })
         .await
         .unwrap();
@@ -5258,4 +5260,231 @@ async fn web_sessions_persist_and_announcements_work() {
         .await
         .unwrap();
     assert!(stats_cleared["live_announcement"].is_null());
+}
+
+#[tokio::test]
+async fn e2e_community_pack_and_anticheat_queue() {
+    let env = spawn_test_server("community").await;
+    let client = reqwest::Client::new();
+    let mut tokens = std::collections::HashMap::new();
+    let mut ids = std::collections::HashMap::new();
+    for name in ["OwnerCp", "PlayerA", "PlayerB"] {
+        let r = client.post(format!("{}/api/auth/register", env.base_url))
+            .json(&serde_json::json!({"username":name,"email":format!("{name}@example.com"),"password":"password123","country":"TH"}))
+            .send().await.unwrap();
+        assert_eq!(r.status(), 201, "{name}");
+        let j: Value = r.json().await.unwrap();
+        tokens.insert(name, j["token"].as_str().unwrap_or_default().to_string());
+        ids.insert(name, j["user"]["id"].as_i64().unwrap());
+    }
+    // login to get tokens if register didn't return one
+    for name in ["OwnerCp", "PlayerA", "PlayerB"] {
+        if tokens[name].is_empty() {
+            let r = client
+                .post(format!("{}/api/auth/login", env.base_url))
+                .json(&serde_json::json!({"username":name,"password":"password123"}))
+                .send()
+                .await
+                .unwrap();
+            let j: Value = r.json().await.unwrap();
+            tokens.insert(name, j["token"].as_str().unwrap_or_default().to_string());
+        }
+    }
+    let ranked = seed_fixture_beatmap(&env, 990101, 880101).await;
+    let loved = seed_fixture_beatmap(&env, 990102, 880102).await;
+    let pending = seed_fixture_beatmap(&env, 990103, 880103).await;
+    for (md5, st) in [(&loved, 5), (&pending, 0)] {
+        let mut bm = env.db.get_beatmap_by_md5(md5).await.unwrap().unwrap();
+        bm.status = st;
+        env.db.upsert_beatmap(&bm).await.unwrap();
+    }
+    let mk = |uid: i64, md5: &str, score: i64, mods: i64, ver: &str| NewScoreInput {
+        user_id: uid,
+        beatmap_md5: md5.to_string(),
+        mode: 0,
+        score,
+        max_combo: 10,
+        count_300: 10,
+        count_100: 0,
+        count_50: 0,
+        count_miss: 0,
+        count_katu: 0,
+        count_geki: 2,
+        perfect: true,
+        mods,
+        grade: "X".into(),
+        accuracy: 100.0,
+        pp: score as f64 / 100.0,
+        passed: true,
+        beatmap_ranked: true,
+        verification_status: ver.to_string(),
+        replay_hash: None,
+    };
+    env.db
+        .save_score_and_update_stats(&mk(ids["PlayerA"], &ranked, 13000, 0, "simulated_verified"))
+        .await
+        .unwrap();
+    env.db
+        .save_score_and_update_stats(&mk(ids["PlayerB"], &ranked, 12500, 0, "simulated_verified"))
+        .await
+        .unwrap();
+    env.db
+        .save_score_and_update_stats(&mk(ids["PlayerA"], &loved, 12000, 0, "simulated_verified"))
+        .await
+        .unwrap();
+    let prof: Value = client
+        .get(format!("{}/api/users/{}", env.base_url, ids["PlayerA"]))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(prof["first_place_count"], 1, "{prof}");
+    assert!(!prof.to_string().contains("@example.com"));
+    // restrict A -> #1 shifts to B
+    env.db
+        .set_user_restricted_atomic(ids["OwnerCp"], ids["PlayerA"], true, "test")
+        .await
+        .unwrap();
+    let prof_b: Value = client
+        .get(format!("{}/api/users/{}", env.base_url, ids["PlayerB"]))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(prof_b["first_place_count"], 1, "{prof_b}");
+    env.db
+        .set_user_restricted_atomic(ids["OwnerCp"], ids["PlayerA"], false, "")
+        .await
+        .unwrap();
+    // rank request
+    let r = client
+        .post(format!(
+            "{}/api/beatmaps/{pending}/rank-request",
+            env.base_url
+        ))
+        .bearer_auth(&tokens["PlayerB"])
+        .json(&serde_json::json!({"target_status":2,"note":"please"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 201);
+    let r = client
+        .post(format!(
+            "{}/api/beatmaps/{pending}/rank-request",
+            env.base_url
+        ))
+        .bearer_auth(&tokens["PlayerB"])
+        .json(&serde_json::json!({"target_status":2}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 409);
+    let r = client
+        .get(format!("{}/api/admin/rank-requests", env.base_url))
+        .bearer_auth(&tokens["PlayerB"])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 403);
+    let j: Value = client
+        .get(format!("{}/api/admin/rank-requests", env.base_url))
+        .bearer_auth(&tokens["OwnerCp"])
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let req_id = j["requests"][0]["id"].as_i64().unwrap();
+    let r = client
+        .post(format!(
+            "{}/api/admin/rank-requests/{req_id}/resolve",
+            env.base_url
+        ))
+        .bearer_auth(&tokens["OwnerCp"])
+        .json(&serde_json::json!({"action":"approve"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    assert_eq!(
+        env.db
+            .get_beatmap_by_md5(&pending)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        2
+    );
+    // replay stealing: same replay submitted by A then B on ranked map
+    let pass_md5 = md5_hex(b"password123");
+    let raw = compress_lzma(fixture_valid_frames());
+    for name in ["PlayerA", "PlayerB"] {
+        let osr = build_full_osr_payload(&ranked, name, 10, 0, 0, 2, 0, 0, 12000, 10, 0, &raw);
+        let (ct, body) = build_score_multipart(
+            &ranked,
+            name,
+            &pass_md5,
+            "20250101",
+            10,
+            0,
+            0,
+            2,
+            0,
+            0,
+            12000,
+            10,
+            "X",
+            0,
+            Some(&osr),
+        );
+        let r = client
+            .post(format!(
+                "{}/web/osu-submit-modular-selector.php",
+                env.base_url
+            ))
+            .header("content-type", ct)
+            .body(body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200, "{name} submit must not be auto-rejected");
+        let body = r.text().await.unwrap();
+        assert!(
+            body.contains("onlineScoreId:"),
+            "{name} submit body: {body}"
+        );
+    }
+    let j: Value = client
+        .get(format!("{}/api/admin/flags", env.base_url))
+        .bearer_auth(&tokens["OwnerCp"])
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let flag = j["flags"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["flag_type"] == "replay_stealing")
+        .unwrap_or_else(|| panic!("replay_stealing flag missing: {j}"));
+    let flag_id = flag["id"].as_i64().unwrap();
+    assert!(!j.to_string().contains("@example.com"));
+    let r = client
+        .post(format!(
+            "{}/api/admin/flags/{flag_id}/resolve",
+            env.base_url
+        ))
+        .bearer_auth(&tokens["OwnerCp"])
+        .json(&serde_json::json!({"action":"dismiss"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
 }

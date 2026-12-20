@@ -244,6 +244,8 @@ export interface UserProfile {
     ranked_score: number;
     total_score: number;
   } | null;
+  first_place_count?: number;
+  first_places?: UserScoreEntry[];
   top_scores: UserScoreEntry[];
   recent_scores: UserScoreEntry[];
 }
@@ -394,6 +396,7 @@ export interface BeatmapBoard {
   mode: number;
   rx: boolean;
   difficulties?: BeatmapDifficulty[];
+  pending_rank_request?: boolean;
   scores: Array<Omit<RecentScoreActivity, "id" | "beatmap_md5" | "beatmap_title" | "beatmap_version" | "mode"> & {
     score_id: number;
     rank: number;

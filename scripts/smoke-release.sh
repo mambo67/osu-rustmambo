@@ -217,6 +217,10 @@ jq -e '.error' "$WORK/match-not-found.json" >/dev/null \
 
 STATUS="$(curl -sS -o "$WORK/audit-unauthorized.json" -w '%{http_code}' "http://127.0.0.1:$PORT/api/admin/audit")"
 [ "$STATUS" = "401" ] || fail "audit log without a token returned HTTP $STATUS instead of 401"
+for ep in rank-requests flags; do
+  STATUS="$(curl -sS -o "$WORK/$ep-unauthorized.json" -w '%{http_code}' "http://127.0.0.1:$PORT/api/admin/$ep")"
+  [ "$STATUS" = "401" ] || fail "$ep without a token returned HTTP $STATUS instead of 401"
+done
 jq -e '.error' "$WORK/audit-unauthorized.json" >/dev/null \
   || fail "unauthorized audit log did not return a JSON error body"
 
