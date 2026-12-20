@@ -1,24 +1,26 @@
 #!/usr/bin/env bash
 # Build a schema-compatible fallback binary from an older commit.
 #
-# Usage: build-rx-fallback.sh <unused-absolute-output> [--debug] [--base current|vanilla|<sha>]
+# Usage: build-rx-fallback.sh <unused-absolute-output> [--debug] [--base modern|current|vanilla|<sha>]
 #
-#   current (default)  Pinned stable release v0.3.1
+#   modern (default)   v0.4.5 with Restrict, persistent web sessions and
+#                      migration 0010. Review queues remain offline.
+#   current            Pinned stable release v0.3.1
 #                      (7cfffb65796f616287cb91b2c93e633e6a16eb4e) + every
-#                      migration in the working tree. Primary rollback path.
-#                      Never HEAD: after v0.4.0 ships, HEAD is the candidate.
+#                      migration in the working tree. Technical test path.
+#                      Never HEAD: the fallback must keep its original identity.
 #   vanilla            Pre-RX base 60c41ff + every migration in the working
-#                      tree (0003..0007). Legacy path only.
+#                      tree (0003..0010). Legacy path only.
 #
 # The fallback embeds the exact migration files from this repository, so
 # SQLx checksums match the candidate database. Migrations are never edited,
 # _sqlx_migrations is never touched, and ignore_missing is never used.
 #
-# LIMITATION: fallback code predates Admin Restrict enforcement, so a
+# LIMITATION: legacy fallback code predates Admin Restrict enforcement, so a
 # restricted account regains public chat / multiplayer / leaderboard
 # visibility while the fallback runs (the restricted flag and all
 # community/moderation data are preserved and enforcement returns on
-# re-upgrade). Do not treat either fallback as moderation-safe.
+# re-upgrade). Use modern for account restrictions and sessions.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 out="${1:?pass an unused absolute output filename}"
@@ -29,26 +31,35 @@ base=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --debug) profile=dev ;;
-    --base) shift; base="${1:?--base needs current|vanilla|<sha>}" ;;
+    --base) shift; base="${1:?--base needs modern|current|vanilla|<sha>}" ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
   shift
 done
-case "${base:-current}" in
+modern=3584f82ce27c75a38d81ac0caab4c49b225124fd
+case "${base:-modern}" in
+  modern) base="$modern" ;;
   current) base="7cfffb65796f616287cb91b2c93e633e6a16eb4e" ;;
   vanilla) base="60c41ff51b9b46b067003f81ae282f5b074ee3b3" ;;
 esac
 git cat-file -e "$base^{commit}"
 # The pinned tag must still point at the pinned commit.
-if [[ "$base" == "7cfffb65796f616287cb91b2c93e633e6a16eb4e" ]]; then
+if [[ "$base" == "$modern" ]]; then
+  [[ "$(git rev-parse --verify 'v0.4.5^{commit}')" == "$modern" ]] || {
+    echo "v0.4.5 tag does not point at pinned modern base" >&2
+    exit 1
+  }
+  echo "Modern v0.4.5 fallback: 0010 review queues are preserved but unavailable." >&2
+elif [[ "$base" == "7cfffb65796f616287cb91b2c93e633e6a16eb4e" ]]; then
   tag_commit="$(git rev-list -n1 v0.3.1 2>/dev/null || true)"
   [[ "$tag_commit" == "$base" ]] || {
     echo "v0.3.1 tag does not point at pinned fallback base" >&2
     exit 1
   }
+  echo "WARNING: v0.3.1 lacks Restrict and persistent web sessions." >&2
+else
+  echo "WARNING: no Restrict or session guarantees for this base." >&2
 fi
-echo "WARNING: fallback $base predates restrict enforcement; restricted" >&2
-echo "accounts regain public features while it runs (data is preserved)." >&2
 
 work=$(mktemp -d)
 trap 'rm -r -- "$work"' EXIT
@@ -70,12 +81,19 @@ OSU_GIT_COMMIT="$base-compat" cargo build --locked --offline --profile "$profile
 binary="$CARGO_TARGET_DIR/${profile/dev/debug}/osu-aio-server"
 # Old binaries may migrate even for --version. Never probe in caller's dir.
 mkdir "$work/probe"
-version=$(cd "$work/probe" && "$binary" --version)
+probe() (
+  cd "$work/probe"
+  env -i HOME="$PWD" TMPDIR="$PWD" TOKIO_WORKER_THREADS=1 timeout 30 "$binary" "$@"
+)
+version=$(probe --version)
 [[ "$version" == *"($base-compat)"* ]] || exit 1
+if [[ "$base" == "$modern" ]]; then
+  [[ "$version" == "osu!RustMambo 0.4.5 ($modern-compat)" && ! -e "$work/probe/data/osu_aio.db" ]]
+fi
 # Newer binaries do not migrate on --version; older ones may not know
 # --migrate-only (they migrate on any boot). Probe in the sandbox only.
 if [[ ! -f "$work/probe/data/osu_aio.db" ]]; then
-  (cd "$work/probe" && timeout 30 "$binary" --migrate-only >/dev/null 2>&1) || true
+  probe --migrate-only >/dev/null
 fi
 [[ -f "$work/probe/data/osu_aio.db" ]] || {
   echo "fallback probe did not create a database" >&2
@@ -83,31 +101,18 @@ fi
 }
 # Verify the full migration ledger: every migration file in this repo must
 # be recorded successful with its exact SHA-384 checksum.
-python3 - "$work/probe/data/osu_aio.db" "$OLDPWD/crates/core/migrations" <<'CHECK'
-import hashlib
+python3 -B - "$work/probe/data/osu_aio.db" "$OLDPWD/scripts" <<'CHECK'
+from contextlib import closing
 from pathlib import Path
 import sqlite3
 import sys
 
-db = sqlite3.connect(Path(sys.argv[1]).as_uri() + "?mode=ro", uri=True)
-ledger = {
-    version: checksum
-    for version, checksum in db.execute(
-        "SELECT version, checksum FROM _sqlx_migrations WHERE success"
-    )
-}
-files = sorted(Path(sys.argv[2]).glob("*.sql"))
-if not files:
-    raise SystemExit("no migration files found")
-for path in files:
-    version = int(path.name.split("_", 1)[0])
-    expected = hashlib.sha384(path.read_bytes()).digest()
-    if ledger.get(version) != expected:
-        raise SystemExit(f"fallback migration ledger mismatch for {path.name}")
-extra = set(ledger) - {int(p.name.split('_', 1)[0]) for p in files}
-if extra:
-    raise SystemExit(f"fallback has unexpected migrations: {sorted(extra)}")
-print(f"migration ledger OK ({len(files)} migrations)")
+sys.path.insert(0, sys.argv[2])
+from recovery_schema import CURRENT, check_ledger
+
+with closing(sqlite3.connect(Path(sys.argv[1]).as_uri() + "?mode=ro", uri=True)) as db:
+    check_ledger(db)
+print(f"migration ledger OK ({CURRENT} migrations)")
 CHECK
 install -m 755 "$binary" "$out"
 sha256sum "$out"

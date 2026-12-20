@@ -15,11 +15,14 @@ import tempfile
 import unittest
 from unittest import mock
 
+import recovery_schema
+
 HERE = Path(__file__).resolve().parent
 CHECK = HERE / "rollback-preflight.py"
 SQL = sorted((HERE.parent / "crates/core/migrations").glob("*.sql"))
 GATE = runpy.run_path(str(CHECK))
 BUILDS = None
+MODERN = None
 PIN = "7cfffb65796f616287cb91b2c93e633e6a16eb4e"
 
 
@@ -31,7 +34,7 @@ class Preflight(unittest.TestCase):
         self.path = self.root / "QA ?# data.db"
         self.manifest = self.root / "caller.json"
         self.manifest.write_text(json.dumps({"commit": PIN, "moderation_enforced": True}))
-        self.create(7)
+        self.create(10)
 
     def create(self, version):
         self.path.unlink(missing_ok=True)
@@ -41,13 +44,15 @@ class Preflight(unittest.TestCase):
             version BIGINT PRIMARY KEY, description TEXT NOT NULL,
             installed_on TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
             success BOOLEAN NOT NULL, checksum BLOB NOT NULL, execution_time BIGINT NOT NULL)""")
+        # Group fixture DDL and ledger rows in a single transaction.
+        db.executescript("BEGIN;\n" + "\n".join(file.read_text() for file in SQL[:version]))
         for i, file in enumerate(SQL[:version], 1):
-            db.executescript(file.read_text())
             db.execute("""INSERT INTO _sqlx_migrations
                 (version,description,success,checksum,execution_time) VALUES (?, ?, 1, ?, 0)""",
                        (i, file.stem, hashlib.sha384(file.read_bytes()).digest()))
         db.execute("""INSERT INTO users(id, username, safe_name, email, password_hash)
                       VALUES(2,'PrivateQA','privateqa','private@example.org','privateHash')""")
+        db.commit()
         self.db = db
 
     def check(self, target, code, *options, path=None):
@@ -122,15 +127,92 @@ class Preflight(unittest.TestCase):
         copy.symlink_to(candidate)
         self.check(copy, 2)
 
-    def test_supported_schema_and_rehearsal(self):
-        _, fallback = self.real_builds()
-        for version in (2, 6, 7):
+    def test_restrictions_across_all_reviewed_schemas(self):
+        for version in (2, 6, 7, 8, 9, 10):
             with self.subTest(version=version):
                 self.db.close()
                 self.create(version)
+                if version >= 7:
+                    self.db.execute("UPDATE users SET restricted=1 WHERE id=2")
+                with contextlib.closing(GATE["open_db"](self.path)) as db:
+                    self.assertEqual(GATE["inspect_db"](db), (version, int(version >= 7)))
+
+    def test_rehearsal_covers_recent_records(self):
+        self.db.execute("PRAGMA foreign_keys=ON")
+        self.db.execute("""INSERT INTO beatmaps(id,set_id,md5,title,artist,version,creator)
+                           VALUES(1,1,'qa','Song','Artist','Hard','Mapper')""")
+        self.db.execute("""INSERT INTO scores(user_id,beatmap_md5,mode,score,max_combo,
+            count_300,count_100,count_50,count_miss,mods,grade,accuracy)
+            VALUES(2,'qa',0,100,1,1,0,0,0,0,'X',100)""")
+        before = GATE["moderation_digest"](self.db, 10)
+        for sql in (
+            "INSERT INTO invite_codes(code,created_by) VALUES('qa',2)",
+            "INSERT INTO password_reset_tokens(token_id,token_hash,user_id,created_by,expires_at) VALUES('qa','fake',2,2,'2099')",
+            "INSERT INTO web_sessions(token_hash,user_id,expires_at) VALUES('qa',2,'2099')",
+            "UPDATE scores SET replay_hash='qa' WHERE id=1",
+            "INSERT INTO beatmap_rank_requests(beatmap_md5,requested_by) VALUES('qa',2)",
+            "INSERT INTO score_flags(score_id,user_id,flag_type) VALUES(1,2,'test')",
+        ):
+            self.db.execute(sql)
+            after = GATE["moderation_digest"](self.db, 10)
+            self.assertNotEqual(before, after)
+            before = after
+
+    def test_supported_schema_and_rehearsal(self):
+        candidate, fallback = self.real_builds()
+        for version in (2, 6, 7, 8, 9, 10):
+            with self.subTest(version=version):
+                self.db.close()
+                self.create(version)
+                if version >= 8:
+                    self.db.execute("INSERT INTO invite_codes(code, created_by) VALUES('qa', 2)")
+                if version >= 9:
+                    self.db.execute("INSERT INTO web_sessions(token_hash,user_id,expires_at) VALUES('qa',2,'2099-01-01')")
                 original = self.path.read_bytes()
-                self.assertIn("REHEARSED", self.check(fallback, 0, "--rehearse"))
-                self.assertEqual(self.path.read_bytes(), original)
+                if version >= 9:
+                    self.check(fallback, 2, "--rehearse")
+                for target in ((candidate,) if version >= 9 else (candidate, fallback)):
+                    self.assertIn("REHEARSED", self.check(target, 0, "--rehearse"))
+                    self.assertEqual(self.path.read_bytes(), original)
+                if version >= 7:
+                    self.db.execute("UPDATE users SET restricted=1 WHERE id=2")
+                    self.check(fallback, 2, "--rehearse")
+                    self.assertIn("restricted_users=1", self.check(candidate, 0, "--rehearse"))
+
+    def test_active_sessions_require_session_support(self):
+        candidate, legacy = self.real_builds()
+        self.db.execute("PRAGMA journal_mode=WAL")
+        self.db.execute("PRAGMA wal_autocheckpoint=0")
+        self.db.execute("""INSERT INTO web_sessions(token_hash,user_id,expires_at)
+                        VALUES('privateHash',2,datetime('now','+1 day'))""")
+        self.check(legacy, 2, "--rehearse")
+        self.check(candidate, 0, "--rehearse")
+        self.db.execute("UPDATE web_sessions SET expires_at='2000-01-01'")
+        self.check(legacy, 0)
+
+    def test_modern_fallback_rehearsal(self):
+        if not MODERN:
+            self.skipTest("supply --modern for v0.4.5-compat")
+        for version in (9, 10):
+            with self.subTest(version=version):
+                self.db.close()
+                self.create(version)
+                self.db.execute("PRAGMA journal_mode=WAL")
+                self.db.execute("PRAGMA wal_autocheckpoint=0")
+                self.db.execute("UPDATE users SET restricted=1 WHERE id=2")
+                self.db.execute("""INSERT INTO web_sessions(token_hash,user_id,expires_at)
+                                VALUES('privateHash',2,datetime('now','+1 day'))""")
+                before = list(self.db.iterdump())
+                output = self.check(MODERN, 0, "--rehearse")
+                self.assertIn("target=v0.4.5-compat", output)
+                self.assertIn("restricted_users=1", output)
+                self.assertIn("REHEARSED", output)
+                self.assertEqual(before, list(self.db.iterdump()))
+        changed = self.root / "altered"
+        shutil.copy(MODERN, changed)
+        with changed.open("ab") as file:
+            file.write(b"changed")
+        self.check(changed, 2, "--rehearse")
 
     def test_block_never_launches_a_child(self):
         _, fallback = self.real_builds()
@@ -190,9 +272,9 @@ class Preflight(unittest.TestCase):
         shutil.copytree(SQL[0].parent, folder)
         with (folder / SQL[-1].name).open("ab") as changed:
             changed.write(b"-- changed")
-        with mock.patch.dict(GATE["migrations"].__globals__, MIGRATIONS=folder), \
+        with mock.patch.object(recovery_schema, "MIGRATIONS", folder), \
                 self.assertRaises(GATE["InvalidDatabase"]):
-            GATE["migrations"]()
+            recovery_schema.migrations()
 
     def test_ledger_columns_and_schema_must_match(self):
         self.db.execute("ALTER TABLE _sqlx_migrations DROP COLUMN execution_time")
@@ -215,11 +297,16 @@ class Preflight(unittest.TestCase):
             "DROP TABLE _sqlx_migrations",
             "DELETE FROM _sqlx_migrations WHERE version=3",
             "DELETE FROM _sqlx_migrations WHERE version=7",
-            "UPDATE _sqlx_migrations SET version=8 WHERE version=7",
+            "UPDATE _sqlx_migrations SET version=12 WHERE version=7",
             "UPDATE _sqlx_migrations SET success=0 WHERE version=2",
             "UPDATE _sqlx_migrations SET checksum=X'00' WHERE version=7",
             "ALTER TABLE users DROP COLUMN restricted",
             "DROP TABLE admin_audit_logs",
+            "DROP TABLE score_flags",
+            "DROP TABLE web_sessions",
+            "DROP TABLE invite_codes",
+            "UPDATE _sqlx_migrations SET checksum=X'00' WHERE version=10",
+            "UPDATE _sqlx_migrations SET version=11 WHERE version=10",
             "DROP TABLE multiplayer_match_scores",
             "UPDATE users SET restricted=2 WHERE id=2",
             "INSERT INTO user_friends VALUES (22,33,0)",
@@ -228,7 +315,7 @@ class Preflight(unittest.TestCase):
         ):
             with self.subTest(change=change):
                 self.db.close()
-                self.create(7)
+                self.create(10)
                 self.db.executescript(change)
                 with contextlib.closing(GATE["open_db"](self.path)) as db:
                     with self.assertRaises((GATE["InvalidDatabase"], sqlite3.DatabaseError)):
@@ -241,7 +328,9 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--candidate", type=Path)
     parser.add_argument("--fallback", type=Path)
+    parser.add_argument("--modern", type=Path)
     args = parser.parse_args()
+    MODERN = args.modern.absolute() if args.modern else None
     if bool(args.candidate) != bool(args.fallback):
         parser.error("supply both binary paths")
     BUILDS = (args.candidate.absolute(), args.fallback.absolute()) if args.candidate else None

@@ -57,6 +57,8 @@ fail() {
 [[ "$HEALTH_INTERVAL" =~ ^[0-9]+(\.[0-9]+)?$ ]] || fail "HEALTH_INTERVAL must be a number"
 [[ -d "$MIGRATIONS_DIR" ]] || fail "MIGRATIONS_DIR does not exist: $MIGRATIONS_DIR"
 MIGRATIONS_ABS="$(cd "$MIGRATIONS_DIR" && pwd -P)"
+SCRIPTS_ABS="$(cd "$(dirname "$0")" && pwd -P)"
+[[ -f "$SCRIPTS_ABS/recovery_schema.py" ]] || fail "missing recovery_schema.py"
 
 # Removes everything this script created. Never aborts early: every step is
 # attempted and failures are reported through the return status.
@@ -280,22 +282,27 @@ stop_and_remove "$CONTAINER_B" b
 
 echo "==> Offline SQLite verification"
 SQLITE_CHECK="$(cat <<'PY'
-import glob, hashlib, os, sqlite3
+import os, sqlite3, sys
+from contextlib import closing
+from pathlib import Path
 
-db = sqlite3.connect("file:/app/data/osu_aio.db?mode=ro", uri=True)
-assert db.execute("PRAGMA integrity_check").fetchall() == [("ok",)], "integrity_check failed"
-assert db.execute("PRAGMA foreign_key_check").fetchall() == [], "foreign_key_check failed"
-ledger = {v: bytes(c) for v, c in db.execute("SELECT version, checksum FROM _sqlx_migrations WHERE success")}
-files = sorted(glob.glob("/migrations/*.sql"))
-assert files, "no migration files mounted"
-expected = {int(os.path.basename(f).split("_", 1)[0]): hashlib.sha384(open(f, "rb").read()).digest() for f in files}
-assert ledger == expected, "migration ledger differs from the migration files"
-uid = int(os.environ["EXPECTED_UID"])
-assert db.execute("SELECT username FROM users WHERE id = ?", (uid,)).fetchone() == ("DockerQA",), "user missing"
-print("sqlite checks ok (%d migrations)" % len(files))
+sys.path.insert(0, "/verify/scripts")
+from recovery_schema import CURRENT, check_ledger
+
+with closing(sqlite3.connect("file:/app/data/osu_aio.db?mode=ro", uri=True)) as db:
+    if db.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
+        raise SystemExit("integrity_check failed")
+    if db.execute("PRAGMA foreign_key_check").fetchone():
+        raise SystemExit("foreign_key_check failed")
+    check_ledger(db, directory=Path("/migrations"))
+    uid = int(os.environ["EXPECTED_UID"])
+    if db.execute("SELECT username FROM users WHERE id = ?", (uid,)).fetchone() != ("DockerQA",):
+        raise SystemExit("user missing")
+print(f"sqlite checks ok ({CURRENT} migrations)")
 PY
 )"
 docker run --rm -e "EXPECTED_UID=$UID_VAL" -v "${VOLUME_NAME}:/app/data" \
+  -v "${SCRIPTS_ABS}:/verify/scripts:ro" \
   -v "${MIGRATIONS_ABS}:/migrations:ro" python:3.12-slim python3 -c "$SQLITE_CHECK" ||
   fail "offline sqlite verification failed"
 
