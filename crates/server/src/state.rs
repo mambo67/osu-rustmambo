@@ -233,6 +233,7 @@ pub struct AppState {
     pub failed_auth_user_limits: Arc<DashMap<String, VecDeque<std::time::Instant>>>,
     /// Multiplayer action rate limits keyed by `action:user_id`.
     pub mp_rate_limits: Arc<DashMap<String, VecDeque<std::time::Instant>>>,
+    pub rank_request_limits: Arc<DashMap<i64, VecDeque<std::time::Instant>>>,
     pub pp_recalc_inflight: Arc<DashSet<String>>,
     /// Serializes match-history writes per room lifetime (match_id, generation).
     pub mp_persist_locks: MpPersistLocks,
@@ -277,6 +278,7 @@ impl AppState {
             failed_auth_ip_limits: Arc::new(DashMap::new()),
             failed_auth_user_limits: Arc::new(DashMap::new()),
             mp_rate_limits: Arc::new(DashMap::new()),
+            rank_request_limits: Arc::new(DashMap::new()),
             pp_recalc_inflight: Arc::new(DashSet::new()),
             mp_persist_locks: Arc::new(DashMap::new()),
             mp_room_generation: Arc::new(std::sync::atomic::AtomicU64::new(1)),
@@ -762,6 +764,10 @@ impl AppState {
         check_sliding_window(&mut entry, max_calls, window)
     }
 
+    pub fn allow_rank_request(&self, user_id: i64) -> bool {
+        let mut e = self.rank_request_limits.entry(user_id).or_default();
+        check_sliding_window(&mut e, 5, std::time::Duration::from_secs(60))
+    }
     /// Disconnects sessions idle longer than `timeout` (spectator and
     /// multiplayer cleanup happens inside `disconnect_user`).
     pub fn reap_stale_sessions(&self, timeout: chrono::Duration) -> usize {
@@ -805,6 +811,7 @@ impl AppState {
         prune(&self.failed_auth_ip_limits, now, minute);
         prune(&self.failed_auth_user_limits, now, minute);
         prune(&self.score_rate_limits, now, minute);
+        prune(&self.rank_request_limits, now, minute);
         prune(&self.mirror_rate_limits, now, minute);
         prune(
             &self.mp_rate_limits,

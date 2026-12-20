@@ -231,6 +231,10 @@ fn build_router(state: AppState) -> Router {
         .route("/beatmaps/search", get(api::search_beatmaps))
         .route("/beatmaps/sync", post(api::sync_beatmaps))
         .route("/beatmaps/{md5}", get(api::beatmap_board))
+        .route(
+            "/beatmaps/{md5}/rank-request",
+            post(api::create_rank_request),
+        )
         .route("/users/search", get(api::search_players))
         .route(
             "/users/me/avatar",
@@ -284,6 +288,13 @@ fn build_router(state: AppState) -> Router {
             "/admin/announcement",
             axum::routing::put(api::admin_set_announcement),
         )
+        .route("/admin/rank-requests", get(api::admin_list_rank_requests))
+        .route(
+            "/admin/rank-requests/{id}/resolve",
+            post(api::admin_resolve_rank_request),
+        )
+        .route("/admin/flags", get(api::admin_list_flags))
+        .route("/admin/flags/{id}/resolve", post(api::admin_resolve_flag))
         .route(
             "/admin/beatmaps/{md5}/status",
             patch(api::admin_update_beatmap_status),
