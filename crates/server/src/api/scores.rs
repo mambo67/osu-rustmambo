@@ -247,3 +247,244 @@ pub async fn score_detail(State(state): State<AppState>, Path(id): Path<i64>) ->
     }))
     .into_response()
 }
+
+pub async fn replay_data(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(score_id): Path<i64>,
+) -> Response {
+    if score_id <= 0 {
+        return json_error(StatusCode::BAD_REQUEST, "invalid score id");
+    }
+    let detail = match state.db.get_score_detail(score_id).await {
+        Ok(Some(d)) => d,
+        _ => return json_error(StatusCode::NOT_FOUND, "score not found"),
+    };
+    let owner = state.db.get_user_by_id(detail.user_id).await.ok().flatten();
+    let restricted = owner.as_ref().map(|u| u.restricted != 0).unwrap_or(true);
+    if restricted && require_staff(&state, &headers, false).await.is_err() {
+        return json_error(StatusCode::NOT_FOUND, "replay not found");
+    }
+    let meta = match state.db.get_score_for_replay_download(score_id).await {
+        Ok(Some(m)) => m,
+        _ => return json_error(StatusCode::NOT_FOUND, "replay not found"),
+    };
+    let path = PathBuf::from(&state.config.data_dir)
+        .join("replays")
+        .join(format!("{score_id}.osr"));
+    let Ok(file_meta) = tokio::fs::metadata(&path).await else {
+        return json_error(StatusCode::NOT_FOUND, "replay file not available");
+    };
+    if file_meta.len() > MAX_PUBLIC_REPLAY_BYTES {
+        return json_error(StatusCode::PAYLOAD_TOO_LARGE, "replay file too large");
+    }
+    let Ok(bytes) = tokio::fs::read(&path).await else {
+        return json_error(StatusCode::NOT_FOUND, "replay file not available");
+    };
+    let expected_md5 = meta.beatmap_md5.clone();
+    let expected_user = meta.username.clone();
+    let verified = {
+        let _cpu = state.acquire_cpu_permit().await;
+        tokio::task::spawn_blocking(move || {
+            let expected = osu_aio_core::ExpectedReplayMeta {
+                beatmap_md5: &expected_md5,
+                username: &expected_user,
+                mode: meta.mode as u8,
+                score: meta.score as i32,
+                max_combo: meta.max_combo as u16,
+                count_300: meta.count_300 as u16,
+                count_100: meta.count_100 as u16,
+                count_50: meta.count_50 as u16,
+                count_geki: meta.count_geki as u16,
+                count_katu: meta.count_katu as u16,
+                count_miss: meta.count_miss as u16,
+                mods: meta.mods as u32,
+                passed: true,
+            };
+            osu_aio_core::verify_replay_payload(&bytes, &expected)
+        })
+        .await
+    };
+    let verified = match verified {
+        Ok(Ok(v)) => v,
+        _ => return json_error(StatusCode::NOT_FOUND, "replay unavailable"),
+    };
+    let truncated = verified.frames.len() > 60_000;
+    let frames: Vec<_> = verified
+        .frames
+        .iter()
+        .take(60_000)
+        .map(|f| serde_json::json!([f.time_ms, f.x, f.y, f.keys]))
+        .collect();
+    // beatmap objects from cached .osu (best effort)
+    let mut diff = serde_json::json!({"cs":5.0,"ar":9.0,"od":8.0,"hp":5.0});
+    let mut objects = Vec::new();
+    if let Ok(Some(bm)) = state.db.get_beatmap_by_md5(&detail.beatmap_md5).await {
+        let osu_path = PathBuf::from(&state.config.data_dir)
+            .join("beatmaps")
+            .join(format!("{}.osu", bm.id));
+        if let Ok(text) = tokio::fs::read_to_string(&osu_path).await {
+            let mut section = "";
+            for line in text.lines() {
+                let line = line.trim();
+                if line.starts_with('[') {
+                    section = line;
+                    continue;
+                }
+                if section == "[Difficulty]" {
+                    if let Some((k, v)) = line.split_once(':') {
+                        let key = k.trim().to_lowercase();
+                        if [
+                            "circlesize",
+                            "approachrate",
+                            "overalldifficulty",
+                            "hpdrainrate",
+                        ]
+                        .contains(&key.as_str())
+                        {
+                            diff[match key.as_str() {
+                                "circlesize" => "cs",
+                                "approachrate" => "ar",
+                                "overalldifficulty" => "od",
+                                _ => "hp",
+                            }] = serde_json::json!(v.trim().parse::<f64>().unwrap_or(5.0));
+                        }
+                    }
+                }
+                if section == "[HitObjects]" && !line.is_empty() {
+                    let p: Vec<&str> = line.split(',').collect();
+                    if p.len() >= 5 {
+                        let typ = p[3].parse::<i64>().unwrap_or(0);
+                        let kind = if typ & 8 != 0 {
+                            "spinner"
+                        } else if typ & 2 != 0 {
+                            "slider"
+                        } else {
+                            "circle"
+                        };
+                        let mut curve = Vec::new();
+                        let mut end = None;
+                        if kind == "slider" && p.len() >= 8 {
+                            for pt in p[5].split('|').skip(1) {
+                                if let Some((x, y)) = pt.split_once(':') {
+                                    curve.push(serde_json::json!([
+                                        x.parse::<f64>().unwrap_or(0.0),
+                                        y.parse::<f64>().unwrap_or(0.0)
+                                    ]));
+                                }
+                            }
+                        }
+                        if kind == "spinner" && p.len() >= 6 {
+                            end = p[5].parse::<i64>().ok();
+                        }
+                        objects.push(serde_json::json!({"x":p[0].parse::<f64>().unwrap_or(0.0),"y":p[1].parse::<f64>().unwrap_or(0.0),"time":p[2].parse::<i64>().unwrap_or(0),"type":kind,"curve":curve,"end_time":end}));
+                    }
+                }
+            }
+        }
+    }
+    let mut cs = diff["cs"].as_f64().unwrap_or(5.0);
+    let mut ar = diff["ar"].as_f64().unwrap_or(9.0);
+    if detail.mods & 16 != 0 {
+        cs = (cs * 1.3).min(10.0);
+        ar = (ar * 1.4).min(10.0);
+    } else if detail.mods & 2 != 0 {
+        cs *= 0.5;
+        ar *= 0.5;
+    }
+    Json(serde_json::json!({
+        "score":{"id":detail.id,"user_id":detail.user_id,"username":detail.username,"beatmap_md5":detail.beatmap_md5,"mode":detail.mode,"mods":detail.mods,"score":detail.score,"max_combo":detail.max_combo,"accuracy":detail.accuracy,"rank":detail.grade,"count_300":detail.count_300,"count_100":detail.count_100,"count_50":detail.count_50,"count_miss":detail.count_miss,"verification_status":detail.verification_status,"created_at":detail.created_at},
+        "beatmap":{"cs":cs,"ar":ar,"od":diff["od"],"hp":diff["hp"],"circle_radius":54.4-4.48*cs,"approach_time_ms":if ar<5.0{1800.0-120.0*ar}else{1200.0-150.0*(ar-5.0)},"mods":detail.mods,"hit_objects":objects},
+        "frames":frames,"truncated":truncated
+    })).into_response()
+}
+struct SseGuard(std::sync::Arc<std::sync::atomic::AtomicU64>);
+impl Drop for SseGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+pub async fn scores_stream(State(state): State<AppState>) -> Response {
+    use std::sync::atomic::Ordering;
+    if state.sse_clients_connected.fetch_add(1, Ordering::Relaxed) >= 64 {
+        state.sse_clients_connected.fetch_sub(1, Ordering::Relaxed);
+        return json_error(StatusCode::SERVICE_UNAVAILABLE, "too many stream clients");
+    }
+    let guard = SseGuard(state.sse_clients_connected.clone());
+    let rx = state.live_score_tx.subscribe();
+    let stream = futures_util::stream::unfold((rx, guard), |(mut rx, guard)| async move {
+        loop {
+            match rx.recv().await {
+                Ok(ev) => {
+                    let data = serde_json::to_string(&ev).unwrap_or_default();
+                    return Some((
+                        Ok::<_, std::convert::Infallible>(
+                            axum::response::sse::Event::default().data(data),
+                        ),
+                        (rx, guard),
+                    ));
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
+            }
+        }
+    });
+    axum::response::sse::Sse::new(stream)
+        .keep_alive(
+            axum::response::sse::KeepAlive::new().interval(std::time::Duration::from_secs(15)),
+        )
+        .into_response()
+}
+pub async fn metrics(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    use std::sync::atomic::Ordering;
+    let token = extract_bearer_token(&headers).unwrap_or("");
+    let file_ok = state
+        .config
+        .metrics_token()
+        .map(|t| {
+            let a = t.as_bytes();
+            let b = token.as_bytes();
+            a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+        })
+        .unwrap_or(false);
+    if !file_ok {
+        match require_auth_user(&state, &headers).await {
+            Ok(u) if is_admin_or_owner(u.privileges) => {}
+            Ok(_) => return json_error(StatusCode::FORBIDDEN, "staff required"),
+            Err(_) => return json_error(StatusCode::UNAUTHORIZED, "unauthorized"),
+        }
+    }
+    let ov = state.db.get_overview_stats().await.ok();
+    let body = format!(
+        "# TYPE scores_submitted_total counter\nscores_submitted_total {}\n\
+         # TYPE scores_rejected_total counter\nscores_rejected_total {}\n\
+         # TYPE auth_failed_total counter\nauth_failed_total {}\n\
+         # TYPE pp_calc_count counter\npp_calc_count {}\n\
+         # TYPE pp_calc_duration_ms_sum counter\npp_calc_duration_ms_sum {}\n\
+         # TYPE semaphore_wait_count counter\nsemaphore_wait_count {}\n\
+         # TYPE sse_clients_connected gauge\nsse_clients_connected {}\n\
+         # TYPE online_players gauge\nonline_players {}\n\
+         # TYPE registered_users gauge\nregistered_users {}\n\
+         # TYPE total_scores gauge\ntotal_scores {}\n\
+         # TYPE total_beatmaps gauge\ntotal_beatmaps {}\n\
+         # TYPE open_multiplayer_rooms gauge\nopen_multiplayer_rooms {}\n",
+        state.scores_submitted_total.load(Ordering::Relaxed),
+        state.scores_rejected_total.load(Ordering::Relaxed),
+        state.auth_failed_total.load(Ordering::Relaxed),
+        state.pp_calc_count.load(Ordering::Relaxed),
+        state.pp_calc_duration_ms_sum.load(Ordering::Relaxed),
+        state.semaphore_wait_count.load(Ordering::Relaxed),
+        state.sse_clients_connected.load(Ordering::Relaxed),
+        state.sessions.len(),
+        ov.as_ref().map(|o| o.registered_users).unwrap_or(0),
+        ov.as_ref().map(|o| o.total_scores).unwrap_or(0),
+        ov.as_ref().map(|o| o.total_beatmaps).unwrap_or(0),
+        state.matches.len()
+    );
+    let mut res = (StatusCode::OK, body).into_response();
+    res.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/plain; version=0.0.4; charset=utf-8"),
+    );
+    res
+}

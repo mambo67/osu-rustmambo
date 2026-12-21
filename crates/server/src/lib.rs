@@ -85,7 +85,7 @@ async fn security_headers(
         ));
     h.entry(header::CONTENT_SECURITY_POLICY)
         .or_insert(HeaderValue::from_static(
-            "default-src 'self'; script-src 'self'; style-src-elem 'self' https://fonts.googleapis.com; style-src-attr 'unsafe-inline'; font-src 'self' https://fonts.gstatic.com; img-src 'self' data: https://assets.ppy.sh; media-src 'self' https://b.ppy.sh; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'",
+            "default-src 'self'; script-src 'self'; style-src-elem 'self'; style-src-attr 'unsafe-inline'; font-src 'self'; img-src 'self' data: https://assets.ppy.sh; media-src 'self' https://b.ppy.sh; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'",
         ));
     res
 }
@@ -101,6 +101,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/scores/recent", get(api::recent_scores))
         .route("/scores/{id}", get(api::score_detail))
         .route("/replays/{score_id}", get(api::download_replay))
+        .route("/replays/{score_id}/data", get(api::replay_data))
+        .route("/scores/stream", get(api::scores_stream))
         .route("/beatmaps", get(api::list_beatmaps))
         .route("/beatmaps/search", get(api::search_beatmaps))
         .route("/beatmaps/sync", post(api::sync_beatmaps))
@@ -123,6 +125,8 @@ pub fn build_router(state: AppState) -> Router {
             ),
         )
         .route("/users/me/profile", patch(api::update_my_profile))
+        .route("/users/me/export", get(api::export_my_data))
+        .route("/users/me", delete(api::delete_my_account))
         .route("/users/me/password", post(api::change_my_password))
         .route("/users/me/friends", get(api::my_friends))
         .route(
@@ -193,6 +197,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/", get(root_get).post(bancho::handle_bancho_post))
         .nest("/api", api_routes)
         .nest("/web", osu_web_routes)
+        .route("/metrics", get(api::metrics))
         .route("/d/{set_id}", get(web_osu::beatmap_download))
         .route("/a/{id}", get(assets::serve_avatar))
         .route("/b/{id}", get(assets::serve_banner))

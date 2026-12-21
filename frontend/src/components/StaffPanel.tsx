@@ -1,6 +1,8 @@
 import { useEffect, useState } from "react";
 import { adminStatusMessageClass } from "../admin";
 import { setLiveAnnouncement } from "../api";
+import { useI18n } from "../i18n";
+import { ReplayViewerModal } from "./ReplayViewerModal";
 import type {
   AdminBusy,
   AdminStatus,
@@ -70,9 +72,11 @@ export function StaffPanel({
   onQueueResolved,
 }: StaffPanelProps) {
   const busy = adminBusy !== null;
+  const { t } = useI18n();
   const [announcement, setAnnouncement] = useState(currentAnnouncement ?? "");
   const [rankRequests, setRankRequests] = useState<any[]>([]);
   const [flags, setFlags] = useState<any[]>([]);
+  const [inspectId, setInspectId] = useState<number|null>(null);
   useEffect(() => {
     setAnnouncement(currentAnnouncement ?? "");
   }, [currentAnnouncement]);
@@ -250,7 +254,7 @@ export function StaffPanel({
               {invites.map((inv) => (
                 <tr key={inv.code}>
                   <td>
-                    <code>{inv.code}</code>
+                    <code>{inv.code}</code> <button type="button" className="btn btn-sm" onClick={() => void navigator.clipboard?.writeText(inv.code)}>Copy</button>
                   </td>
                   <td>
                     {inv.uses}/{inv.max_uses}
@@ -446,15 +450,14 @@ export function StaffPanel({
                   </td>
                   <td>
                     <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-                      {f.has_replay && (
+                      {f.has_replay && (<><button type="button" className="btn" onClick={() => setInspectId(f.score_id)}>{t("inspectReplay")}</button>
                         <a
                           className="btn btn-sm"
                           href={`/api/replays/${f.score_id}`}
                           download={`${f.score_id}.osr`}
                         >
                           ↓ .osr
-                        </a>
-                      )}
+                        </a></>)}
                       <button
                         type="button"
                         className="btn"
@@ -514,6 +517,7 @@ export function StaffPanel({
           </table>
         </div>
       )}
+      {inspectId !== null && <ReplayViewerModal scoreId={inspectId} token={token} onClose={() => setInspectId(null)} />}
     </section>
   );
 }

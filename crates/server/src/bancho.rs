@@ -989,7 +989,7 @@ async fn build_np_reply(
         );
     };
 
-    let _cpu = state.cpu_semaphore.clone().acquire_owned().await.ok();
+    let _cpu = state.acquire_cpu_permit().await;
     let pp_result = tokio::task::spawn_blocking(move || calculate_pp_breakdown(&path, mods))
         .await
         .unwrap_or_else(|e| Err(CoreError::Pp(e.to_string())));

@@ -1,5 +1,5 @@
 use std::collections::{HashSet, VecDeque};
-use std::sync::atomic::AtomicI32;
+use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -188,6 +188,17 @@ pub struct MpPersistState {
 pub type MpPersistLocks = Arc<DashMap<(i32, u64), Arc<std::sync::Mutex<MpPersistState>>>>;
 
 /// Shared application state passed to all Axum handlers.
+#[derive(Debug, Clone, Serialize)]
+pub struct LiveScoreEvent {
+    pub score_id: i64,
+    pub user_id: i64,
+    pub username: String,
+    pub beatmap_md5: String,
+    pub score: i64,
+    pub pp: f64,
+    pub grade: String,
+    pub mode: i64,
+}
 #[derive(Clone)]
 pub struct AppState {
     pub config: Arc<ServerConfig>,
@@ -235,6 +246,14 @@ pub struct AppState {
     pub mp_rate_limits: Arc<DashMap<String, VecDeque<std::time::Instant>>>,
     pub rank_request_limits: Arc<DashMap<i64, VecDeque<std::time::Instant>>>,
     pub pp_recalc_inflight: Arc<DashSet<String>>,
+    pub scores_submitted_total: Arc<AtomicU64>,
+    pub scores_rejected_total: Arc<AtomicU64>,
+    pub auth_failed_total: Arc<AtomicU64>,
+    pub pp_calc_count: Arc<AtomicU64>,
+    pub pp_calc_duration_ms_sum: Arc<AtomicU64>,
+    pub semaphore_wait_count: Arc<AtomicU64>,
+    pub sse_clients_connected: Arc<AtomicU64>,
+    pub live_score_tx: tokio::sync::broadcast::Sender<LiveScoreEvent>,
     /// Serializes match-history writes per room lifetime (match_id, generation).
     pub mp_persist_locks: MpPersistLocks,
     pub mp_room_generation: Arc<std::sync::atomic::AtomicU64>,
@@ -280,6 +299,14 @@ impl AppState {
             mp_rate_limits: Arc::new(DashMap::new()),
             rank_request_limits: Arc::new(DashMap::new()),
             pp_recalc_inflight: Arc::new(DashSet::new()),
+            scores_submitted_total: Arc::new(AtomicU64::new(0)),
+            scores_rejected_total: Arc::new(AtomicU64::new(0)),
+            auth_failed_total: Arc::new(AtomicU64::new(0)),
+            pp_calc_count: Arc::new(AtomicU64::new(0)),
+            pp_calc_duration_ms_sum: Arc::new(AtomicU64::new(0)),
+            semaphore_wait_count: Arc::new(AtomicU64::new(0)),
+            sse_clients_connected: Arc::new(AtomicU64::new(0)),
+            live_score_tx: tokio::sync::broadcast::channel(64).0,
             mp_persist_locks: Arc::new(DashMap::new()),
             mp_room_generation: Arc::new(std::sync::atomic::AtomicU64::new(1)),
             mp_workers: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
@@ -639,14 +666,21 @@ impl AppState {
             }
             Err(e) => return Err(BanchoAuthError::Core(e)),
         };
-        let _cpu = match tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            self.cpu_semaphore.clone().acquire_owned(),
-        )
-        .await
-        {
-            Ok(Ok(p)) => p,
-            _ => return Err(BanchoAuthError::Busy),
+        let _cpu = match self.cpu_semaphore.clone().try_acquire_owned() {
+            Ok(p) => p,
+            Err(tokio::sync::TryAcquireError::NoPermits) => {
+                self.semaphore_wait_count.fetch_add(1, Ordering::Relaxed);
+                match tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    self.cpu_semaphore.clone().acquire_owned(),
+                )
+                .await
+                {
+                    Ok(Ok(p)) => p,
+                    _ => return Err(BanchoAuthError::Busy),
+                }
+            }
+            Err(_) => return Err(BanchoAuthError::Busy),
         };
         let md5 = password_md5.to_string();
         let hash = user.password_hash.clone();
@@ -673,7 +707,7 @@ impl AppState {
             .ok_or(osu_aio_core::CoreError::InvalidCredentials)?;
         let plain = password_plaintext.to_string();
         let hash = user.password_hash.clone();
-        let _cpu = self.cpu_semaphore.clone().acquire_owned().await.ok();
+        let _cpu = self.acquire_cpu_permit().await;
         let ok = tokio::task::spawn_blocking(move || {
             osu_aio_core::auth::verify_plaintext_password(&plain, &hash)
         })
@@ -737,7 +771,19 @@ impl AppState {
             ) >= 10
     }
 
+    pub async fn acquire_cpu_permit(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        match self.cpu_semaphore.clone().try_acquire_owned() {
+            Ok(permit) => Some(permit),
+            Err(tokio::sync::TryAcquireError::NoPermits) => {
+                self.semaphore_wait_count.fetch_add(1, Ordering::Relaxed);
+                self.cpu_semaphore.clone().acquire_owned().await.ok()
+            }
+            Err(_) => None,
+        }
+    }
+
     pub fn record_failed_auth(&self, client_ip: &str, username: &str) {
+        self.auth_failed_total.fetch_add(1, Ordering::Relaxed);
         let now = std::time::Instant::now();
         self.failed_auth_ip_limits
             .entry(client_ip.to_string())

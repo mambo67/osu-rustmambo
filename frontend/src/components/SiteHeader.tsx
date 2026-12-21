@@ -3,6 +3,7 @@ import { RoleBadge } from "./Badges";
 import { PlayerSearch } from "./PlayerSearch";
 import type { AuthUser, ServerStats } from "../types";
 import { formatScoreNumber } from "../utils";
+import { useI18n } from "../i18n";
 
 export type ViewTab =
   | "beatmap"
@@ -58,6 +59,7 @@ export function SiteHeader({
   onDismissAnnouncement,
   children,
 }: SiteHeaderProps) {
+  const { lang, setLang, t } = useI18n();
   const liveAnnouncement = stats?.live_announcement?.trim() ?? "";
 
   return (
@@ -84,10 +86,10 @@ export function SiteHeader({
                 >
                   <span className="health-dot" />
                   {serverOnline === null
-                    ? "Checking..."
+                    ? t("checking")
                     : serverOnline
-                      ? "Online"
-                      : "Offline"}
+                      ? t("online")
+                      : t("offline")}
                 </span>
               </div>
               <div className="muted brand-subtitle">
@@ -103,35 +105,35 @@ export function SiteHeader({
               className={`btn nav-btn ${activeView === "overview" ? "active" : ""}`}
               onClick={onCloseProfile}
             >
-              Leaderboard
+              {t("leaderboard")}
             </button>
             <button
               type="button"
               className={`btn nav-btn ${activeView === "beatmaps" || activeView === "beatmap" ? "active" : ""}`}
               onClick={() => onNavigate("beatmaps")}
             >
-              Beatmaps
+              {t("beatmaps")}
             </button>
             <button
               type="button"
               className={`btn nav-btn ${activeView === "clans" ? "active" : ""}`}
               onClick={() => onNavigate("clans")}
             >
-              Clans
+              {t("clans")}
             </button>
             <button
               type="button"
               className={`btn nav-btn ${activeView === "multiplayer" ? "active" : ""}`}
               onClick={() => onNavigate("multiplayer")}
             >
-              Multiplayer
+              {t("multiplayer")}
             </button>
             <button
               type="button"
               className={`btn nav-btn ${activeView === "connect" ? "active" : ""}`}
               onClick={() => onNavigate("connect")}
             >
-              How to Connect
+              {t("howToConnect")}
             </button>
             {currentUser && (
               <button
@@ -152,13 +154,31 @@ export function SiteHeader({
               onClick={onRefresh}
               disabled={refreshing}
             >
-              {refreshing ? "Refreshing..." : "Refresh"}
+              {refreshing ? t("refreshing") : t("refresh")}
             </button>
             {currentUser && (
               <button type="button" className="btn nav-btn" onClick={onLogout}>
-                Logout
+                {t("logout")}
               </button>
             )}
+            <span className="lang-toggle" style={{ display: "inline-flex", gap: 4 }}>
+              <button
+                type="button"
+                className={`btn btn-sm ${lang === "en" ? "active" : ""}`}
+                onClick={() => setLang("en")}
+                aria-pressed={lang === "en"}
+              >
+                EN
+              </button>
+              <button
+                type="button"
+                className={`btn btn-sm ${lang === "th" ? "active" : ""}`}
+                onClick={() => setLang("th")}
+                aria-pressed={lang === "th"}
+              >
+                ไทย
+              </button>
+            </span>
           </nav>
         </div>
       </header>
