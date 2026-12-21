@@ -49,6 +49,24 @@ class Harness(unittest.TestCase):
             with self.subTest(path=path), self.assertRaises(SystemExit):
                 H["validate_binary"](path, role="fallback")
 
+    def test_post_deploy_roles(self):
+        gate = runpy.run_path(str(Path(__file__).with_name("rollback-preflight.py")))
+        for role, tag in (("live", "0.4.9"), ("previous", "0.4.8")):
+            digest = H["RELEASES"][role]
+            target = gate["TARGETS"][digest]
+            self.assertEqual(target.name, "v" + tag)
+            self.assertTrue(target.restrict and target.sessions)
+            commit = H["expected_commit"](role)
+            H["check_version"](f"osu!RustMambo {tag} ({commit})", commit, role)
+            with self.assertRaises(SystemExit):
+                H["check_version"](f"osu!RustMambo 0.4.7 ({commit})", commit, role)
+        rebuilt = gate["TARGETS"][H["RELEASES"]["modern-rebuild"]]
+        self.assertEqual(rebuilt.name, "v0.4.5-compat")
+        self.assertTrue(rebuilt.restrict and rebuilt.sessions)
+        self.assertEqual(H["expected_commit"]("modern-rebuild"), H["MODERN"] + "-compat")
+        self.assertNotEqual(H["RELEASES"]["live"], H["RELEASES"]["previous"])
+        self.assertEqual(H["POST_DEPLOY"], ("live", "previous", "modern-rebuild"))
+
     def test_environment_is_allowlisted(self):
         with mock.patch.dict(os.environ, {"OSU_DATA_DIR": "bad", "DATABASE_URL": "bad",
                                          "HTTPS_PROXY": "bad", "UNRELATED_SECRET": "bad"}):
@@ -150,7 +168,7 @@ class Harness(unittest.TestCase):
 
     def test_reviewed_release_roles_and_moderation_pins(self):
         releases = H["RELEASES"]
-        self.assertEqual(len(set(releases.values())), 7)
+        self.assertEqual(len(set(releases.values())), len(releases))
         for digest in releases.values():
             self.assertRegex(digest, r"^[0-9a-f]{64}$")
         gate = runpy.run_path(str(Path(__file__).with_name("rollback-preflight.py")))

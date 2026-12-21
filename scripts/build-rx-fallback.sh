@@ -61,6 +61,10 @@ else
   echo "WARNING: no Restrict or session guarantees for this base." >&2
 fi
 
+# rust-embed records extraction-time file creation dates by default.
+# Pin the embedded timestamps so private build directories do not change identity.
+SOURCE_DATE_EPOCH=$(git show -s --format=%ct "$base")
+export SOURCE_DATE_EPOCH
 work=$(mktemp -d)
 trap 'rm -r -- "$work"' EXIT
 git archive "$base" | tar -x -C "$work"
