@@ -7,10 +7,10 @@ use crate::models::{
     is_relax_mod, is_score_ranking_eligible, is_score_rx_ranking_eligible, AdminAuditEntry,
     BeatmapDifficulty, BeatmapRecord, BeatmapScoreEntry, BeatmapSearchRow, ChannelRecord,
     ClanMemberEntry, ClanSummary, FriendEntry, GradeCounts, LeaderboardEntry, MatchGameEntry,
-    MatchHistoryEntry, MatchScoreEntry, NewMatchScore, NewScoreInput, RankHistoryPoint,
-    RankRequestEntry, RecentScoreActivity, ReplayScoreMetadata, ScoreDetail, ScoreFlagEntry,
-    ScoreSubmissionOutcome, ServerOverviewStats, UserRecord, UserScoreEntry, UserStatsRecord,
-    PRIV_FULL_OWNER, PRIV_PLAYER,
+    MatchHistoryEntry, MatchScoreEntry, NewMatchScore, NewScoreInput, PpRecalcScoreRow,
+    RankHistoryPoint, RankRequestEntry, RecentScoreActivity, ReplayScoreMetadata, ScoreDetail,
+    ScoreFlagEntry, ScoreSubmissionOutcome, ServerOverviewStats, UserRecord, UserScoreEntry,
+    UserStatsRecord, PRIV_FULL_OWNER, PRIV_PLAYER,
 };
 use crate::CoreError;
 
@@ -875,14 +875,14 @@ impl Database {
         Ok(sqlx::query_as("SELECT id,user_id FROM scores WHERE beatmap_md5=?1 AND replay_hash=?2 AND user_id!=?3 ORDER BY id ASC LIMIT 1").bind(md5).bind(hash).bind(user_id).fetch_optional(&self.pool).await?)
     }
     /// Scores on one beatmap that may need PP recomputed after ranking:
-    /// (score_id, user_id, mode, mods, max_combo, accuracy, count_miss).
-    #[allow(clippy::type_complexity)]
+    /// Loads scores eligible for PP recalculation with exact hit counts.
     pub async fn scores_for_pp_recalc(
         &self,
         beatmap_md5: &str,
-    ) -> Result<Vec<(i64, i64, i64, i64, i64, f64, i64)>, CoreError> {
-        let rows = sqlx::query_as(
-            "SELECT id, user_id, mode, mods, max_combo, accuracy, count_miss
+    ) -> Result<Vec<PpRecalcScoreRow>, CoreError> {
+        let rows = sqlx::query_as::<_, PpRecalcScoreRow>(
+            "SELECT id, user_id, mode, mods, max_combo,
+                    count_300, count_100, count_50, count_geki, count_katu, count_miss
              FROM scores
              WHERE beatmap_md5 = ?1 AND status IN (1, 2)
                AND verification_status IN ('simulated_verified', 'cursor_simulated', 'structural_only')

@@ -1175,7 +1175,7 @@ async fn concurrent_recalc_and_submissions_keep_pb_invariants() {
         let db = db.clone();
         handles.push(tokio::spawn(async move {
             let scores = db.scores_for_pp_recalc("conc-md5").await.unwrap();
-            let updates: Vec<(i64, f64)> = scores.iter().map(|s| (s.0, 200.0)).collect();
+            let updates: Vec<(i64, f64)> = scores.iter().map(|s| (s.id, 200.0)).collect();
             db.apply_pp_recalc("conc-md5", &updates).await.unwrap();
         }));
     }

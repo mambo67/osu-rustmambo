@@ -1497,4 +1497,69 @@ async fn e2e_mania_4k_simulated_verified_leaderboard() {
         arr.iter().any(|p| p["username"] == "ManiaQA"),
         "ManiaQA missing from mode=3 leaderboard: {lb}"
     );
+    // Confirm atomic replay write left zero .tmp files behind.
+    let replay_entries: Vec<String> = std::fs::read_dir(env.base_dir.join("data/replays"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+        .collect();
+    assert!(
+        replay_entries.iter().any(|f| f.ends_with(".osr")),
+        "expected saved .osr replay, got {replay_entries:?}"
+    );
+    assert!(
+        replay_entries.iter().all(|f| !f.contains(".tmp.")),
+        "leftover temp replay file found: {replay_entries:?}"
+    );
+}
+
+#[tokio::test]
+async fn submit_score_allows_over_2mb_and_rejects_over_10mb() {
+    let env = spawn_test_server("submit_limits").await;
+    let client = reqwest::Client::new();
+    let boundary = "----limit-test-boundary";
+
+    let build_body = |replay_len: usize| {
+        let mut raw = Vec::with_capacity(replay_len + 256);
+        raw.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"score\"; filename=\"replay.osr\"\r\nContent-Type: application/octet-stream\r\n\r\n"
+            )
+            .as_bytes(),
+        );
+        raw.resize(raw.len() + replay_len, 0u8);
+        raw.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+        raw
+    };
+
+    // 2.5 MiB passes the route body limit (not 413 from Axum's 2 MiB default).
+    let res = client
+        .post(format!(
+            "{}/web/osu-submit-modular-selector.php",
+            env.base_url
+        ))
+        .header(
+            "content-type",
+            format!("multipart/form-data; boundary={boundary}"),
+        )
+        .body(build_body(2_500_000))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 400);
+
+    // >10 MiB replay field is rejected with 413 Payload Too Large.
+    let res = client
+        .post(format!(
+            "{}/web/osu-submit-modular-selector.php",
+            env.base_url
+        ))
+        .header(
+            "content-type",
+            format!("multipart/form-data; boundary={boundary}"),
+        )
+        .body(build_body(10 * 1024 * 1024 + 1024))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 413);
 }

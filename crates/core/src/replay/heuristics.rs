@@ -36,7 +36,7 @@ pub fn evaluate_replay_heuristics(
             })
             .collect();
         if dts.len() >= 60 {
-            dts.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            dts.sort_by(f64::total_cmp);
             let med = dts[dts.len() / 2];
             if med < 2.0 {
                 flags.push(HeuristicFlag {
