@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { changePassword, updateProfile } from "../api";
+import { useI18n } from "../i18n";
 import type { AuthUser } from "../types";
 
 interface Props {
@@ -7,9 +8,17 @@ interface Props {
   initialBio: string;
   initialCountry: string;
   onUpdated: (user: AuthUser) => void;
+  onDeleted?: () => void;
 }
 
-export function AccountSettings({ token, initialBio, initialCountry, onUpdated }: Props) {
+export function AccountSettings({
+  token,
+  initialBio,
+  initialCountry,
+  onUpdated,
+  onDeleted,
+}: Props) {
+  const { t } = useI18n();
   const [bio, setBio] = useState(initialBio);
   const [country, setCountry] = useState(initialCountry);
   const [profileBusy, setProfileBusy] = useState(false);
@@ -22,6 +31,9 @@ export function AccountSettings({ token, initialBio, initialCountry, onUpdated }
   const [passwordBusy, setPasswordBusy] = useState(false);
   const [passwordStatus, setPasswordStatus] = useState("");
   const [passwordError, setPasswordError] = useState("");
+  const [delUser, setDelUser] = useState("");
+  const [delPass, setDelPass] = useState("");
+  const [delMsg, setDelMsg] = useState("");
 
   const bioLength = [...bio].length;
 
@@ -156,6 +168,77 @@ export function AccountSettings({ token, initialBio, initialCountry, onUpdated }
             <span className="msg err" role="alert"> {passwordError}</span>
           )}
         </div>
+      </div>
+      <div className="profile-section">
+        <h4>{t("exportData")}</h4>
+        <button
+          type="button"
+          className="btn"
+          onClick={async () => {
+            setDelMsg("");
+            try {
+              const r = await fetch("/api/users/me/export", {
+                headers: { Authorization: `Bearer ${token}` },
+              });
+              if (!r.ok) {
+                setDelMsg("Export failed.");
+                return;
+              }
+              const b = await r.blob();
+              const url = URL.createObjectURL(b);
+              const a = document.createElement("a");
+              a.href = url;
+              a.download = "account-export.json";
+              a.click();
+              window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+            } catch {
+              setDelMsg("Export failed.");
+            }
+          }}
+        >
+          {t("exportData")}
+        </button>
+        <h4>{t("dangerZone")}</h4>
+        <input
+          aria-label="Confirm username"
+          placeholder="Type your username"
+          value={delUser}
+          onChange={(e) => setDelUser(e.target.value)}
+        />
+        <input
+          aria-label="Delete password"
+          type="password"
+          placeholder="Password"
+          value={delPass}
+          onChange={(e) => setDelPass(e.target.value)}
+        />
+        <button
+          type="button"
+          className="btn"
+          onClick={async () => {
+            try {
+              const r = await fetch("/api/users/me", {
+                method: "DELETE",
+                headers: {
+                  "Content-Type": "application/json",
+                  Authorization: `Bearer ${token}`,
+                },
+                body: JSON.stringify({ password: delPass, confirm_username: delUser }),
+              });
+              if (r.ok) {
+                setDelMsg("Account deleted.");
+                onDeleted?.();
+              } else {
+                setDelMsg("Deletion failed.");
+              }
+            } catch {
+              setDelMsg("Deletion failed.");
+            }
+          }}
+        >
+          {t("deleteAccount")}
+        </button>
+        {delMsg && <span role="status">{delMsg}</span>}
       </div>
     </div>
   );

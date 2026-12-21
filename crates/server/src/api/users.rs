@@ -544,3 +544,115 @@ pub async fn reset_banner(State(state): State<AppState>, headers: HeaderMap) -> 
     )
     .await
 }
+
+pub async fn export_my_data(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let me = match require_auth_user(&state, &headers).await {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    let mut stats = Vec::new();
+    let mut scores = Vec::new();
+    let mut history = Vec::new();
+    for mode in 0..4 {
+        if let Ok(Some(st)) = state.db.get_user_stats(me.id, mode).await {
+            stats.push(serde_json::json!({"mode":mode,"stats":st}));
+        }
+        if let Ok(list) = state
+            .db
+            .get_user_recent_scores_for_ruleset(me.id, mode, false, 200)
+            .await
+        {
+            for s in list {
+                scores.push(serde_json::json!({"mode": mode, "rx": false, "score": s}));
+            }
+        }
+        if let Ok(h) = state.db.get_rank_history(me.id, mode, false).await {
+            if !h.is_empty() {
+                history.push(serde_json::json!({"mode": mode, "rx": false, "points": h}));
+            }
+        }
+    }
+    let rx = state.db.get_user_stats_rx(me.id).await.ok().flatten();
+    if let Ok(rx_scores) = state
+        .db
+        .get_user_recent_scores_for_ruleset(me.id, 0, true, 200)
+        .await
+    {
+        for s in rx_scores {
+            scores.push(serde_json::json!({"mode": 0, "rx": true, "score": s}));
+        }
+    }
+    if let Ok(rx_hist) = state.db.get_rank_history(me.id, 0, true).await {
+        if !rx_hist.is_empty() {
+            history.push(serde_json::json!({"mode": 0, "rx": true, "points": rx_hist}));
+        }
+    }
+    let medals = state.db.list_user_medals(me.id).await.unwrap_or_default();
+    let clan = state.db.get_user_clan(me.id).await.ok().flatten();
+    let friends = state.db.list_friends(me.id).await.unwrap_or_default();
+    let match_scores = state
+        .db
+        .list_user_match_scores(me.id, 200)
+        .await
+        .unwrap_or_default();
+    let body = serde_json::json!({
+        "profile": serialize_private_user(&me),
+        "stats": stats,
+        "rx_stats": rx,
+        "scores": scores,
+        "medals": medals,
+        "clan": clan,
+        "rank_history": history,
+        "friends": friends,
+        "match_scores": match_scores,
+    });
+    let mut res = Json(body).into_response();
+    if let Ok(cd) = HeaderValue::from_str(&format!(
+        "attachment; filename=\"account-export-{}.json\"",
+        me.id
+    )) {
+        res.headers_mut().insert(header::CONTENT_DISPOSITION, cd);
+    }
+    res
+}
+#[derive(Debug, Deserialize)]
+pub struct DeleteAccountRequest {
+    pub password: String,
+    pub confirm_username: String,
+}
+pub async fn delete_my_account(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<DeleteAccountRequest>,
+) -> Response {
+    let me = match require_auth_user(&state, &headers).await {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    if me.id == 1 || is_owner(me.privileges) || me.restricted != 0 {
+        return json_error(StatusCode::FORBIDDEN, "account cannot be deleted");
+    }
+    if req.confirm_username != me.username {
+        return json_error(StatusCode::BAD_REQUEST, "username confirmation mismatch");
+    }
+    if !verify_password_blocking(&state, req.password, me.password_hash.clone()).await {
+        return json_error(StatusCode::FORBIDDEN, "invalid password");
+    }
+    let score_ids = match state.db.delete_user_account(me.id).await {
+        Ok(v) => v,
+        Err(e) => return internal_error("request failed", e),
+    };
+    state.disconnect_user(me.id as i32);
+    state.web_tokens.retain(|_, s| s.user_id != me.id);
+    let base = PathBuf::from(&state.config.data_dir);
+    for p in [
+        base.join("avatars").join(format!("{}.png", me.id)),
+        base.join("banners").join(format!("{}.png", me.id)),
+    ] {
+        let _ = tokio::fs::remove_file(p).await;
+    }
+    for id in score_ids {
+        let _ = tokio::fs::remove_file(base.join("replays").join(format!("{id}.osr"))).await;
+    }
+    Json(serde_json::json!({"ok":true})).into_response()
+}

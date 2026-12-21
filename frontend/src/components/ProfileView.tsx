@@ -37,6 +37,7 @@ interface ProfileViewProps {
   viewerToken?: string;
   viewerId?: number | null;
   onProfileUpdated?: (user: AuthUser) => void;
+  onAccountDeleted?: () => void;
 }
 
 export function ProfileView({
@@ -55,6 +56,7 @@ export function ProfileView({
   viewerToken = "",
   viewerId = null,
   onProfileUpdated,
+  onAccountDeleted,
 }: ProfileViewProps) {
   const activeTab = resolveRulesetTab(mode, rx);
   // Local banner override after upload/reset, keyed to the viewed profile so
@@ -420,6 +422,7 @@ export function ProfileView({
               initialBio={profile.user.bio ?? ""}
               initialCountry={profile.user.country}
               onUpdated={(user) => onProfileUpdated?.(user)}
+              onDeleted={onAccountDeleted}
             />
           )}
         </div>

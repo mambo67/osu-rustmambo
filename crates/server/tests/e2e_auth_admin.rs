@@ -729,8 +729,7 @@ async fn security_headers_present_on_web_and_api() {
             .and_then(|v| v.to_str().ok())
             .unwrap_or_default();
         for needed in [
-            "fonts.googleapis.com",
-            "fonts.gstatic.com",
+            "font-src 'self'",
             "assets.ppy.sh",
             "b.ppy.sh",
             "style-src-elem",
@@ -739,6 +738,8 @@ async fn security_headers_present_on_web_and_api() {
             assert!(csp.contains(needed), "CSP missing {needed}: {csp}");
         }
         assert!(!csp.contains("style-src 'self' 'unsafe-inline'"));
+        assert!(!csp.contains("fonts.googleapis.com"));
+        assert!(!csp.contains("fonts.gstatic.com"));
     }
     let res = client
         .request(
@@ -1533,4 +1534,224 @@ async fn e2e_community_pack_and_anticheat_queue() {
             1
         );
     }
+}
+
+#[tokio::test]
+async fn metrics_export_delete_and_replay_data() {
+    let env = spawn_test_server("metrics_export").await;
+    let client = reqwest::Client::new();
+    // unauthenticated metrics 401 even loopback
+    assert_eq!(
+        client
+            .get(format!("{}/metrics", env.base_url))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
+    let mut tokens = std::collections::HashMap::new();
+    for name in ["OwnerMx", "PlayerMx"] {
+        let r=client.post(format!("{}/api/auth/register",env.base_url)).json(&serde_json::json!({"username":name,"email":format!("{name}@example.com"),"password":"password123","country":"TH"})).send().await.unwrap();
+        assert_eq!(r.status(), 201);
+        let j: Value = r.json().await.unwrap();
+        tokens.insert(name, j["token"].as_str().unwrap_or_default().to_string());
+    }
+    for name in ["OwnerMx", "PlayerMx"] {
+        if tokens[name].is_empty() {
+            let r = client
+                .post(format!("{}/api/auth/login", env.base_url))
+                .json(&serde_json::json!({"username":name,"password":"password123"}))
+                .send()
+                .await
+                .unwrap();
+            let j: Value = r.json().await.unwrap();
+            tokens.insert(name, j["token"].as_str().unwrap_or_default().to_string());
+        }
+    }
+    assert_eq!(
+        client
+            .get(format!("{}/metrics", env.base_url))
+            .bearer_auth(&tokens["PlayerMx"])
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+    let r = client
+        .get(format!("{}/metrics", env.base_url))
+        .bearer_auth(&tokens["OwnerMx"])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    assert!(r.text().await.unwrap().contains("scores_submitted_total"));
+    // export sanitized
+    let r = client
+        .get(format!("{}/api/users/me/export", env.base_url))
+        .bearer_auth(&tokens["PlayerMx"])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    assert!(r
+        .headers()
+        .get("content-disposition")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .contains("account-export-"));
+    let body = r.text().await.unwrap();
+    assert!(!body.contains("password_hash"));
+    assert!(!body.contains("OwnerMx@example.com"));
+    // replay data missing
+    assert_eq!(
+        client
+            .get(format!("{}/api/replays/999999/data", env.base_url))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        404
+    );
+    // delete wrong password, then owner rejected, then player deletes
+    let r = client
+        .delete(format!("{}/api/users/me", env.base_url))
+        .bearer_auth(&tokens["PlayerMx"])
+        .json(&serde_json::json!({"password":"wrongpass1","confirm_username":"PlayerMx"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 403);
+    let r = client
+        .delete(format!("{}/api/users/me", env.base_url))
+        .bearer_auth(&tokens["OwnerMx"])
+        .json(&serde_json::json!({"password":"password123","confirm_username":"OwnerMx"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 403);
+    let r = client
+        .delete(format!("{}/api/users/me", env.base_url))
+        .bearer_auth(&tokens["PlayerMx"])
+        .json(&serde_json::json!({"password":"password123","confirm_username":"PlayerMx"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let pool = sqlx::SqlitePool::connect(&format!(
+        "sqlite://{}",
+        env.base_dir.join("data/test.db").display()
+    ))
+    .await
+    .unwrap();
+    let fk: Vec<(String, i64, String, i64)> = sqlx::query_as("PRAGMA foreign_key_check")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    assert!(fk.is_empty(), "foreign key violations after delete: {fk:?}");
+}
+
+#[tokio::test]
+async fn metrics_token_file_and_restricted_delete_guard() {
+    let unique = format!(
+        "osu_rustmambo_mtok_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let base_dir = std::env::temp_dir().join(unique);
+    let data_dir = base_dir.join("data");
+    std::fs::create_dir_all(data_dir.join("beatmaps")).unwrap();
+    std::fs::create_dir_all(data_dir.join("replays")).unwrap();
+    let token_path = base_dir.join("metrics.token");
+    std::fs::write(&token_path, "secret-metrics-token-qa\n").unwrap();
+
+    let db_path = data_dir.join("test.db");
+    let config = osu_aio_core::ServerConfig {
+        server_name: "osu!RustMambo-QA".to_string(),
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        domain: "localhost".to_string(),
+        database_url: format!("sqlite://{}", db_path.display()),
+        data_dir: data_dir.to_string_lossy().to_string(),
+        registration_enabled: true,
+        auto_owner_first_user: true,
+        metrics_token_file: Some(token_path.to_string_lossy().to_string()),
+        ..Default::default()
+    };
+    let db = osu_aio_core::Database::connect(&config.database_url)
+        .await
+        .unwrap();
+    let state = osu_aio_server::state::AppState::new(config, db.clone());
+    let app = osu_aio_server::build_router(state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await;
+    });
+    let base_url = format!("http://{addr}");
+    let client = reqwest::Client::new();
+
+    // Wrong token -> 401
+    let r = client
+        .get(format!("{base_url}/metrics"))
+        .bearer_auth("wrong-token")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 401);
+
+    // Valid metrics_token_file -> 200 with Prometheus TYPE header
+    let r = client
+        .get(format!("{base_url}/metrics"))
+        .bearer_auth("secret-metrics-token-qa")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let body = r.text().await.unwrap();
+    assert!(body.contains("# TYPE scores_submitted_total counter"));
+    assert!(body.contains("scores_rejected_total"));
+    assert!(body.contains("semaphore_wait_count"));
+
+    // Restricted user cannot self-delete (ban evasion guard)
+    let mut tokens = std::collections::HashMap::new();
+    for name in ["OwnerRd", "RestrictedRd"] {
+        let r = client
+            .post(format!("{base_url}/api/auth/register"))
+            .json(&serde_json::json!({
+                "username": name,
+                "email": format!("{name}@example.com"),
+                "password": "password123"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 201);
+        let j: serde_json::Value = r.json().await.unwrap();
+        tokens.insert(name, j["token"].as_str().unwrap().to_string());
+    }
+    let restricted_user = db.get_user_by_name("RestrictedRd").await.unwrap().unwrap();
+    db.set_user_restricted(restricted_user.id, true)
+        .await
+        .unwrap();
+    let r = client
+        .delete(format!("{base_url}/api/users/me"))
+        .bearer_auth(&tokens["RestrictedRd"])
+        .json(&serde_json::json!({"password":"password123","confirm_username":"RestrictedRd"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 403);
+
+    handle.abort();
+    let _ = std::fs::remove_dir_all(&base_dir);
 }

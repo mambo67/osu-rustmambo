@@ -616,3 +616,267 @@ fn heuristics_flag_and_clean() {
         .iter()
         .any(|f| f.flag_type == "cursor_teleport"));
 }
+
+fn write_temp_mania_osu(tag: &str, objects: &str) -> std::path::PathBuf {
+    let path = std::env::temp_dir().join(format!(
+        "osu_aio_mania_{tag}_{}_{}.osu",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let body = format!(
+        "osu file format v14\n\
+         [General]\nMode: 3\n\
+         [Metadata]\nTitle: Mania Test\nArtist: Test\nCreator: QA\nVersion: 4K\n\
+         [Difficulty]\nHPDrainRate: 5\nCircleSize: 4\nOverallDifficulty: 8\nApproachRate: 5\n\
+         [HitObjects]\n{objects}\n"
+    );
+    std::fs::write(&path, body).unwrap();
+    path
+}
+
+#[test]
+fn mania_4k_simulation_verifies_valid_replay_and_rejects_tampered() {
+    // 4K columns: col 0 (x=64), col 1 (x=192), col 2 (x=320), col 3 (x=448), plus LN in col 0
+    let path = write_temp_mania_osu(
+        "valid",
+        "64,192,1000,1,0,0:0:0:0:\n\
+         192,192,1500,1,0,0:0:0:0:\n\
+         320,192,2000,1,0,0:0:0:0:\n\
+         448,192,2500,1,0,0:0:0:0:\n\
+         64,192,3000,128,0,3500:0:0:0:0:",
+    );
+    let make_replay = |frames: Vec<ReplayFrame>| VerifiedReplay {
+        raw_lzma_bytes: vec![],
+        frame_count: frames.len(),
+        duration_ms: 4000,
+        had_osr_header: true,
+        frames,
+    };
+    let meta = ExpectedReplayMeta {
+        beatmap_md5: "0123456789abcdef0123456789abcdef",
+        username: "ManiaQA",
+        mode: 3,
+        score: 900_000,
+        max_combo: 5,
+        count_300: 2,
+        count_100: 0,
+        count_50: 0,
+        count_geki: 3,
+        count_katu: 0,
+        count_miss: 0,
+        mods: 0,
+        passed: true,
+    };
+
+    // Valid rising edges in cols 0..3 + held LN on col 0
+    let valid_frames = vec![
+        ReplayFrame {
+            time_ms: 900,
+            x: 0.0,
+            y: 0.0,
+            keys: 0,
+        },
+        ReplayFrame {
+            time_ms: 1000,
+            x: 1.0,
+            y: 0.0,
+            keys: 0,
+        },
+        ReplayFrame {
+            time_ms: 1100,
+            x: 0.0,
+            y: 0.0,
+            keys: 0,
+        },
+        ReplayFrame {
+            time_ms: 1500,
+            x: 2.0,
+            y: 0.0,
+            keys: 0,
+        },
+        ReplayFrame {
+            time_ms: 1600,
+            x: 0.0,
+            y: 0.0,
+            keys: 0,
+        },
+        ReplayFrame {
+            time_ms: 2000,
+            x: 4.0,
+            y: 0.0,
+            keys: 0,
+        },
+        ReplayFrame {
+            time_ms: 2100,
+            x: 0.0,
+            y: 0.0,
+            keys: 0,
+        },
+        ReplayFrame {
+            time_ms: 2500,
+            x: 8.0,
+            y: 0.0,
+            keys: 0,
+        },
+        ReplayFrame {
+            time_ms: 2600,
+            x: 0.0,
+            y: 0.0,
+            keys: 0,
+        },
+        ReplayFrame {
+            time_ms: 3000,
+            x: 1.0,
+            y: 0.0,
+            keys: 0,
+        },
+        ReplayFrame {
+            time_ms: 3400,
+            x: 1.0,
+            y: 0.0,
+            keys: 0,
+        },
+        ReplayFrame {
+            time_ms: 3600,
+            x: 0.0,
+            y: 0.0,
+            keys: 0,
+        },
+    ];
+    let sim = simulate_replay_against_beatmap(&make_replay(valid_frames), &path, &meta, 5)
+        .expect("valid 4K replay must pass");
+    assert_eq!(sim.tier, ReplayVerificationTier::SimulatedVerified);
+    assert_eq!(sim.simulated_300, 5);
+    assert_eq!(sim.simulated_miss, 0);
+
+    // Tampered: only presses col 0 once while claiming count_geki=3 + count_300=2
+    let bad_frames = vec![
+        ReplayFrame {
+            time_ms: 900,
+            x: 0.0,
+            y: 0.0,
+            keys: 0,
+        },
+        ReplayFrame {
+            time_ms: 1000,
+            x: 1.0,
+            y: 0.0,
+            keys: 0,
+        },
+        ReplayFrame {
+            time_ms: 1100,
+            x: 0.0,
+            y: 0.0,
+            keys: 0,
+        },
+    ];
+    assert!(matches!(
+        simulate_replay_against_beatmap(&make_replay(bad_frames), &path, &meta, 5),
+        Err(ReplayError::SimulationMismatch(_))
+    ));
+
+    // Mirror mod flips col 0 -> col 3 (bit 8)
+    let mut mirror_meta = meta.clone();
+    mirror_meta.mods = 1 << 30;
+    let mirror_frames = vec![
+        ReplayFrame {
+            time_ms: 900,
+            x: 0.0,
+            y: 0.0,
+            keys: 0,
+        },
+        ReplayFrame {
+            time_ms: 1000,
+            x: 8.0,
+            y: 0.0,
+            keys: 0,
+        },
+        ReplayFrame {
+            time_ms: 1100,
+            x: 0.0,
+            y: 0.0,
+            keys: 0,
+        },
+        ReplayFrame {
+            time_ms: 1500,
+            x: 4.0,
+            y: 0.0,
+            keys: 0,
+        },
+        ReplayFrame {
+            time_ms: 1600,
+            x: 0.0,
+            y: 0.0,
+            keys: 0,
+        },
+        ReplayFrame {
+            time_ms: 2000,
+            x: 2.0,
+            y: 0.0,
+            keys: 0,
+        },
+        ReplayFrame {
+            time_ms: 2100,
+            x: 0.0,
+            y: 0.0,
+            keys: 0,
+        },
+        ReplayFrame {
+            time_ms: 2500,
+            x: 1.0,
+            y: 0.0,
+            keys: 0,
+        },
+        ReplayFrame {
+            time_ms: 2600,
+            x: 0.0,
+            y: 0.0,
+            keys: 0,
+        },
+        ReplayFrame {
+            time_ms: 3000,
+            x: 8.0,
+            y: 0.0,
+            keys: 0,
+        },
+        ReplayFrame {
+            time_ms: 3400,
+            x: 8.0,
+            y: 0.0,
+            keys: 0,
+        },
+        ReplayFrame {
+            time_ms: 3600,
+            x: 0.0,
+            y: 0.0,
+            keys: 0,
+        },
+    ];
+    let mirrored =
+        simulate_replay_against_beatmap(&make_replay(mirror_frames), &path, &mirror_meta, 5)
+            .expect("mirrored 4K replay must pass");
+    assert_eq!(mirrored.tier, ReplayVerificationTier::SimulatedVerified);
+    assert_eq!(mirrored.simulated_300, 5);
+
+    // Relax/Autopilot Mania must NOT be marked SimulatedVerified
+    let mut rx_meta = meta;
+    rx_meta.mods = MOD_RELAX;
+    let rx_res = simulate_replay_against_beatmap(
+        &make_replay(vec![ReplayFrame {
+            time_ms: 1000,
+            x: 1.0,
+            y: 0.0,
+            keys: 0,
+        }]),
+        &path,
+        &rx_meta,
+        5,
+    )
+    .expect("relax mania falls back to structural_only");
+    assert_eq!(rx_res.tier, ReplayVerificationTier::StructuralOnly);
+
+    let _ = std::fs::remove_file(&path);
+}

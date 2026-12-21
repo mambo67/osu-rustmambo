@@ -204,3 +204,5 @@ to build the v0.4.5-compat release. The default is now `modern`. The explicit
 `--base current` retains the historical v0.3.1 mapping and `--base vanilla`
 selects the pre-RX base. The builder checks the full migration ledger before
 export. Building a new executable does not add its digest to the trust list.
+
+Beatmap mirrors: `beatmap_mirrors` (ordered https bases), optional `beatmap_download_mirror`, and `metrics_token_file` for `/metrics` bearer token file.

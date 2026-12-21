@@ -37,6 +37,30 @@ pub struct ServerConfig {
     /// (0 disables the PP trigger; new #1s are always posted).
     #[serde(default)]
     pub score_webhook_min_pp: f64,
+    #[serde(default = "default_beatmap_mirrors")]
+    pub beatmap_mirrors: Vec<String>,
+    #[serde(default)]
+    pub beatmap_download_mirror: Option<String>,
+    #[serde(default)]
+    pub metrics_token_file: Option<String>,
+}
+pub fn default_beatmap_mirrors() -> Vec<String> {
+    vec!["https://catboy.best".into(), "https://osu.direct".into()]
+}
+pub fn validate_mirror_url(url: &str) -> Option<String> {
+    let u = url.trim().trim_end_matches('/');
+    if !u.starts_with("https://") || u.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return None;
+    }
+    let rest = &u[8..];
+    if rest.is_empty() || rest.contains('@') || rest.contains('?') || rest.contains('#') {
+        return None;
+    }
+    let host = rest.split('/').next().unwrap_or("");
+    if host.is_empty() || !host.contains('.') {
+        return None;
+    }
+    Some(u.to_string())
 }
 
 /// SSRF guard: only Discord webhook URLs are accepted for the score feed.
@@ -70,6 +94,9 @@ impl Default for ServerConfig {
             bot_name: "BanchoBot".to_string(),
             score_webhook_url_file: None,
             score_webhook_min_pp: 0.0,
+            beatmap_mirrors: default_beatmap_mirrors(),
+            beatmap_download_mirror: None,
+            metrics_token_file: None,
         }
     }
 }
@@ -109,6 +136,34 @@ impl ServerConfig {
         Ok(config)
     }
 
+    pub fn valid_mirrors(&self) -> Vec<String> {
+        let v: Vec<_> = self
+            .beatmap_mirrors
+            .iter()
+            .filter_map(|m| validate_mirror_url(m))
+            .collect();
+        if v.is_empty() {
+            default_beatmap_mirrors()
+        } else {
+            v
+        }
+    }
+    pub fn download_mirror(&self) -> String {
+        self.beatmap_download_mirror
+            .as_deref()
+            .and_then(validate_mirror_url)
+            .unwrap_or_else(|| self.valid_mirrors()[0].clone())
+    }
+    pub fn metrics_token(&self) -> Option<String> {
+        let p = self.metrics_token_file.as_ref()?;
+        let t = std::fs::read_to_string(p).ok()?;
+        let t = t.trim().to_string();
+        if t.is_empty() {
+            None
+        } else {
+            Some(t)
+        }
+    }
     /// Returns the `ip:port` bind address string.
     pub fn bind_addr(&self) -> String {
         format!("{}:{}", self.host, self.port)
@@ -136,6 +191,23 @@ mod tests {
         assert!(is_valid_discord_webhook_url(
             "https://discordapp.com/api/webhooks/123/abc"
         ));
+        assert_eq!(
+            validate_mirror_url("https://catboy.best/").as_deref(),
+            Some("https://catboy.best")
+        );
+        for bad in [
+            "http://x.example",
+            "https://user@x.example",
+            "https://x.example/?q=1",
+            "https://",
+            "https://nodot",
+        ] {
+            assert!(validate_mirror_url(bad).is_none(), "{bad}");
+        }
+        assert_eq!(
+            ServerConfig::default().download_mirror(),
+            "https://catboy.best"
+        );
         for bad in [
             "http://discord.com/api/webhooks/123/abc",
             "https://discord.com.evil.example/api/webhooks/123/abc",

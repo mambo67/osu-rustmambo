@@ -8,6 +8,8 @@ import {
   formatUtcTimestamp,
 } from "../utils";
 import { CountryChip, GradeBadge, VerificationBadge } from "./Badges";
+import { ReplayViewerModal } from "./ReplayViewerModal";
+import { useI18n } from "../i18n";
 
 interface Props {
   scoreId: number;
@@ -24,8 +26,10 @@ const HIT_ROWS = [
 ] as const;
 
 export function ScoreDetailModal({ scoreId, onClose, onOpenMap, onOpenPlayer }: Props) {
+  const { t } = useI18n();
   const [detail, setDetail] = useState<ScoreDetail | null>(null);
   const [error, setError] = useState("");
+  const [watching, setWatching] = useState(false);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -172,10 +176,16 @@ export function ScoreDetailModal({ scoreId, onClose, onOpenMap, onOpenPlayer }: 
                   Download .osr
                 </a>
               )}
+              {detail.has_replay && (
+                <button type="button" className="btn" onClick={() => setWatching(true)}>
+                  {t("watchReplay")}
+                </button>
+              )}
             </div>
           </>
         )}
       </div>
+      {watching && <ReplayViewerModal scoreId={scoreId} onClose={() => setWatching(false)} />}
     </div>
   );
 }

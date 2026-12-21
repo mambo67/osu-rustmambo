@@ -355,6 +355,9 @@ pub async fn submit_score(
 
     if !state.allow_score_submit(user.id) {
         warn!(username = %user.username, "score submission rate limit exceeded");
+        state
+            .scores_rejected_total
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         return (StatusCode::TOO_MANY_REQUESTS, "error: no").into_response();
     }
 
@@ -387,6 +390,9 @@ pub async fn submit_score(
         passed,
     ) {
         warn!(username = %user.username, reason, "rejected invalid score submission");
+        state
+            .scores_rejected_total
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         return (StatusCode::BAD_REQUEST, "error: no").into_response();
     }
 
@@ -397,6 +403,9 @@ pub async fn submit_score(
         .unwrap_or(false)
     {
         warn!(username = %user.username, "rejected duplicate score submission");
+        state
+            .scores_rejected_total
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         return (StatusCode::OK, "error: no").into_response();
     }
 
@@ -506,7 +515,7 @@ pub async fn submit_score(
                 expected_meta.count_miss,
             );
             let (m_mods, m_passed) = (expected_meta.mods, expected_meta.passed);
-            let _cpu = state.cpu_semaphore.clone().acquire_owned().await.ok();
+            let _cpu = state.acquire_cpu_permit().await;
             let verify_result = tokio::task::spawn_blocking(move || {
                 let meta = ExpectedReplayMeta {
                     beatmap_md5: &meta_md5,
@@ -531,6 +540,9 @@ pub async fn submit_score(
                 Ok(v) => Some(v),
                 Err(e) => {
                     warn!(username = %user.username, "rejected invalid replay payload: {e}");
+                    state
+                        .scores_rejected_total
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     return (StatusCode::BAD_REQUEST, "error: no").into_response();
                 }
             }
@@ -538,6 +550,9 @@ pub async fn submit_score(
         None => {
             if passed && leaderboard_ranked && !is_std_rx {
                 warn!(username = %user.username, "rejected ranked score without replay payload");
+                state
+                    .scores_rejected_total
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 return (StatusCode::BAD_REQUEST, "error: no").into_response();
             }
             if is_std_rx {
@@ -558,8 +573,12 @@ pub async fn submit_score(
     let mut object_time_span_ms = None;
     let pp = if let Some(ref path) = osu_path {
         let pp_path = path.clone();
+        state
+            .pp_calc_count
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let pp_start = std::time::Instant::now();
         let pp_result = {
-            let _cpu = state.cpu_semaphore.clone().acquire_owned().await.ok();
+            let _cpu = state.acquire_cpu_permit().await;
             tokio::task::spawn_blocking(move || {
                 calculate_pp_from_file(
                     &pp_path,
@@ -572,6 +591,10 @@ pub async fn submit_score(
             .await
             .unwrap_or_else(|e| Err(osu_aio_core::CoreError::Pp(e.to_string())))
         };
+        state.pp_calc_duration_ms_sum.fetch_add(
+            pp_start.elapsed().as_millis() as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
         match pp_result {
             Ok(summary) => {
                 if summary.max_combo > 0 && max_combo > summary.max_combo as i64 + 5 {
@@ -618,7 +641,7 @@ pub async fn submit_score(
                         );
                         let (m_mods, m_passed) = (expected_meta.mods, expected_meta.passed);
                         let summary_combo = summary.max_combo;
-                        let _cpu = state.cpu_semaphore.clone().acquire_owned().await.ok();
+                        let _cpu = state.acquire_cpu_permit().await;
                         tokio::task::spawn_blocking(move || {
                             let meta = ExpectedReplayMeta {
                                 beatmap_md5: &meta_md5,
@@ -657,6 +680,9 @@ pub async fn submit_score(
                                 username = %user.username,
                                 "rejected score failing .osu replay simulation: {e}"
                             );
+                            state
+                                .scores_rejected_total
+                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                             return (StatusCode::BAD_REQUEST, "error: no").into_response();
                         }
                     }
@@ -736,10 +762,28 @@ pub async fn submit_score(
         Ok(o) => o,
         Err(e) => {
             warn!("failed to save submitted score: {e}");
+            state
+                .scores_rejected_total
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return (StatusCode::INTERNAL_SERVER_ERROR, "error: no").into_response();
         }
     };
 
+    state
+        .scores_submitted_total
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if passed && user.restricted == 0 {
+        let _ = state.live_score_tx.send(crate::state::LiveScoreEvent {
+            score_id: outcome.score_id,
+            user_id: user.id,
+            username: user.username.clone(),
+            beatmap_md5: beatmap_md5.clone(),
+            score,
+            pp,
+            grade: grade.clone(),
+            mode,
+        });
+    }
     // Anti-cheat heuristics: flag-only, never affects the score.
     {
         let mut all_flags = heuristic_flags;
@@ -1083,8 +1127,8 @@ fn compute_accuracy(
 }
 
 /// `/d/{set_id}` — redirects beatmap download requests to a public osu! mirror.
-pub async fn beatmap_download(Path(set_id): Path<i64>) -> Response {
-    let target = format!("https://catboy.best/d/{set_id}");
+pub async fn beatmap_download(State(state): State<AppState>, Path(set_id): Path<i64>) -> Response {
+    let target = format!("{}/d/{set_id}", state.config.download_mirror());
     Redirect::temporary(&target).into_response()
 }
 
