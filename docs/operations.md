@@ -113,12 +113,72 @@ exercises older behavior and does not authorize a rollback.
 python3 -B scripts/test-rollback-preflight.py --candidate "$candidate" --fallback "$stable_compat" --modern "$modern_compat"
 ```
 
+#### Post-deployment recovery for v0.4.9
+
+Use Linux, Python 3.11+, GNU patch and readelf. Supply offline executable
+copies and the original site plan. These tests create disposable databases
+and private loopback servers. The plan drill also needs Linux pidfds.
+
+```bash
+python3 -B scripts/test-rx-rollback.py --post-deploy "$live_049" "$previous_048" "$modern_compat"
+python3 -B scripts/test-deploy-recovery.py "$base_plan" "$live_049" "$previous_048" "$modern_compat"
+```
+
+The live and previous pins cover locally compiled Linux binaries at
+`1ae1eaa` and `385abe6`. Locked release builds from the corresponding tags
+matched both files except for the ELF build ID and the recorded modification
+and creation times of the six embedded frontend assets. Compare those fields
+against the source file metadata when reviewing provenance. The runtime gate
+always checks the full file SHA256. GitHub release archives have separate
+build identities and are outside these two pins.
+
+For the modern post-deployment artifact, use the pinned v0.4.5 source and
+all ten migrations. Build on the reviewed host toolchain with the same
+profile as the historical matrix. The builder sets `SOURCE_DATE_EPOCH`
+from the base commit for deterministic embedded asset timestamps. Keep the
+original compatibility binary for the historical matrix.
+
+```bash
+CARGO_BUILD_JOBS=1 CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 \
+  scripts/build-rx-fallback.sh "$modern_compat" --base modern
+```
+
+The post-deploy matrix exercises both downgrade paths, two re-upgrades per path,
+session revocation and expiry, restrictions, audit history, Vanilla/RX stats,
+replay downloads, restore and undo. It holds an SSE client open through
+SIGTERM on v0.4.9. Disconnect SSE clients before stopping v0.4.8 since that
+version predates the shutdown fix. The v0.4.5 compatibility build supports
+replay download but lacks the newer viewer and SSE.
+
+The deployment drill verifies the base helper SHA256 before applying
+`deploy/v0.4.9-recovery.patch` to a private copy. It tests standalone mode,
+a failed health check, a denied restore after a failed switch, a wrong commit, a modified binary and both explicit
+rollback routes. A failed forward switch restores the staged v0.4.9 binary.
+If policy blocks recovery, the service remains stopped for manual recovery.
+An intentional rollback selects `rollback/stable-385abe6` or
+`rollback/modern-compat`. The patch and the matching preflight files must be
+reviewed together before any installation. The plan requires a running
+v0.4.9 instance and the pinned hashes. It is specific to this release.
+After a successful switch, review a new plan for the new live identity.
+The drill does not exercise systemd or install any files on a live server.
+
+#### Off-site recovery
+
+Treat snapshots on the server filesystem as local recovery only. To verify an
+independent copy, check the remote storage job and its last successful upload,
+then restore from the remote destination in an isolated directory. Compare
+the snapshot and associated extras manifests, run SQLite integrity, foreign key
+and migration checks, and verify replay/media reads before recording the
+restore time and recovery point. Use encrypted storage with a separately
+retained recovery key and independent retention. A provider-managed backup
+needs confirmation from the provider even when no local scheduler is present.
+
 #### Release rollback matrix (sandbox only)
 
 Run Python 3.11+ and GNU `readelf` in the development checkout. Use the original
 Vanilla, v0.3.1 and v0.4.5 builds for the three starting schemas. All compatibility
-builds must embed all ten migrations. The candidate must match the workspace
-version and reviewed source commit in the harness. The local Linux QA builds
+builds must embed all ten migrations. The historical candidate is pinned to
+v0.4.6 at `f6957db` independently of the current workspace version. The local Linux QA builds
 use locked dependencies and the release profile with
 `CARGO_PROFILE_RELEASE_LTO=false` and `CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16`. The harness checks each SHA256 against the reviewed
 Release artifacts in `scripts/test-rx-rollback.py` before running any probe.

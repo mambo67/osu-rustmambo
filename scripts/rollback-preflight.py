@@ -27,6 +27,9 @@ class Target(NamedTuple):
 # Reviewed release artifacts, not a mapping from self-reported versions.
 # Review the digest and observed behavior together for every new build.
 TARGETS = {
+    "7393d5f7e759f3b4248fde2da37014611a3072b0a1fac7857d52686e49ca3d6e": Target("v0.4.5-compat", True, True),
+    "eac7199e8ace6ba8dfd66d9e97e29a2c9e2659b72f09915af8b5253b3102747e": Target("v0.4.9", True, True),
+    "e84a2283f589af4d7c0c4044df0c4da1dc7c3e4cc4dc49c5bed84fb652071c62": Target("v0.4.8", True, True),
     "346655fb3bfcc59cf96bfe5cf82d920bcfdee6d827c5a081a4ba2e75df886be5": Target("v0.4.5-compat", True, True),
     "2bfbe7e41d01edcbc63682c8bf4984a5b938b1a7e10c9bdfd666e92d85551e49": Target("v0.4.6-post-refactor", True, True),
     "0ced8c640f701e7212ab173bce5bbf5124f071f1ae8f258323a054cc697772c1": Target("v0.3.1-compat", False, False),
