@@ -23,7 +23,55 @@ pub struct PpBreakdown {
     pub pp_95: f64,
 }
 
-/// Calculates star rating and PP from a local `.osu` beatmap file using `rosu-pp`.
+/// Explicit hit counts passed to `rosu-pp` for classic osu!stable PP calculation.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PpHitResults {
+    pub n300: u32,
+    pub n100: u32,
+    pub n50: u32,
+    pub n_geki: u32,
+    pub n_katu: u32,
+    pub misses: u32,
+}
+
+/// Calculates star rating and classic osu!stable PP from a local `.osu` beatmap file
+/// using exact hit counts (`rosu-pp` with `.lazer(false)`).
+pub fn calculate_pp_from_file_with_hits(
+    beatmap_path: impl AsRef<Path>,
+    mods: u32,
+    combo: u32,
+    hits: PpHitResults,
+) -> Result<PpSummary, CoreError> {
+    let map = Beatmap::from_path(beatmap_path).map_err(|e| CoreError::Pp(e.to_string()))?;
+    map.check_suspicion()
+        .map_err(|s| CoreError::Pp(format!("suspicious beatmap: {s:?}")))?;
+
+    let hit_object_count = map.hit_objects.len();
+    let diff_attrs = Difficulty::new().lazer(false).mods(mods).calculate(&map);
+    let stars = diff_attrs.stars();
+    let max_combo = diff_attrs.max_combo();
+
+    let perf_attrs = Performance::new(diff_attrs)
+        .lazer(false)
+        .mods(mods)
+        .combo(combo)
+        .n300(hits.n300)
+        .n100(hits.n100)
+        .n50(hits.n50)
+        .n_geki(hits.n_geki)
+        .n_katu(hits.n_katu)
+        .misses(hits.misses)
+        .calculate();
+
+    Ok(PpSummary {
+        stars,
+        pp: perf_attrs.pp(),
+        max_combo,
+        hit_object_count,
+    })
+}
+
+/// Calculates star rating and classic osu!stable PP from a local `.osu` beatmap file using `rosu-pp`.
 pub fn calculate_pp_from_file(
     beatmap_path: impl AsRef<Path>,
     mods: u32,
@@ -36,11 +84,12 @@ pub fn calculate_pp_from_file(
         .map_err(|s| CoreError::Pp(format!("suspicious beatmap: {s:?}")))?;
 
     let hit_object_count = map.hit_objects.len();
-    let diff_attrs = Difficulty::new().mods(mods).calculate(&map);
+    let diff_attrs = Difficulty::new().lazer(false).mods(mods).calculate(&map);
     let stars = diff_attrs.stars();
     let max_combo = diff_attrs.max_combo();
 
     let perf_attrs = Performance::new(diff_attrs)
+        .lazer(false)
         .mods(mods)
         .combo(combo)
         .accuracy(accuracy)
@@ -55,7 +104,7 @@ pub fn calculate_pp_from_file(
     })
 }
 
-/// Calculates Star Rating and FC PP values for 100%, 99%, 98%, and 95% accuracy.
+/// Calculates Star Rating and FC PP values for 100%, 99%, 98%, and 95% accuracy (classic osu!stable).
 pub fn calculate_pp_breakdown(
     beatmap_path: impl AsRef<Path>,
     mods: u32,
@@ -64,19 +113,36 @@ pub fn calculate_pp_breakdown(
     map.check_suspicion()
         .map_err(|s| CoreError::Pp(format!("suspicious beatmap: {s:?}")))?;
 
-    let diff_attrs = Difficulty::new().mods(mods).calculate(&map);
+    let diff_attrs = Difficulty::new().lazer(false).mods(mods).calculate(&map);
     let stars = diff_attrs.stars();
 
     let p100 = Performance::new(diff_attrs)
+        .lazer(false)
         .mods(mods)
         .accuracy(100.0)
         .calculate();
     let pp_100 = p100.pp();
-    let p99 = p100.performance().mods(mods).accuracy(99.0).calculate();
+    let p99 = p100
+        .performance()
+        .lazer(false)
+        .mods(mods)
+        .accuracy(99.0)
+        .calculate();
     let pp_99 = p99.pp();
-    let p98 = p99.performance().mods(mods).accuracy(98.0).calculate();
+    let p98 = p99
+        .performance()
+        .lazer(false)
+        .mods(mods)
+        .accuracy(98.0)
+        .calculate();
     let pp_98 = p98.pp();
-    let pp_95 = p98.performance().mods(mods).accuracy(95.0).calculate().pp();
+    let pp_95 = p98
+        .performance()
+        .lazer(false)
+        .mods(mods)
+        .accuracy(95.0)
+        .calculate()
+        .pp();
 
     Ok(PpBreakdown {
         stars,
@@ -181,5 +247,59 @@ mod tests {
         assert_eq!(format_mods(16384 | 32), "+PF");
         assert_eq!(format_mods(parse_mods_str("+HDPF")), "+HDPF");
         assert_eq!(format_mods(parse_mods_str("HRRX")), "+HRRX");
+    }
+
+    #[test]
+    fn classic_pp_with_hits_distinguishes_ss_from_choke() {
+        let path = std::env::temp_dir().join(format!(
+            "osu_aio_pp_hits_{}_{}.osu",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let body = "osu file format v14\n\
+            [General]\nMode: 0\n\
+            [Metadata]\nTitle: PP Test\nArtist: QA\nCreator: QA\nVersion: Normal\n\
+            [Difficulty]\nHPDrainRate: 5\nCircleSize: 4\nOverallDifficulty: 8\nApproachRate: 9\n\
+            [HitObjects]\n\
+            64,192,1000,1,0,0:0:0:0:\n\
+            448,192,1250,1,0,0:0:0:0:\n\
+            64,192,1500,1,0,0:0:0:0:\n\
+            448,192,1750,1,0,0:0:0:0:\n";
+        std::fs::write(&path, body).unwrap();
+
+        let ss = calculate_pp_from_file_with_hits(
+            &path,
+            0,
+            4,
+            PpHitResults {
+                n300: 4,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let choke = calculate_pp_from_file_with_hits(
+            &path,
+            0,
+            2,
+            PpHitResults {
+                n300: 2,
+                n100: 1,
+                misses: 1,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let _ = std::fs::remove_file(&path);
+        assert!(ss.pp > 0.0);
+        assert!(
+            ss.pp > choke.pp,
+            "expected SS ({}) > choke ({})",
+            ss.pp,
+            choke.pp
+        );
     }
 }

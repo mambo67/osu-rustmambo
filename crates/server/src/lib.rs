@@ -186,7 +186,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/osu-osz2-getscores.php", get(web_osu::get_scores))
         .route(
             "/osu-submit-modular-selector.php",
-            post(web_osu::submit_score),
+            post(web_osu::submit_score)
+                .layer(axum::extract::DefaultBodyLimit::max(11 * 1024 * 1024)),
         )
         .route("/osu-getreplay.php", get(web_osu::get_replay))
         .route("/osu-search.php", get(web_osu::osu_direct_search))
