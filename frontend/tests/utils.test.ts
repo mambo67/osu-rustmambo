@@ -28,10 +28,12 @@ test("leaderboard displays -- accuracy and Unranked for users with zero eligible
   assert.equal(formatEligibleAccuracy(100, 23144, 3.57), "100.00%");
 });
 
-test("mode tabs clearly mark non-standard modes as Beta/Experimental", () => {
-  const std = MODES.find((m) => m.id === 0);
-  assert.equal(std?.experimental, false);
-  for (const modeId of [1, 2, 3]) {
+test("mode tabs clearly mark non-simulated modes as Beta", () => {
+  for (const modeId of [0, 3]) {
+    const m = MODES.find((item) => item.id === modeId);
+    assert.equal(m?.experimental, false);
+  }
+  for (const modeId of [1, 2]) {
     const m = MODES.find((item) => item.id === modeId);
     assert.equal(m?.experimental, true);
   }

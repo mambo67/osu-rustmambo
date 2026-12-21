@@ -26,8 +26,8 @@ export const MODES: ModeMeta[] = [
     id: 3,
     label: "osu!mania",
     shortLabel: "Mania",
-    experimental: true,
-    statusTag: "Experimental",
+    experimental: false,
+    statusTag: "Verified",
   },
 ];
 
@@ -78,9 +78,9 @@ export const RULESET_TABS: RulesetTab[] = [
     rx: false,
     label: "osu!mania",
     shortLabel: "Mania",
-    experimental: true,
+    experimental: false,
     isRelax: false,
-    statusTag: "Experimental",
+    statusTag: "Verified",
   },
 ];
 
@@ -239,7 +239,7 @@ export function getVerificationMeta(status: VerificationStatus): VerificationMet
         label: "structural_only",
         tone: "structural",
         title:
-          "LZMA / .osr structure verified only (no frame simulation for this mode/beatmap). Beta: Taiko/Catch/Mania structural_only plays are unranked and do not count toward leaderboards; osu!standard requires simulated_verified.",
+          "LZMA / .osr structure verified only (no frame simulation for this mode/beatmap). Beta: Taiko/Catch structural_only plays are unranked and do not count toward leaderboards; osu!standard and osu!mania require simulated_verified.",
       };
     default:
       return {

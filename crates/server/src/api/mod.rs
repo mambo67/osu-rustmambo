@@ -59,7 +59,7 @@ fn internal_error(context: &str, err: impl std::fmt::Display) -> Response {
 }
 
 async fn hash_password_blocking(state: &AppState, plaintext: String) -> Result<String, String> {
-    let _cpu = state.cpu_semaphore.clone().acquire_owned().await.ok();
+    let _cpu = state.acquire_cpu_permit().await;
     tokio::task::spawn_blocking(move || hash_plaintext_password(&plaintext))
         .await
         .map_err(|e| e.to_string())?
@@ -71,7 +71,7 @@ async fn verify_password_blocking(
     plaintext: String,
     stored_hash: String,
 ) -> bool {
-    let _cpu = state.cpu_semaphore.clone().acquire_owned().await.ok();
+    let _cpu = state.acquire_cpu_permit().await;
     tokio::task::spawn_blocking(move || verify_plaintext_password(&plaintext, &stored_hash))
         .await
         .unwrap_or(false)

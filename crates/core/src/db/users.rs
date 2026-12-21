@@ -440,4 +440,26 @@ impl Database {
             }
         }
     }
+
+    pub async fn delete_user_account(&self, user_id: i64) -> Result<Vec<i64>, CoreError> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let score_ids: Vec<i64> = sqlx::query_scalar("SELECT id FROM scores WHERE user_id=?1")
+            .bind(user_id)
+            .fetch_all(&mut *tx)
+            .await?;
+        for q in [
+            "DELETE FROM password_reset_tokens WHERE user_id=?1 OR created_by=?1",
+            "DELETE FROM score_flags WHERE user_id=?1",
+            "UPDATE score_flags SET reviewed_by=NULL WHERE reviewed_by=?1",
+            "DELETE FROM beatmap_rank_requests WHERE requested_by=?1",
+            "UPDATE beatmap_rank_requests SET reviewed_by=NULL WHERE reviewed_by=?1",
+            "DELETE FROM invite_codes WHERE created_by=?1 AND uses=0",
+            "UPDATE invite_codes SET created_by=1 WHERE created_by=?1",
+            "DELETE FROM users WHERE id=?1",
+        ] {
+            sqlx::query(q).bind(user_id).execute(&mut *tx).await?;
+        }
+        tx.commit().await?;
+        Ok(score_ids)
+    }
 }

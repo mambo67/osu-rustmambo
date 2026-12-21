@@ -151,3 +151,5 @@ This project is built with the following open-source libraries, tools, and proto
 ## License
 
 Licensed under the [MIT License](LICENSE).
+
+Mania (mode 3) replays are simulated (column key bitmask) and can be SimulatedVerified/ranked; Taiko/Catch remain StructuralOnly beta/unranked. Live score feed: GET /api/scores/stream (SSE). Metrics: GET /metrics (staff or metrics_token_file). Replay viewer data: GET /api/replays/{id}/data.

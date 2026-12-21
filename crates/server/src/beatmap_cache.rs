@@ -133,11 +133,13 @@ fn set_negative_key(set_id: i64) -> String {
     format!("set:{set_id}")
 }
 
-fn osu_file_urls(beatmap_id: i64) -> [String; 2] {
-    [
-        format!("https://catboy.best/osu/{beatmap_id}"),
-        format!("https://osu.ppy.sh/osu/{beatmap_id}"),
-    ]
+fn osu_file_urls(mirrors: &[String], beatmap_id: i64) -> Vec<String> {
+    let mut v: Vec<String> = mirrors
+        .iter()
+        .map(|m| format!("{m}/osu/{beatmap_id}"))
+        .collect();
+    v.push(format!("https://osu.ppy.sh/osu/{beatmap_id}"));
+    v
 }
 
 async fn read_bounded_bytes(mut resp: reqwest::Response, max_bytes: usize) -> Option<Vec<u8>> {
@@ -292,10 +294,12 @@ pub async fn ensure_beatmap(
         }
     }
 
-    let urls = [
-        format!("https://catboy.best/api/v2/md5/{md5}"),
-        format!("https://osu.direct/api/v2/md5/{md5}"),
-    ];
+    let urls: Vec<String> = state
+        .config
+        .valid_mirrors()
+        .iter()
+        .map(|m| format!("{m}/api/v2/md5/{md5}"))
+        .collect();
     fetch_and_store_beatmap_by_md5_inner(state, &md5, &urls, false).await
 }
 
@@ -307,10 +311,12 @@ pub async fn ensure_beatmap_by_id(
     state: &AppState,
     beatmap_id: i64,
 ) -> Option<(BeatmapRecord, Option<PathBuf>)> {
-    let urls = [
-        format!("https://catboy.best/api/v2/b/{beatmap_id}"),
-        format!("https://osu.direct/api/v2/b/{beatmap_id}"),
-    ];
+    let urls: Vec<String> = state
+        .config
+        .valid_mirrors()
+        .iter()
+        .map(|m| format!("{m}/api/v2/b/{beatmap_id}"))
+        .collect();
     ensure_beatmap_by_id_inner(state, beatmap_id, &urls).await
 }
 
@@ -384,10 +390,12 @@ pub async fn fetch_and_store_beatmap_by_md5(
     md5: &str,
 ) -> Option<(BeatmapRecord, Option<PathBuf>)> {
     let md5 = md5.trim().to_ascii_lowercase();
-    let urls = [
-        format!("https://catboy.best/api/v2/md5/{md5}"),
-        format!("https://osu.direct/api/v2/md5/{md5}"),
-    ];
+    let urls: Vec<String> = state
+        .config
+        .valid_mirrors()
+        .iter()
+        .map(|m| format!("{m}/api/v2/md5/{md5}"))
+        .collect();
     fetch_and_store_beatmap_by_md5_inner(state, &md5, &urls, true).await
 }
 
@@ -437,7 +445,7 @@ async fn fetch_and_store_beatmap_by_md5_inner(
     let osu_path = fetch_and_cache_osu_file_from_urls(
         state,
         record.id,
-        &osu_file_urls(record.id),
+        &osu_file_urls(&state.config.valid_mirrors(), record.id),
         bypass_negative_cache,
         Some(&record.md5),
     )
@@ -482,17 +490,15 @@ pub async fn search_beatmapsets(
         params.push(("mode", mode.to_string()));
     }
 
-    for base in [
-        "https://catboy.best/api/v2/search",
-        "https://osu.direct/api/v2/search",
-    ] {
-        let Ok(resp) = state.http.get(base).query(&params).send().await else {
+    for mirror in state.config.valid_mirrors() {
+        let base = format!("{mirror}/api/v2/search");
+        let Ok(resp) = state.http.get(&base).query(&params).send().await else {
             continue;
         };
         if !resp.status().is_success() {
             continue;
         }
-        if let Some(sets) = fetch_json_bounded::<Vec<DirectBeatmapSet>>(resp, base).await {
+        if let Some(sets) = fetch_json_bounded::<Vec<DirectBeatmapSet>>(resp, &base).await {
             return Ok(sets);
         }
     }
@@ -510,17 +516,13 @@ pub async fn fetch_beatmapset_for_direct(
     beatmap_id: Option<i64>,
     md5: Option<&str>,
 ) -> Option<DirectBeatmapSet> {
-    fetch_beatmapset_for_direct_from_bases(
-        state,
-        set_id,
-        beatmap_id,
-        md5,
-        &[
-            "https://catboy.best/api/v2/s",
-            "https://osu.direct/api/v2/s",
-        ],
-    )
-    .await
+    let bases: Vec<String> = state
+        .config
+        .valid_mirrors()
+        .iter()
+        .map(|m| format!("{m}/api/v2/s"))
+        .collect();
+    fetch_beatmapset_for_direct_from_bases(state, set_id, beatmap_id, md5, &bases).await
 }
 
 async fn fetch_beatmapset_for_direct_from_bases(
@@ -528,7 +530,7 @@ async fn fetch_beatmapset_for_direct_from_bases(
     set_id: Option<i64>,
     beatmap_id: Option<i64>,
     md5: Option<&str>,
-    set_bases: &[&str],
+    set_bases: &[String],
 ) -> Option<DirectBeatmapSet> {
     if let Some(sid) = set_id.filter(|&id| id > 0) {
         if let MirrorOutcome::Found(set) = fetch_direct_set_from_bases(state, sid, set_bases).await
@@ -560,7 +562,7 @@ async fn fetch_beatmapset_for_direct_from_bases(
 async fn fetch_direct_set_from_bases(
     state: &AppState,
     set_id: i64,
-    bases: &[&str],
+    bases: &[String],
 ) -> MirrorOutcome<DirectBeatmapSet> {
     let set_key = set_negative_key(set_id);
     if state.negative_cache_get(&set_key).is_some() {
@@ -690,7 +692,7 @@ async fn fetch_and_cache_osu_file(
     fetch_and_cache_osu_file_from_urls(
         state,
         beatmap_id,
-        &osu_file_urls(beatmap_id),
+        &osu_file_urls(&state.config.valid_mirrors(), beatmap_id),
         false,
         expected_md5,
     )
@@ -1264,7 +1266,7 @@ mod tests {
             format!("{}/m1/s", mock.base_url),
             format!("{}/m2/s", mock.base_url),
         ];
-        let base_refs: Vec<&str> = bases.iter().map(String::as_str).collect();
+        let base_refs = bases.clone();
 
         assert!(
             fetch_beatmapset_for_direct_from_bases(&state, Some(555), None, None, &base_refs)

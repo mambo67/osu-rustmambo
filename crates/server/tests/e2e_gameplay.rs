@@ -1357,3 +1357,144 @@ async fn bancho_stats_switch_between_vanilla_and_rx() {
     assert_eq!((pc_rx2, rank_rx2), (2, 1));
     assert!(pp_rx2 > 0);
 }
+
+#[tokio::test]
+async fn e2e_mania_4k_simulated_verified_leaderboard() {
+    let env = spawn_test_server("mania_4k_sim").await;
+    let client = reqwest::Client::new();
+
+    // Register player
+    let reg = client
+        .post(format!("{}/api/auth/register", env.base_url))
+        .json(&serde_json::json!({
+            "username": "ManiaQA",
+            "email": "maniaqa@example.com",
+            "password": "password123"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reg.status(), 201);
+    let pass_md5 = md5_hex(b"password123");
+
+    // Seed a ranked 4K osu!mania beatmap
+    let osu_content = "osu file format v14\n\
+        [General]\nMode: 3\n\
+        [Metadata]\nTitle: Mania E2E\nArtist: QA\nCreator: QA\nVersion: 4K\n\
+        [Difficulty]\nHPDrainRate: 5\nCircleSize: 4\nOverallDifficulty: 8\nApproachRate: 5\n\
+        [HitObjects]\n\
+        64,192,1000,1,0,0:0:0:0:\n\
+        192,192,1500,1,0,0:0:0:0:\n\
+        320,192,2000,1,0,0:0:0:0:\n\
+        448,192,2500,1,0,0:0:0:0:\n";
+    let map_md5 = md5_hex(osu_content.as_bytes());
+    std::fs::write(
+        env.base_dir.join("data/beatmaps/990001.osu"),
+        osu_content.as_bytes(),
+    )
+    .unwrap();
+    env.db
+        .upsert_beatmap(&BeatmapRecord {
+            id: 990001,
+            set_id: 990001,
+            md5: map_md5.clone(),
+            artist: "QA".to_string(),
+            title: "Mania E2E".to_string(),
+            version: "4K".to_string(),
+            creator: "QA".to_string(),
+            mode: 3,
+            status: 2, // Ranked
+            stars: 2.0,
+            max_combo: 4,
+            bpm: 120.0,
+        })
+        .await
+        .unwrap();
+
+    // Build valid 4K replay frames (bitmask in x: col0=1, col1=2, col2=4, col3=8)
+    let replay_text = "900|0|0|0,100|1|0|0,100|0|0|0,400|2|0|0,100|0|0|0,400|4|0|0,100|0|0|0,400|8|0|0,100|0|0|0,-12345|0|0|0";
+    let replay_lzma = compress_lzma(replay_text);
+
+    // Submit with mode = 3 explicitly
+    let payload = format!("{map_md5}:ManiaQA:chk:2:0:0:2:0:0:950000:4:True:X:0:True:3:20250101");
+    let key = {
+        let mut k = [0u8; 32];
+        let s = "osu!-scoreburgr---------20250101";
+        k.copy_from_slice(&s.as_bytes()[..32]);
+        k
+    };
+    let iv = [7u8; 32];
+    let cipher = rijndael256::encrypt_cbc_pkcs7(payload.as_bytes(), &key, &iv);
+    let score_b64 = BASE64.encode(&cipher);
+    let iv_b64 = BASE64.encode(iv);
+    let boundary = "----mania-e2e-boundary";
+    let mut raw = Vec::new();
+    for (name, val) in [
+        ("score", score_b64.as_str()),
+        ("iv", iv_b64.as_str()),
+        ("osuver", "20250101"),
+        ("pass", pass_md5.as_str()),
+        ("bmk", map_md5.as_str()),
+    ] {
+        raw.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{val}\r\n"
+            )
+            .as_bytes(),
+        );
+    }
+    raw.extend_from_slice(
+        format!("--{boundary}\r\nContent-Disposition: form-data; name=\"score\"; filename=\"replay\"\r\nContent-Type: application/octet-stream\r\n\r\n")
+            .as_bytes(),
+    );
+    raw.extend_from_slice(&replay_lzma);
+    raw.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+
+    let sub = client
+        .post(format!(
+            "{}/web/osu-submit-modular-selector.php",
+            env.base_url
+        ))
+        .header(
+            "content-type",
+            format!("multipart/form-data; boundary={boundary}"),
+        )
+        .body(raw)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sub.status(), 200);
+    let sub_text = sub.text().await.unwrap();
+    assert!(
+        !sub_text.contains("error: no"),
+        "mania submission rejected: {sub_text}"
+    );
+
+    // Check DB verification_status == simulated_verified and mode 3 leaderboard lists ManiaQA
+    let pool = sqlx::SqlitePool::connect(&format!(
+        "sqlite://{}",
+        env.base_dir.join("data/test.db").display()
+    ))
+    .await
+    .unwrap();
+    let (v_status,): (String,) =
+        sqlx::query_as("SELECT verification_status FROM scores WHERE mode = 3 LIMIT 1")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(v_status, "simulated_verified");
+
+    let lb: serde_json::Value = client
+        .get(format!("{}/api/leaderboard?mode=3", env.base_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let arr = lb.as_array().expect("leaderboard array");
+    assert!(
+        arr.iter().any(|p| p["username"] == "ManiaQA"),
+        "ManiaQA missing from mode=3 leaderboard: {lb}"
+    );
+}
