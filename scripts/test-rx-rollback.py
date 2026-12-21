@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Release-only technical rollback tests on disposable SQLite databases.
 
+Post-deploy: --post-deploy LIVE_049 PREVIOUS_048 MODERN_COMPAT
 Single route: OLD CANDIDATE FALLBACK
 All routes: --matrix VANILLA STABLE CANDIDATE STABLE_COMPAT VANILLA_COMPAT MODERN MODERN_COMPAT
 The original five-argument --matrix invocation runs only the three legacy routes.
@@ -13,6 +14,7 @@ from contextlib import closing
 import hashlib
 import http.client
 import json
+import lzma
 import os
 from pathlib import Path
 import re
@@ -24,7 +26,6 @@ import subprocess
 import sys
 import tempfile
 import time
-import tomllib
 from typing import NamedTuple
 
 import snapshot
@@ -35,7 +36,11 @@ REPO = Path(__file__).resolve().parents[1]
 VANILLA = "60c41ff51b9b46b067003f81ae282f5b074ee3b3"
 STABLE = "7cfffb65796f616287cb91b2c93e633e6a16eb4e"
 MODERN = "3584f82ce27c75a38d81ac0caab4c49b225124fd"
-EXPECTED_VERSION = tomllib.loads((REPO / "Cargo.toml").read_text())["workspace"]["package"]["version"]
+# The historical matrix must remain runnable after workspace version bumps.
+EXPECTED_VERSION = "0.4.6"
+LIVE = "1ae1eaa728e28cbea83e5e1a657e06f59bcd7421"
+PREVIOUS = "385abe69009b54bea1316956501cdc5bcdac3133"
+POST_DEPLOY = ("live", "previous", "modern-rebuild")
 HOST = "127.0.0.1"
 LEGACY_ROUTES = (
     ("vanilla", "candidate", "stable-compat"),
@@ -48,6 +53,9 @@ ROUTES = LEGACY_ROUTES + MODERN_ROUTES
 # Reviewed SHA256 values from locked release builds. Test-only pins never grant
 # moderation capability. A matching commit alone cannot distinguish dirty builds.
 RELEASES = {
+    "modern-rebuild": "7393d5f7e759f3b4248fde2da37014611a3072b0a1fac7857d52686e49ca3d6e",
+    "live": "eac7199e8ace6ba8dfd66d9e97e29a2c9e2659b72f09915af8b5253b3102747e",
+    "previous": "e84a2283f589af4d7c0c4044df0c4da1dc7c3e4cc4dc49c5bed84fb652071c62",
     "modern": "b2133e11a45e3a1da3405fc022fe5af2656aa70f861545655420f5a96d09de83",
     "modern-compat": "346655fb3bfcc59cf96bfe5cf82d920bcfdee6d827c5a081a4ba2e75df886be5",
     "vanilla": "8d3c8eb07a956b39d962b653b385f4de4877ae54200defc62bf6f98b9d91983b",
@@ -56,7 +64,8 @@ RELEASES = {
     "stable-compat": "0ced8c640f701e7212ab173bce5bbf5124f071f1ae8f258323a054cc697772c1",
     "vanilla-compat": "428c0079cef7a14a9cedb96808c366dcdf3cfea4250468ecee7a2643950e846a",
 }
-ROLES = {"old": ("vanilla", "stable", "modern"), "candidate": ("candidate",),
+ROLES = {**{name: (name,) for name in POST_DEPLOY},
+         "old": ("vanilla", "stable", "modern"), "candidate": ("candidate",),
          "fallback": ("stable-compat", "vanilla-compat", "modern-compat")}
 
 
@@ -86,6 +95,10 @@ def command(args, root, timeout=40):
 
 
 def expected_commit(name):
+    if name == "modern-rebuild":
+        return MODERN + "-compat"
+    if name in ("live", "previous"):
+        return LIVE if name == "live" else PREVIOUS
     if name == "candidate":
         return CANDIDATE
     base = {"vanilla": VANILLA, "stable": STABLE, "modern": MODERN}[name.removesuffix("-compat")]
@@ -99,7 +112,7 @@ def check_version(output, commit, name=None):
     if name and expected_commit(name) != commit:
         fail("unexpected release role or source commit")
     version = {VANILLA: "0.1.0", STABLE: "0.3.1", MODERN: "0.4.5",
-               CANDIDATE: EXPECTED_VERSION}.get(base)
+               CANDIDATE: EXPECTED_VERSION, LIVE: "0.4.9", PREVIOUS: "0.4.8"}.get(base)
     if not version:
         fail("unreviewed source commit")
     if output != f"osu!RustMambo {version} ({commit})":
@@ -131,7 +144,7 @@ def stage(path, role, root):
     with tempfile.TemporaryDirectory(dir=root) as tmp:
         # Vanilla migrates even on --version. Always probe in a fresh directory.
         version = check_version(command([binary, "--version"], tmp), commit, name)
-        if name == "candidate" and (Path(tmp) / "data/osu_aio.db").exists():
+        if name in ("candidate", "live", "previous") and (Path(tmp) / "data/osu_aio.db").exists():
             fail("candidate --version unexpectedly created a database")
         info = command(["readelf", "--version-info", binary], tmp)
         symbols = re.findall(r"GLIBC_(\d+)\.(\d+)", info)
@@ -449,7 +462,53 @@ def check_session_row(db, account, present=True):
         fail("unexpected persisted web session")
 
 
-def modern_recovery(root, candidate, fallback, owner, scores):
+def check_replay(server, payload):
+    with closing(http.client.HTTPConnection(HOST, server.port, timeout=5)) as conn:
+        conn.request("GET", "/api/replays/1")
+        response = conn.getresponse()
+        if response.status != 200 or payload not in response.read():
+            fail("downloaded replay differs from fixture")
+    if server.build.name in ("live", "previous"):
+        _, data = http_json(server.port, "/api/replays/1/data")
+        if data["score"]["id"] != 1 or len(data["frames"]) != 6 or data["truncated"]:
+            fail("replay viewer frames lost")
+
+
+def check_stream_shutdown(build, root):
+    # Keep the client open across SIGTERM. Closing it first masks the old hang.
+    with closing(http.client.HTTPConnection(HOST, timeout=5)) as conn:
+        with Runtime(build, root) as server:
+            conn.port = server.port
+            conn.request("GET", "/api/scores/stream")
+            response = conn.getresponse()
+            if response.status != 200 or response.headers.get_content_type() != "text/event-stream":
+                fail("SSE subscription failed")
+            start = time.monotonic()
+        if time.monotonic() - start > 5 or response.read() != b"":
+            fail("active SSE did not close promptly and cleanly")
+    print("active SSE SIGTERM and EOF ok")
+
+
+def post_deploy(root, live, fallback):
+    command([live.path, "--migrate-only"], root)
+    with closing(database(root)) as db:
+        seed_scores(db)
+        seed_community(db)
+        scores = history(db)
+    command([live.path, "--rebuild-stats"], root)
+    replay = lzma.compress(b"16|100|200|1," * 6, format=lzma.FORMAT_ALONE)
+    path = root / "data/replays/1.osr"
+    path.parent.mkdir(exist_ok=True)
+    path.write_bytes(replay)
+    check_stream_shutdown(live, root)
+    modern_recovery(root, live, fallback, None, scores, replay)
+    if path.read_bytes() != replay:
+        fail("replay bytes changed after restore and undo")
+    check_stream_shutdown(live, root)
+    print(f"PASS live -> {fallback.name} -> live")
+
+
+def modern_recovery(root, candidate, fallback, owner, scores, replay=None):
     # Keep credentials in process memory only. Snapshots are taken after logout
     # so the restore drill cannot revive the revoked token.
     if owner is None:
@@ -492,6 +551,8 @@ def modern_recovery(root, candidate, fallback, owner, scores):
         written = server.new_session()
 
     def verify_sessions(server):
+        if replay is not None:
+            check_replay(server, replay)
         server.check_visibility(True)
         check_session(server, owner)
         check_session(server, player, True)
@@ -650,10 +711,22 @@ def run_route(root, old, candidate, fallback):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     options = parser.add_mutually_exclusive_group()
+    options.add_argument("--post-deploy", action="store_true")
     options.add_argument("--negative", action="store_true")
     options.add_argument("--matrix", action="store_true")
     parser.add_argument("binary", nargs="+", type=Path)
     args = parser.parse_args()
+    if args.post_deploy:
+        if len(args.binary) != len(POST_DEPLOY):
+            parser.error("--post-deploy expects v0.4.9 v0.4.8 v0.4.5-compat")
+        with tempfile.TemporaryDirectory(prefix="post-deploy-") as tmp:
+            root = Path(tmp).resolve()
+            live, *fallbacks = [stage(path, role, root)
+                                for path, role in zip(args.binary, POST_DEPLOY)]
+            for fallback in fallbacks:
+                with tempfile.TemporaryDirectory(dir=root) as work:
+                    post_deploy(Path(work), live, fallback)
+        return
     if args.negative:
         if len(args.binary) != 1:
             parser.error("--negative expects one binary")

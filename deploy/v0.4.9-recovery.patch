@@ -1,0 +1,151 @@
+--- a/deploy-plan.sh
++++ b/deploy-plan.sh
+@@ -22,9 +22,20 @@
+ LIVE_BIN="${LIVE_BIN:-$APP_DIR/target/release/osu-aio-server}"
+-RX_SHA=e84a2283f589af4d7c0c4044df0c4da1dc7c3e4cc4dc49c5bed84fb652071c62
+-RX_COMMIT=385abe69009b54bea1316956501cdc5bcdac3133
+-EXPECTED_OLD_SHA="${EXPECTED_OLD_SHA:-$RX_SHA}"
+-EXPECTED_OLD_COMMIT="${EXPECTED_OLD_COMMIT:-$RX_COMMIT}"
+-ROLLBACK_BIN="${ROLLBACK_BIN:-$APP_DIR/rollback/stable-385abe6}"
+-EXPECTED_ROLLBACK_SHA="${EXPECTED_ROLLBACK_SHA:-$EXPECTED_OLD_SHA}"
+-EXPECTED_ROLLBACK_COMMIT="${EXPECTED_ROLLBACK_COMMIT:-$EXPECTED_OLD_COMMIT}"
++# A failed forward deploy must return to the current release. A deliberate
++# rollback instead selects the previous release or the reviewed compat build.
++EXPECTED_OLD_SHA=eac7199e8ace6ba8dfd66d9e97e29a2c9e2659b72f09915af8b5253b3102747e
++EXPECTED_OLD_COMMIT=1ae1eaa728e28cbea83e5e1a657e06f59bcd7421
++case "${1:-}" in
++  deploy|check)
++    ROLLBACK_BIN="$LIVE_BIN"
++    EXPECTED_ROLLBACK_SHA="$EXPECTED_OLD_SHA"
++    EXPECTED_ROLLBACK_COMMIT="$EXPECTED_OLD_COMMIT" ;;
++  rollback-modern|check-modern)
++    ROLLBACK_BIN="$APP_DIR/rollback/modern-compat"
++    EXPECTED_ROLLBACK_SHA=7393d5f7e759f3b4248fde2da37014611a3072b0a1fac7857d52686e49ca3d6e
++    EXPECTED_ROLLBACK_COMMIT=3584f82ce27c75a38d81ac0caab4c49b225124fd-compat ;;
++  *)
++    ROLLBACK_BIN="$APP_DIR/rollback/stable-385abe6"
++    EXPECTED_ROLLBACK_SHA=e84a2283f589af4d7c0c4044df0c4da1dc7c3e4cc4dc49c5bed84fb652071c62
++    EXPECTED_ROLLBACK_COMMIT=385abe69009b54bea1316956501cdc5bcdac3133 ;;
++esac
+ [[ "$APP_DIR" = /* && "$LIVE_BIN" = "$APP_DIR/"* && -f "$APP_DIR/config.toml" ]]
+@@ -105,3 +116,3 @@
+     run_root systemctl stop "$SYSTEMD_UNIT"
+-    for ((i = 0; i < 30; i++)); do
++    for ((i = 0; i < 80; i++)); do
+       if ! systemctl is-active --quiet "$SYSTEMD_UNIT" 2>/dev/null; then
+@@ -111,3 +122,3 @@
+     done
+-    echo "ERROR: $SYSTEMD_UNIT did not stop within 15s" >&2
++    echo "ERROR: $SYSTEMD_UNIT did not stop within 40s" >&2
+     return 1
+@@ -138,3 +149,3 @@
+
+-  for _ in $(seq 1 30); do
++  for _ in $(seq 1 80); do
+     mapfile -t pids < <(resolve_live_pids)
+@@ -146,3 +157,3 @@
+
+-  echo "ERROR: Process(es) ${pids[*]} for $LIVE_BIN did not stop cleanly within 15s" >&2
++  echo "ERROR: Process(es) ${pids[*]} for $LIVE_BIN did not stop cleanly within 40s" >&2
+   return 1
+@@ -251,3 +262,6 @@
+ PY
+-    timeout 60 "$NEW_BIN" --migrate-only
++    local version
++    version=$(env -i HOME="$scratch" TMPDIR="$scratch" timeout 10 "$NEW_BIN" --version)
++    [[ "$version" == "osu!RustMambo "*\ "($EXPECTED_NEW_COMMIT)" ]]
++    env -i HOME="$scratch" TMPDIR="$scratch" timeout 60 "$NEW_BIN" --migrate-only
+     python3 -I - <<'PY'
+@@ -261,3 +275,3 @@
+     else
+-      timeout 60 "$ROLLBACK_BIN" --migrate-only
++      env -i HOME="$scratch" TMPDIR="$scratch" timeout 60 "$ROLLBACK_BIN" --migrate-only
+     fi
+@@ -265,2 +279,27 @@
+ }
++review_target() {
++  local db
++  db=$(python3 -I - "$APP_DIR" <<'PY'
++from pathlib import Path
++import sys, tomllib
++app = Path(sys.argv[1])
++url = tomllib.loads((app / "config.toml").read_text()).get("database_url", "sqlite://data/osu_aio.db")
++if not url.startswith("sqlite://") or "?" in url or "#" in url:
++    sys.exit("Unsupported SQLite configuration")
++print((app / url[9:]).absolute())
++PY
++  ) || return 1
++  python3 -EBs "$APP_DIR/scripts/rollback-preflight.py" "$db" "$1" --rehearse
++}
++check_recovery() {
++  local -a pids
++  mapfile -t pids < <(resolve_live_pids)
++  [[ ${#pids[@]} == 1 ]]
++  check_hash "$EXPECTED_OLD_SHA" "$LIVE_BIN"
++  check_hash "$EXPECTED_OLD_SHA" "/proc/${pids[0]}/exe"
++  check_hash "$EXPECTED_ROLLBACK_SHA" "$1"
++  review_target "$LIVE_BIN"
++  review_target "$1"
++  probe "$EXPECTED_OLD_COMMIT" pre
++}
+ preflight() {
+@@ -276,2 +315,4 @@
+   [[ "$NEW_BIN" = /* && "$ROLLBACK_BIN" = /* ]]
++  review_target "$ROLLBACK_BIN"
++  review_target "$NEW_BIN"
+   schema_check
+@@ -289,4 +330,5 @@
+  check) preflight; exit ;;
+- deploy|rollback|rollback-vanilla) ;;
+- *) echo "Usage: $0 {show-pids|show-mode|check|deploy|rollback|rollback-vanilla}" >&2; exit 2 ;;
++ check-current|check-modern) check_recovery "$ROLLBACK_BIN"; exit ;;
++ deploy|rollback|rollback-modern) ;;
++ *) echo "Usage: $0 {show-pids|show-mode|check|check-current|check-modern|deploy|rollback|rollback-modern}" >&2; exit 2 ;;
+ esac
+@@ -305,7 +347,2 @@
+ trap 'rm -r -- "$work"' EXIT
+-if [[ "$cmd" == rollback-vanilla ]]; then
+-  ROLLBACK_BIN="$APP_DIR/rollback/vanilla-compat"
+-  EXPECTED_ROLLBACK_SHA=acc17b3182e112dd2db997f5ecfc70f07b89aec88f9b94e885ec73c868dab101
+-  EXPECTED_ROLLBACK_COMMIT=60c41ff51b9b46b067003f81ae282f5b074ee3b3-rx-compat
+-fi
+ stage "$ROLLBACK_BIN" "$EXPECTED_ROLLBACK_SHA" "$work/fallback"
+@@ -313,11 +350,21 @@
+   stop_server
++  check_hash "$EXPECTED_ROLLBACK_SHA" "$work/fallback"
++  review_target "$work/fallback"
+   mv -f "$work/fallback" "$LIVE_BIN"
+   start_and_wait_health "$EXPECTED_ROLLBACK_COMMIT"
+-  if [[ "$cmd" != rollback-vanilla ]]; then probe "$EXPECTED_ROLLBACK_COMMIT" restored; fi
++  probe "$EXPECTED_ROLLBACK_COMMIT" restored
+ }
+-if [[ "$cmd" != deploy ]]; then restore_binary; exit; fi
++if [[ "$cmd" != deploy ]]; then
++  check_recovery "$work/fallback"
++  restore_binary
++  exit
++fi
++stage "${NEW_BIN:?missing candidate}" "${EXPECTED_NEW_SHA:?missing checksum}" "$work/candidate"
++NEW_BIN="$work/candidate"
++ROLLBACK_BIN="$work/fallback"
+ preflight
+-stage "$NEW_BIN" "$EXPECTED_NEW_SHA" "$work/candidate"
+ stop_server
+-if mv -f "$work/candidate" "$LIVE_BIN" && start_and_wait_health "$EXPECTED_NEW_COMMIT" && probe "$EXPECTED_NEW_COMMIT" post; then
++if check_hash "$EXPECTED_NEW_SHA" "$work/candidate" && review_target "$work/candidate" &&
++    mv -f "$work/candidate" "$LIVE_BIN" && start_and_wait_health "$EXPECTED_NEW_COMMIT" &&
++    probe "$EXPECTED_NEW_COMMIT" post; then
+   echo "Deploy passed"
+@@ -325,9 +372,5 @@
+   echo "Candidate failed. Restoring previous binary." >&2
+-  if [ "${ALLOW_FORWARD_MIGRATION:-0}" = "1" ]; then
+-    if ! restore_binary; then
+-      echo "Binary-only rollback could not start (expected if forward migration already ran). Restore the pre-deploy backup via ./scripts/restore.sh <backup_dir> and then run ./deploy-plan.sh rollback." >&2
+-    fi
+-  else
+-    restore_binary
+-  fi
++  # Keep this call outside conditionals. Bash disables errexit inside
++  # functions invoked by "if !" and could bypass a denied preflight.
++  restore_binary
+   exit 1

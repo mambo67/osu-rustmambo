@@ -18,8 +18,8 @@ def check(name, condition):
 
 
 harness = (REPO / "scripts/test-rx-rollback.py").read_text()
-check("candidate version pinned to workspace",
-      "EXPECTED_VERSION" in harness and "9.9.9" not in harness)
+check("historical candidate version pinned to release",
+      'EXPECTED_VERSION = "0.4.6"' in harness and "9.9.9" not in harness)
 check("zero commit rejected", "0\" * 40" in harness or "'0' * 40" in harness
       or '"0" * 40' in harness)
 check("candidate exit -15 rejected",
