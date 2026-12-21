@@ -9,8 +9,8 @@ use crate::models::{
     ClanMemberEntry, ClanSummary, FriendEntry, GradeCounts, LeaderboardEntry, MatchGameEntry,
     MatchHistoryEntry, MatchScoreEntry, NewMatchScore, NewScoreInput, RankHistoryPoint,
     RankRequestEntry, RecentScoreActivity, ReplayScoreMetadata, ScoreDetail, ScoreFlagEntry,
-    ScoreSubmissionOutcome, ServerOverviewStats, UserRecord, UserScoreEntry, UserStatsRecord,
-    PRIV_FULL_OWNER, PRIV_PLAYER,
+    ScoreSubmissionOutcome, ServerOverviewStats, UserMatchScoreRecord, UserRecord, UserScoreEntry,
+    UserStatsRecord, PRIV_FULL_OWNER, PRIV_PLAYER,
 };
 use crate::CoreError;
 
@@ -163,6 +163,30 @@ impl Database {
         .fetch_all(&self.pool)
         .await?;
         Ok(Some((entry, games, scores)))
+    }
+
+    pub async fn list_user_match_scores(
+        &self,
+        user_id: i64,
+        limit: i64,
+    ) -> Result<Vec<UserMatchScoreRecord>, CoreError> {
+        let rows = sqlx::query_as::<_, UserMatchScoreRecord>(
+            "SELECT ms.id, ms.game_id, g.match_id, m.name AS match_name, g.beatmap_md5,
+                    g.beatmap_name, ms.slot, ms.team, ms.mods, ms.score, ms.max_combo,
+                    ms.count_300, ms.count_100, ms.count_50, ms.count_miss, ms.passed,
+                    m.started_at
+             FROM multiplayer_match_scores ms
+             JOIN multiplayer_match_games g ON g.id = ms.game_id
+             JOIN multiplayer_matches m ON m.id = g.match_id
+             WHERE ms.user_id = ?1
+             ORDER BY ms.id DESC
+             LIMIT ?2",
+        )
+        .bind(user_id)
+        .bind(limit.clamp(1, 500))
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows)
     }
 
     // ---- Background PP recalculation support ----

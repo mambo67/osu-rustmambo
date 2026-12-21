@@ -414,6 +414,169 @@ struct SliderSimOutcome {
     raw_slider_pts: i64,
 }
 
+fn simulate_mania(
+    map: &Beatmap,
+    verified: &VerifiedReplay,
+    expected: &ExpectedReplayMeta<'_>,
+    beatmap_max_combo: u32,
+) -> Result<ReplaySimulationResult, ReplayError> {
+    let key_count = (map.cs.round() as i64).clamp(1, 18) as usize;
+    let mirror = (expected.mods & (1 << 30)) != 0;
+    let clock = if expected.mods & (MOD_DT | MOD_NC) != 0 {
+        1.5
+    } else if expected.mods & MOD_HT != 0 {
+        0.75
+    } else {
+        1.0
+    };
+    let od_scale = if expected.mods & MOD_HR != 0 {
+        1.4
+    } else if expected.mods & MOD_EZ != 0 {
+        0.5
+    } else {
+        1.0
+    };
+    let od = (f64::from(map.od) * od_scale).clamp(0.0, 10.0);
+    let w300 = (64.0 - 3.0 * od) * clock;
+    let w100 = (97.0 - 3.0 * od) * clock;
+    let w50 = (127.0 - 3.0 * od) * clock;
+    let mut frames = verified.frames.clone();
+    frames.sort_by_key(|f| f.time_ms);
+    // rising edges per column: frame.x is column bitmask
+    let mut edges: Vec<Vec<f64>> = vec![Vec::new(); key_count];
+    let mut prev = 0u32;
+    for f in &frames {
+        let cur = if f.x.is_finite() && f.x >= 0.0 {
+            f.x.round() as u32
+        } else {
+            0
+        };
+        let rising = cur & !prev;
+        for (c, col) in edges.iter_mut().enumerate() {
+            if c < 32 && rising & (1u32 << c) != 0 {
+                col.push(f.time_ms as f64);
+            }
+        }
+        prev = cur;
+    }
+    let mut used: Vec<Vec<bool>> = edges.iter().map(|c| vec![false; c.len()]).collect();
+    let (mut s300, mut s100, mut s50, mut miss, mut combo, mut max_combo) =
+        (0usize, 0usize, 0usize, 0usize, 0u32, 0u32);
+    for obj in &map.hit_objects {
+        let mut col = ((f64::from(obj.pos.x) * key_count as f64 / 512.0).floor() as i64)
+            .clamp(0, key_count as i64 - 1) as usize;
+        if mirror {
+            col = key_count - 1 - col;
+        }
+        let mut best = f64::INFINITY;
+        let mut best_idx = None;
+        for (idx, t) in edges[col].iter().enumerate() {
+            if used[col][idx] {
+                continue;
+            }
+            let diff = (t - obj.start_time).abs();
+            if diff < best {
+                best = diff;
+                best_idx = Some(idx);
+            }
+        }
+        let head_hit = if best <= w300 {
+            if let Some(idx) = best_idx {
+                used[col][idx] = true;
+            }
+            s300 += 1;
+            combo += 1;
+            true
+        } else if best <= w100 {
+            if let Some(idx) = best_idx {
+                used[col][idx] = true;
+            }
+            s100 += 1;
+            combo += 1;
+            true
+        } else if best <= w50 {
+            if let Some(idx) = best_idx {
+                used[col][idx] = true;
+            }
+            s50 += 1;
+            combo += 1;
+            true
+        } else {
+            miss += 1;
+            combo = 0;
+            false
+        };
+        if head_hit {
+            if let HitObjectKind::Hold(h) = &obj.kind {
+                let end = obj.start_time + h.duration;
+                let held = frames.iter().any(|f| {
+                    let mask = if f.x.is_finite() && f.x >= 0.0 {
+                        f.x.round() as u32
+                    } else {
+                        0
+                    };
+                    (f.time_ms as f64) >= obj.start_time
+                        && (f.time_ms as f64) <= end
+                        && col < 32
+                        && (mask & (1u32 << col)) != 0
+                });
+                if !held {
+                    miss += 1;
+                    combo = 0;
+                }
+            }
+        }
+        max_combo = max_combo.max(combo);
+    }
+    let total = map.hit_objects.len();
+    if expected.passed && total >= 10 && s300 + s100 + s50 == 0 {
+        return Err(ReplayError::SimulationMismatch(
+            "mania replay has no matching key inputs",
+        ));
+    }
+    // claimed counts sanity: include MAX (geki) and 200 (katu) without u16 overflow
+    let claimed = usize::from(expected.count_geki)
+        + usize::from(expected.count_300)
+        + usize::from(expected.count_katu)
+        + usize::from(expected.count_100)
+        + usize::from(expected.count_50);
+    if expected.passed && claimed > 0 && (s300 + s100 + s50) * 2 < claimed {
+        return Err(ReplayError::SimulationMismatch(
+            "mania simulated hits far below claimed",
+        ));
+    }
+    Ok(ReplaySimulationResult {
+        tier: ReplayVerificationTier::SimulatedVerified,
+        simulated_300: s300,
+        simulated_100: s100,
+        simulated_50: s50,
+        simulated_miss: miss,
+        simulated_combo: max_combo,
+        achievable_combo_upper: beatmap_max_combo.max(total as u32),
+        simulated_accuracy: if total > 0 {
+            (s300 as f64 * 300.0 + s100 as f64 * 100.0 + s50 as f64 * 50.0) / (total as f64 * 300.0)
+                * 100.0
+        } else {
+            100.0
+        },
+        simulated_score: (s300 * 300 + s100 * 100 + s50 * 50) as i64,
+        score_upper_bound: 1_000_000,
+        circles_simulated: total,
+        sliders_simulated: 0,
+        slider_ticks_hit: 0,
+        slider_ticks_total: 0,
+        slider_repeats_hit: 0,
+        slider_repeats_total: 0,
+        spinners_simulated: 0,
+        total_objects: total,
+        note: "mania column key simulation verified against .osu",
+        object_time_span_ms: match (map.hit_objects.first(), map.hit_objects.last()) {
+            (Some(f), Some(l)) => Some((f.start_time as i64, l.start_time as i64)),
+            _ => None,
+        },
+    })
+}
+
 /// Evaluates decoded replay frames against the original `.osu` beatmap for `osu!standard`.
 ///
 /// Limitations (explicitly tracked via [`ReplayVerificationTier`]):
@@ -433,6 +596,14 @@ pub fn simulate_replay_against_beatmap(
         .map_err(|_| ReplayError::MalformedOsr("unreadable .osu beatmap"))?;
     let total_objects = map.hit_objects.len();
 
+    if map.mode == GameMode::Mania
+        && expected.mode == 3
+        && (expected.mods & (MOD_RELAX | MOD_AUTOPILOT)) == 0
+        && total_objects > 0
+        && !verified.frames.is_empty()
+    {
+        return simulate_mania(&map, verified, expected, beatmap_max_combo);
+    }
     if map.mode != GameMode::Osu
         || expected.mode != 0
         || (expected.mods & MOD_AUTOPILOT) != 0

@@ -24,6 +24,7 @@ import { MultiplayerView } from "./components/MultiplayerView";
 import { OnlinePlayersCard } from "./components/OnlinePlayersCard";
 import { ProfileView } from "./components/ProfileView";
 import { SiteHeader, type ViewTab } from "./components/SiteHeader";
+import { LiveScoreFeed } from "./components/LiveScoreFeed";
 import { StaffPanel } from "./components/StaffPanel";
 import { ProfileRequests, type ProfileState } from "./profile";
 import type {
@@ -888,6 +889,10 @@ export default function App() {
                   });
                 }
               }}
+              onAccountDeleted={() => {
+                clearSession();
+                closeProfile();
+              }}
             />
           ) : activeView === "beatmaps" ? (
             <BeatmapBrowser
@@ -1036,6 +1041,7 @@ export default function App() {
             />
           )}
           {activeView !== "connect" && <CommunityPanel stats={stats} />}
+          <LiveScoreFeed />
         </aside>
       </div>
       </SiteHeader>

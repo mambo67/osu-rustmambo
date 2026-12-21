@@ -33,3 +33,7 @@ bot_name = "BanchoBot"
 # accepted; anything else is skipped without logging the URL.
 # score_webhook_url_file = "score-webhook-url.txt"
 # score_webhook_min_pp = 200.0
+
+# beatmap_mirrors = ["https://catboy.best", "https://osu.direct"]
+# beatmap_download_mirror = "https://catboy.best"
+# metrics_token_file = "/path/to/metrics-token"  # secret file, never log

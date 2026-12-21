@@ -267,7 +267,7 @@ async fn pp_recalc_inner(state: &AppState, beatmap_md5: &str) -> Result<(), Stri
     // the whole recalculation so no half-updated PP is written.
     let mut updates = Vec::with_capacity(scores.len());
     for (score_id, _user_id, _mode, mods, max_combo, accuracy, count_miss) in scores {
-        let _cpu = state.cpu_semaphore.clone().acquire_owned().await.ok();
+        let _cpu = state.acquire_cpu_permit().await;
         let calc_path = path.clone();
         let summary = tokio::task::spawn_blocking(move || {
             osu_aio_core::calculate_pp_from_file(

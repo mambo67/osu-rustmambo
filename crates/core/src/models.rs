@@ -931,3 +931,25 @@ pub struct ScoreFlagEntry {
     pub reviewed_by: Option<i64>,
     pub reviewed_at: Option<String>,
 }
+
+/// Multiplayer match score entry belonging to a specific user (for account export).
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct UserMatchScoreRecord {
+    pub id: i64,
+    pub game_id: i64,
+    pub match_id: i64,
+    pub match_name: String,
+    pub beatmap_md5: String,
+    pub beatmap_name: String,
+    pub slot: i64,
+    pub team: i64,
+    pub mods: i64,
+    pub score: i64,
+    pub max_combo: i64,
+    pub count_300: i64,
+    pub count_100: i64,
+    pub count_50: i64,
+    pub count_miss: i64,
+    pub passed: i64,
+    pub started_at: String,
+}
