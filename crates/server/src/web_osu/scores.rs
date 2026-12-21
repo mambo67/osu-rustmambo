@@ -1,41 +1,4 @@
-use std::net::SocketAddr;
-use std::path::PathBuf;
-
-use axum::{
-    extract::{ConnectInfo, Multipart, Path, Query, State},
-    http::{header, HeaderMap, HeaderValue, StatusCode},
-    response::{IntoResponse, Redirect, Response},
-};
-use bancho_protocol::PacketWriter;
-use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
-use osu_aio_core::{
-    calculate_pp_from_file, evaluate_replay_heuristics, format_mods, is_relax_mod,
-    is_score_ranking_eligible, is_score_rx_ranking_eligible, is_valid_discord_webhook_url,
-    rijndael256, simulate_replay_against_beatmap, verify_replay_payload, BeatmapScoreEntry,
-    ExpectedReplayMeta, MedalScoreInput, NewScoreInput, ReplayError, ReplayVerificationTier,
-    StandingsScope, UNRANKED_RX_MODS_MASK,
-};
-use serde::Deserialize;
-use tracing::{info, warn};
-
-use crate::beatmap_cache;
-use crate::state::{AppState, BanchoAuthError};
-fn auth_status(e: &BanchoAuthError) -> StatusCode {
-    match e {
-        BanchoAuthError::RateLimited => StatusCode::TOO_MANY_REQUESTS,
-        BanchoAuthError::Busy => StatusCode::SERVICE_UNAVAILABLE,
-        _ => StatusCode::UNAUTHORIZED,
-    }
-}
-fn client_ip(state: &AppState, peer: SocketAddr, headers: &HeaderMap) -> String {
-    crate::api::extract_client_ip(peer.ip(), headers, &state.config.trusted_proxies)
-}
-
-#[derive(Debug, Deserialize)]
-pub struct AuthQuery {
-    pub u: Option<String>,
-    pub h: Option<String>,
-}
+use super::*;
 
 #[derive(Debug, Deserialize)]
 pub struct ScoreQuery {
@@ -48,43 +11,6 @@ pub struct ScoreQuery {
     m: Option<i64>,
     mods: Option<u32>,
     v: Option<u8>,
-}
-
-/// `/web/osu-getfriends.php` — returns newline-separated friend IDs.
-pub async fn get_friends(
-    State(state): State<AppState>,
-    ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
-    headers: HeaderMap,
-    Query(q): Query<AuthQuery>,
-) -> impl IntoResponse {
-    if let (Some(u), Some(h)) = (q.u.as_deref(), q.h.as_deref()) {
-        match state
-            .authenticate_bancho(&client_ip(&state, peer_addr, &headers), u, h)
-            .await
-        {
-            Ok(user) => {
-                let ids = state.db.list_friend_ids(user.id).await.unwrap_or_default();
-                let body = ids
-                    .iter()
-                    .map(i32::to_string)
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                return (StatusCode::OK, body).into_response();
-            }
-            Err(e) => return (auth_status(&e), "").into_response(),
-        }
-    }
-    (StatusCode::OK, "").into_response()
-}
-
-/// `/web/bancho_connect.php` — client pre-connect check.
-pub async fn bancho_connect() -> impl IntoResponse {
-    (StatusCode::OK, "th")
-}
-
-/// `/web/check-updates.php` — stub returning empty update list so client doesn't stall.
-pub async fn check_updates() -> impl IntoResponse {
-    (StatusCode::OK, "[]")
 }
 
 /// `/web/osu-osz2-getscores.php` — returns beatmap status + personal best + leaderboard scores.
@@ -938,26 +864,26 @@ pub async fn submit_score(
 }
 
 /// One ranking-eligible new PB considered for the Discord score feed.
-struct ScoreFeedEvent {
-    user_id: i64,
-    username: String,
-    country: String,
-    beatmap_md5: String,
-    beatmap_display: String,
-    set_id: i64,
-    stars: f64,
-    grade: String,
-    mods: i64,
-    pp: f64,
-    accuracy: f64,
-    max_combo: i64,
-    mode: i64,
-    rx: bool,
+pub(super) struct ScoreFeedEvent {
+    pub(super) user_id: i64,
+    pub(super) username: String,
+    pub(super) country: String,
+    pub(super) beatmap_md5: String,
+    pub(super) beatmap_display: String,
+    pub(super) set_id: i64,
+    pub(super) stars: f64,
+    pub(super) grade: String,
+    pub(super) mods: i64,
+    pub(super) pp: f64,
+    pub(super) accuracy: f64,
+    pub(super) max_combo: i64,
+    pub(super) mode: i64,
+    pub(super) rx: bool,
 }
 
 /// Builds the Discord embed payload. Pure function for unit testing; the
 /// webhook URL itself is never part of the payload or any log line.
-fn build_score_feed_payload(
+pub(super) fn build_score_feed_payload(
     event: &ScoreFeedEvent,
     clan_tag: Option<&str>,
     map_rank: i64,
@@ -1126,255 +1052,21 @@ fn compute_accuracy(
     }
 }
 
-/// `/d/{set_id}` — redirects beatmap download requests to a public osu! mirror.
-pub async fn beatmap_download(State(state): State<AppState>, Path(set_id): Path<i64>) -> Response {
-    let target = format!("{}/d/{set_id}", state.config.download_mirror());
-    Redirect::temporary(&target).into_response()
-}
-
-#[derive(Debug, Deserialize)]
-pub struct ReplayQuery {
-    pub u: Option<String>,
-    pub h: Option<String>,
-    pub c: Option<i64>,
-}
-
-const MAX_REPLAY_BYTES: u64 = 10 * 1024 * 1024; // 10 MiB
-
-/// `/web/osu-getreplay.php` — serves saved `.osr` replay frames for a verified database score ID.
-pub async fn get_replay(
-    State(state): State<AppState>,
-    ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
-    headers: HeaderMap,
-    Query(q): Query<ReplayQuery>,
-) -> Response {
-    if let (Some(u), Some(h)) = (q.u.as_deref(), q.h.as_deref()) {
-        if let Err(e) = state
-            .authenticate_bancho(&client_ip(&state, peer_addr, &headers), u, h)
-            .await
-        {
-            return (auth_status(&e), "").into_response();
-        }
-    } else {
-        return (StatusCode::UNAUTHORIZED, "").into_response();
-    }
-
-    let Some(score_id) = q.c.filter(|&id| id > 0) else {
-        return (StatusCode::BAD_REQUEST, "").into_response();
-    };
-
-    match state.db.score_exists(score_id).await {
-        Ok(true) => {}
-        Ok(false) => return (StatusCode::NOT_FOUND, "").into_response(),
-        Err(_) => return (StatusCode::INTERNAL_SERVER_ERROR, "").into_response(),
-    }
-
-    let replay_path = PathBuf::from(&state.config.data_dir)
-        .join("replays")
-        .join(format!("{score_id}.osr"));
-
-    let Ok(meta) = tokio::fs::metadata(&replay_path).await else {
-        return (StatusCode::NOT_FOUND, "").into_response();
-    };
-    if meta.len() > MAX_REPLAY_BYTES {
-        return (StatusCode::PAYLOAD_TOO_LARGE, "").into_response();
-    }
-
-    match tokio::fs::read(&replay_path).await {
-        Ok(bytes) => {
-            let mut res = (StatusCode::OK, bytes).into_response();
-            res.headers_mut().insert(
-                header::CONTENT_TYPE,
-                HeaderValue::from_static("application/octet-stream"),
-            );
-            res
-        }
-        Err(_) => (StatusCode::NOT_FOUND, "").into_response(),
-    }
-}
-
-#[derive(Debug, Deserialize)]
-pub struct DirectSearchQuery {
-    pub u: String,
-    pub h: String,
-    #[serde(default = "default_direct_ranked")]
-    pub r: i64,
-    #[serde(default)]
-    pub q: String,
-    #[serde(default = "default_direct_mode")]
-    pub m: i64,
-    #[serde(default)]
-    pub p: i64,
-}
-
-fn default_direct_ranked() -> i64 {
-    0
-}
-
-fn default_direct_mode() -> i64 {
-    -1
-}
-
-/// `/web/osu-search.php` — osu!direct beatmapset search with short-lived cache and rate limit.
-pub async fn osu_direct_search(
-    State(state): State<AppState>,
-    ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
-    headers: HeaderMap,
-    Query(q): Query<DirectSearchQuery>,
-) -> Response {
-    let user = match state
-        .authenticate_bancho(&client_ip(&state, peer_addr, &headers), &q.u, &q.h)
-        .await
-    {
-        Ok(u) => u,
-        Err(e) => return (auth_status(&e), "").into_response(),
-    };
-
-    let cache_key = format!(
-        "{}|{}|{}|{}",
-        q.r,
-        q.m,
-        q.p,
-        q.q.trim().to_ascii_lowercase()
-    );
-    let now = std::time::Instant::now();
-    if let Some(cached) = state.direct_search_cache.get(&cache_key) {
-        if cached.expires_at > now {
-            return (StatusCode::OK, cached.body.clone()).into_response();
-        }
-    }
-
-    if !state.allow_mirror_request(user.id).await {
-        return (
-            StatusCode::OK,
-            "-1\nRate limit exceeded. Please wait a moment before searching again.",
-        )
-            .into_response();
-    }
-
-    let sets = match beatmap_cache::search_beatmapsets(&state, &q.q, q.r, q.m, q.p).await {
-        Ok(s) => s,
-        Err(_) => {
-            return (
-                StatusCode::OK,
-                "-1\nFailed to retrieve data from the beatmap mirror.",
-            )
-                .into_response()
-        }
-    };
-
-    let count_header = if sets.len() >= 100 { 101 } else { sets.len() };
-    let mut lines = Vec::with_capacity(sets.len() + 1);
-    lines.push(count_header.to_string());
-    for set in &sets {
-        lines.push(format_direct_set_line(set, true));
-    }
-    let body = lines.join("\n");
-
-    state.direct_search_cache.insert(
-        cache_key,
-        crate::state::CachedDirectSearch {
-            expires_at: now + std::time::Duration::from_secs(60),
-            body: body.clone(),
-        },
-    );
-
-    (StatusCode::OK, body).into_response()
-}
-
-#[derive(Debug, Deserialize)]
-pub struct DirectSetQuery {
-    pub u: String,
-    pub h: String,
-    pub s: Option<i64>,
-    pub b: Option<i64>,
-    pub c: Option<String>,
-}
-
-/// `/web/osu-search-set.php` — osu!direct single-set lookup by set ID, beatmap ID, or MD5.
-pub async fn osu_direct_search_set(
-    State(state): State<AppState>,
-    ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
-    headers: HeaderMap,
-    Query(q): Query<DirectSetQuery>,
-) -> Response {
-    let user = match state
-        .authenticate_bancho(&client_ip(&state, peer_addr, &headers), &q.u, &q.h)
-        .await
-    {
-        Ok(u) => u,
-        Err(e) => return (auth_status(&e), "").into_response(),
-    };
-
-    if !state.allow_mirror_request(user.id).await {
-        return (StatusCode::TOO_MANY_REQUESTS, "").into_response();
-    }
-
-    let Some(set) =
-        beatmap_cache::fetch_beatmapset_for_direct(&state, q.s, q.b, q.c.as_deref()).await
-    else {
-        return (StatusCode::OK, "").into_response();
-    };
-
-    (StatusCode::OK, format_direct_set_line(&set, false)).into_response()
-}
-
-fn format_direct_set_line(set: &beatmap_cache::DirectBeatmapSet, include_diffs: bool) -> String {
-    let status = beatmap_cache::mirror_status_to_osu_stable(set.ranked, set.status.as_deref());
-    let has_video = if set.video { 1 } else { 0 };
-    let last_updated = if set.last_updated.is_empty() {
-        "2026-01-01T00:00:00Z".to_string()
-    } else {
-        set.last_updated.clone()
-    };
-
-    let artist = sanitize_direct_field(&set.artist);
-    let title = sanitize_direct_field(&set.title);
-    let creator = sanitize_direct_field(&set.creator);
-
-    let base = format!(
-        "{}.osz|{}|{}|{}|{}|10.0|{}|{}|0|{}|0|0|0",
-        set.id, artist, title, creator, status, last_updated, set.id, has_video
-    );
-
-    if !include_diffs {
-        return base;
-    }
-
-    let diffs: Vec<String> = set
-        .beatmaps
-        .iter()
-        .map(|bm| {
-            let diff_name = sanitize_direct_field(&bm.version).replace([',', '@'], " ");
-            format!(
-                "[{:.2}*] {} {{cs: {} / od: {} / ar: {} / hp: {}}}@{}",
-                bm.difficulty_rating, diff_name, bm.cs, bm.accuracy, bm.ar, bm.drain, bm.mode_int
-            )
-        })
-        .collect();
-
-    format!("{base}|{}", diffs.join(","))
-}
-
-fn sanitize_direct_field(s: &str) -> String {
-    s.replace('|', " ").replace(['\r', '\n'], " ")
-}
-
-const MOD_EZ: u32 = 1 << 1;
+pub(super) const MOD_EZ: u32 = 1 << 1;
 const MOD_NF: u32 = 1 << 0;
-const MOD_HR: u32 = 1 << 4;
+pub(super) const MOD_HR: u32 = 1 << 4;
 const MOD_SD: u32 = 1 << 5;
 const MOD_DT: u32 = 1 << 6;
-const MOD_RELAX: u32 = 1 << 7;
+pub(super) const MOD_RELAX: u32 = 1 << 7;
 const MOD_HT: u32 = 1 << 8;
-const MOD_AUTOPLAY: u32 = 1 << 11;
+pub(super) const MOD_AUTOPLAY: u32 = 1 << 11;
 const MOD_AUTOPILOT: u32 = 1 << 13;
 const MOD_PF: u32 = 1 << 14;
 const MOD_CINEMA: u32 = 1 << 22;
 const MOD_TARGET: u32 = 1 << 23;
-const MOD_SCOREV2: u32 = 1 << 29;
+pub(super) const MOD_SCOREV2: u32 = 1 << 29;
 
-fn has_unranked_mods(mods: u32) -> bool {
+pub(super) fn has_unranked_mods(mods: u32) -> bool {
     (mods & (MOD_RELAX | MOD_AUTOPILOT | MOD_TARGET | MOD_SCOREV2)) != 0
 }
 
@@ -1386,12 +1078,12 @@ fn has_unranked_mods(mods: u32) -> bool {
 /// mirror omits `mode_int`) converts to every mode. Raw LZMA replay frames
 /// carry no mode byte, so this check is what stops a subsidiary-mode score
 /// from being ranked on another mode's difficulty under `structural_only`.
-fn beatmap_mode_permits_submission(beatmap_mode: i64, submitted_mode: i64) -> bool {
+pub(super) fn beatmap_mode_permits_submission(beatmap_mode: i64, submitted_mode: i64) -> bool {
     beatmap_mode == 0 || beatmap_mode == submitted_mode
 }
 
 #[allow(clippy::too_many_arguments)]
-fn validate_score_sanity(
+pub(super) fn validate_score_sanity(
     beatmap_md5: &str,
     score: i64,
     max_combo: i64,
@@ -1445,107 +1137,4 @@ fn validate_score_sanity(
     }
 
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn anti_cheat_rejects_prohibited_and_invalid_scores() {
-        let md5 = "233f55099932d0696a3ef192041bc30d";
-        assert!(
-            validate_score_sanity(md5, 500_000, 200, 150, 10, 0, 1, 5, 20, 8 | 16, "S", true)
-                .is_ok()
-        );
-        assert!(validate_score_sanity(
-            md5,
-            500_000,
-            200,
-            150,
-            10,
-            0,
-            1,
-            5,
-            20,
-            MOD_AUTOPLAY,
-            "X",
-            true
-        )
-        .is_err());
-        assert!(validate_score_sanity(
-            md5,
-            500_000,
-            200,
-            150,
-            10,
-            0,
-            1,
-            5,
-            20,
-            MOD_EZ | MOD_HR,
-            "S",
-            true
-        )
-        .is_err());
-        assert!(validate_score_sanity(md5, -1, 200, 150, 10, 0, 1, 5, 20, 0, "S", true).is_err());
-        assert!(validate_score_sanity(md5, 500_000, 200, 0, 0, 0, 0, 0, 0, 0, "S", true).is_err());
-        assert!(has_unranked_mods(MOD_RELAX));
-        assert!(has_unranked_mods(MOD_SCOREV2));
-        assert!(!has_unranked_mods(8 | 16));
-    }
-
-    #[test]
-    fn score_feed_payload_has_embed_without_secrets() {
-        let event = ScoreFeedEvent {
-            user_id: 2,
-            username: "Player".to_string(),
-            country: "TH".to_string(),
-            beatmap_md5: "0123456789abcdef0123456789abcdef".to_string(),
-            beatmap_display: "Artist - Title [Insane]".to_string(),
-            set_id: 123,
-            stars: 5.25,
-            grade: "S".to_string(),
-            mods: 8 | 128,
-            pp: 210.4,
-            accuracy: 98.76,
-            max_combo: 1234,
-            mode: 0,
-            rx: true,
-        };
-        let payload = build_score_feed_payload(&event, Some("ALP"), 1, "https://example.invalid");
-        let text = payload.to_string();
-        assert!(text.contains("[ALP] Player (TH)"), "{text}");
-        assert!(text.contains("new #1"), "{text}");
-        assert!(text.contains("Artist - Title [Insane]"), "{text}");
-        assert!(text.contains("210pp") && text.contains("98.76%"), "{text}");
-        assert!(text.contains("RX"), "{text}");
-        assert!(
-            text.contains("assets.ppy.sh/beatmaps/123/covers/list.jpg"),
-            "{text}"
-        );
-        assert!(
-            text.contains("https://example.invalid/?beatmap=0123456789abcdef0123456789abcdef"),
-            "{text}"
-        );
-        assert!(!text.contains("webhooks"), "{text}");
-    }
-
-    #[test]
-    fn submitted_mode_must_match_beatmap_difficulty_mode_except_std_converts() {
-        // osu!standard difficulties (mode 0) convert to every mode.
-        for submitted in 0..=3 {
-            assert!(beatmap_mode_permits_submission(0, submitted));
-        }
-        // Subsidiary difficulties only permit their own mode.
-        for beatmap_mode in 1..=3_i64 {
-            for submitted in 0..=3_i64 {
-                assert_eq!(
-                    beatmap_mode_permits_submission(beatmap_mode, submitted),
-                    beatmap_mode == submitted,
-                    "beatmap_mode={beatmap_mode} submitted={submitted}"
-                );
-            }
-        }
-    }
 }

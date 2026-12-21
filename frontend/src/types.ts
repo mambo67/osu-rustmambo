@@ -445,3 +445,31 @@ export interface InviteCodeRow {
   revoked: boolean;
   created_at: string;
 }
+
+export interface RankRequestRow {
+  id: number;
+  artist: string;
+  title: string;
+  version: string;
+  stars?: number;
+  requester_username: string;
+  target_status: number;
+  note: string;
+}
+
+export interface ScoreFlagRow {
+  id: number;
+  score_id: number;
+  user_id: number;
+  user_role: string;
+  username: string;
+  artist: string;
+  title: string;
+  version: string;
+  flag_type: string;
+  severity: string;
+  details: string;
+  pp?: number;
+  accuracy?: number;
+  has_replay: boolean;
+}
