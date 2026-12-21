@@ -1,17 +1,12 @@
 import { FormEvent, useCallback, useEffect, useRef, useState } from "react";
 
-import {
-  adminBusyLabel,
-  adminHttpErrorMessage,
-  isExpiredSessionStatus,
-} from "./admin";
+import { isExpiredSessionStatus } from "./admin";
 import {
   dashboardViewFromResults,
-  fetchAuditLog,
   loadDashboardResults,
   readResponseJson,
-  restrictUser,
 } from "./api";
+import { useAdminActions } from "./hooks/useAdminActions";
 import { AuthCard } from "./components/AuthCard";
 import { BeatmapBrowser } from "./components/BeatmapBrowser";
 import { BeatmapView } from "./components/BeatmapView";
@@ -28,16 +23,10 @@ import { LiveScoreFeed } from "./components/LiveScoreFeed";
 import { StaffPanel } from "./components/StaffPanel";
 import { ProfileRequests, type ProfileState } from "./profile";
 import type {
-  AdminBusy,
-  AdminStatus,
-  AuditLogEntry,
   AuthUser,
-  BeatmapRow,
-  InviteCodeRow,
   LeaderboardRow,
   OnlinePlayer,
   RecentScoreActivity,
-  RoleName,
   ServerStats,
 } from "./types";
 import { buildDevserverCommand, resolveRulesetTab } from "./utils";
@@ -159,17 +148,7 @@ export default function App() {
   const [resetNewPassword, setResetNewPassword] = useState("");
   const [authBusy, setAuthBusy] = useState(false);
   const [statusMsg, setStatusMsg] = useState<{ ok: boolean; text: string } | null>(null);
-  const [invites, setInvites] = useState<InviteCodeRow[]>([]);
-  const [issuedResetToken, setIssuedResetToken] = useState<{
-    username: string;
-    token: string;
-  } | null>(null);
-
-  const [adminUsers, setAdminUsers] = useState<AuthUser[]>([]);
-  const [auditLog, setAuditLog] = useState<AuditLogEntry[]>([]);
-  const [beatmaps, setBeatmaps] = useState<BeatmapRow[]>([]);
-  const [adminStatus, setAdminStatus] = useState<AdminStatus | null>(null);
-  const [adminBusy, setAdminBusy] = useState<AdminBusy>(null);
+  const resetAdminRef = useRef<() => void>(() => {});
 
   const isStaff = currentUser?.role === "owner" || currentUser?.role === "admin";
   const isOwner = currentUser?.role === "owner";
@@ -246,8 +225,7 @@ export default function App() {
     }
     setToken("");
     setCurrentUser(null);
-    setAdminUsers([]);
-    setBeatmaps([]);
+    resetAdminRef.current();
     if (message) {
       setStatusMsg({ ok: false, text: message });
     }
@@ -337,43 +315,33 @@ export default function App() {
     [clearSession],
   );
 
-  const loadStaffData = useCallback(
-    async (activeToken: string) => {
-      if (!activeToken) return;
-      try {
-        const [uRes, bRes] = await Promise.all([
-          fetch("/api/admin/users", {
-            headers: { Authorization: `Bearer ${activeToken}` },
-          }),
-          fetch("/api/beatmaps"),
-        ]);
-        if (isExpiredSessionStatus(uRes.status)) {
-          clearSession("Your session expired. Please log in again.");
-          return;
-        }
-        if (uRes.ok) {
-          const users = await readResponseJson<AuthUser[]>(uRes);
-          if (Array.isArray(users)) setAdminUsers(users);
-        }
-        if (bRes.ok) {
-          const rows = await readResponseJson<BeatmapRow[]>(bRes);
-          if (Array.isArray(rows)) setBeatmaps(rows);
-        }
-        const audit = await fetchAuditLog(activeToken);
-        if (audit.ok) setAuditLog(audit.data);
-        const invRes = await fetch("/api/admin/invites", {
-          headers: { Authorization: `Bearer ${activeToken}` },
-        });
-        if (invRes.ok) {
-          const body = await readResponseJson<{ invites?: InviteCodeRow[] }>(invRes);
-          if (Array.isArray(body?.invites)) setInvites(body.invites);
-        }
-      } catch {
-        // Ignore transient staff panel error
-      }
-    },
-    [clearSession],
-  );
+  const {
+    invites,
+    issuedResetToken,
+    setIssuedResetToken,
+    adminUsers,
+    auditLog,
+    beatmaps,
+    adminStatus,
+    adminBusy,
+    setAdminStatus,
+    setAdminBusy,
+    resetAdminState,
+    loadStaffData,
+    handleRoleChange,
+    handleCreateInvite,
+    handleRevokeInvite,
+    handleIssueResetToken,
+    handleRestrictChange,
+    handleBeatmapStatusChange,
+    handleSyncAllBeatmaps,
+  } = useAdminActions({
+    token,
+    clearSession,
+    refreshView,
+    loadMe,
+  });
+  resetAdminRef.current = resetAdminState;
 
   function openProfile(userId: number, selectedMode = mode, selectedRx = rx) {
     const normalizedRx = selectedMode === 0 && selectedRx;
@@ -466,8 +434,7 @@ export default function App() {
     if (isStaff && token) {
       loadStaffData(token);
     } else {
-      setAdminUsers([]);
-      setBeatmaps([]);
+      resetAdminState();
     }
   }, [isStaff, token, loadStaffData]);
 
@@ -538,287 +505,6 @@ export default function App() {
     clearSession();
     setAdminStatus(null);
     setAdminBusy(null);
-  }
-
-  async function handleRoleChange(userId: number, role: RoleName) {
-    if (adminBusy !== null) return;
-    setAdminBusy("role");
-    setAdminStatus({ tone: "info", text: adminBusyLabel("role") });
-    try {
-      const res = await fetch(`/api/admin/users/${userId}/role`, {
-        method: "PATCH",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${token}`,
-        },
-        body: JSON.stringify({ role }),
-      });
-      const data = await readResponseJson<{
-        user?: AuthUser;
-        error?: string;
-      }>(res);
-      if (!res.ok) {
-        if (isExpiredSessionStatus(res.status)) {
-          clearSession("Your session expired. Please log in again.");
-        }
-        setAdminStatus({
-          tone: "error",
-          text: adminHttpErrorMessage(
-            res.status,
-            "Failed to update role",
-            data?.error,
-          ),
-        });
-        return;
-      }
-      if (!data?.user) {
-        setAdminStatus({
-          tone: "error",
-          text: "Role update returned an invalid response",
-        });
-        return;
-      }
-      setAdminStatus({
-        tone: "success",
-        text: `Updated ${data.user.username} to ${data.user.role.toUpperCase()}`,
-      });
-      refreshView();
-      await Promise.all([
-        loadStaffData(token),
-        loadMe(token),
-      ]);
-    } catch {
-      setAdminStatus({
-        tone: "error",
-        text: "Network error while updating role. Please try again.",
-      });
-    } finally {
-      setAdminBusy(null);
-    }
-  }
-
-  async function handleCreateInvite() {
-    if (adminBusy !== null) return;
-    setAdminBusy("role");
-    try {
-      const res = await fetch("/api/admin/invites", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${token}`,
-        },
-        body: JSON.stringify({}),
-      });
-      if (isExpiredSessionStatus(res.status)) {
-        clearSession("Your session expired. Please log in again.");
-        return;
-      }
-      if (!res.ok) {
-        setAdminStatus({ tone: "error", text: "Failed to create invite code" });
-        return;
-      }
-      const data = await readResponseJson<{ code?: string }>(res);
-      setAdminStatus({
-        tone: "success",
-        text: data?.code ? `Created invite: ${data.code}` : "Invite created",
-      });
-      await loadStaffData(token);
-    } catch {
-      setAdminStatus({ tone: "error", text: "Network error while creating invite." });
-    } finally {
-      setAdminBusy(null);
-    }
-  }
-
-  async function handleRevokeInvite(code: string) {
-    if (adminBusy !== null) return;
-    setAdminBusy("role");
-    try {
-      const res = await fetch(`/api/admin/invites/${encodeURIComponent(code)}`, {
-        method: "DELETE",
-        headers: { Authorization: `Bearer ${token}` },
-      });
-      if (isExpiredSessionStatus(res.status)) {
-        clearSession("Your session expired. Please log in again.");
-        return;
-      }
-      setAdminStatus(
-        res.ok
-          ? { tone: "success", text: `Revoked invite ${code}` }
-          : { tone: "error", text: "Failed to revoke invite code" },
-      );
-      await loadStaffData(token);
-    } catch {
-      setAdminStatus({ tone: "error", text: "Network error while revoking invite." });
-    } finally {
-      setAdminBusy(null);
-    }
-  }
-
-  async function handleIssueResetToken(userId: number, username: string) {
-    if (adminBusy !== null) return;
-    setAdminBusy("role");
-    try {
-      const res = await fetch(`/api/admin/users/${userId}/reset-token`, {
-        method: "POST",
-        headers: { Authorization: `Bearer ${token}` },
-      });
-      if (isExpiredSessionStatus(res.status)) {
-        clearSession("Your session expired. Please log in again.");
-        return;
-      }
-      const data = await readResponseJson<{ token?: string; error?: string }>(res);
-      if (!res.ok || !data?.token) {
-        setAdminStatus({
-          tone: "error",
-          text: data?.error ?? "Failed to issue reset token",
-        });
-        return;
-      }
-      setIssuedResetToken({ username, token: data.token });
-      setAdminStatus({ tone: "success", text: `Issued reset token for ${username}` });
-      await loadStaffData(token);
-    } catch {
-      setAdminStatus({ tone: "error", text: "Network error while issuing reset token." });
-    } finally {
-      setAdminBusy(null);
-    }
-  }
-
-  async function handleRestrictChange(userId: number, restricted: boolean) {
-    if (adminBusy !== null) return;
-    setAdminBusy("restrict");
-    setAdminStatus({ tone: "info", text: adminBusyLabel("restrict") });
-    try {
-      const result = await restrictUser(token, userId, restricted);
-      if (!result.ok) {
-        if (isExpiredSessionStatus(result.error.status ?? 0)) {
-          clearSession("Your session expired. Please log in again.");
-        }
-        setAdminStatus({
-          tone: "error",
-          text: adminHttpErrorMessage(
-            result.error.status ?? 0,
-            "Failed to update restriction",
-            result.error.message,
-          ),
-        });
-        return;
-      }
-      setAdminStatus({
-        tone: "success",
-        text: `${result.data.user.username} is now ${restricted ? "restricted" : "unrestricted"}`,
-      });
-      refreshView();
-      await loadStaffData(token);
-    } catch {
-      setAdminStatus({
-        tone: "error",
-        text: "Network error while updating restriction. Please try again.",
-      });
-    } finally {
-      setAdminBusy(null);
-    }
-  }
-
-  async function handleBeatmapStatusChange(md5: string, status: number) {
-    if (adminBusy !== null) return;
-    setAdminBusy("beatmap");
-    setAdminStatus({ tone: "info", text: adminBusyLabel("beatmap") });
-    try {
-      const res = await fetch(`/api/admin/beatmaps/${md5}/status`, {
-        method: "PATCH",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${token}`,
-        },
-        body: JSON.stringify({ status }),
-      });
-      const data = await readResponseJson<{
-        beatmap?: BeatmapRow;
-        error?: string;
-      }>(res);
-      if (!res.ok) {
-        if (isExpiredSessionStatus(res.status)) {
-          clearSession("Your session expired. Please log in again.");
-        }
-        setAdminStatus({
-          tone: "error",
-          text: adminHttpErrorMessage(
-            res.status,
-            "Failed to update beatmap status",
-            data?.error,
-          ),
-        });
-        return;
-      }
-      if (!data?.beatmap) {
-        setAdminStatus({
-          tone: "error",
-          text: "Beatmap update returned an invalid response",
-        });
-        return;
-      }
-      setAdminStatus({
-        tone: "success",
-        text: `Updated ${data.beatmap.title} status`,
-      });
-      refreshView();
-      await loadStaffData(token);
-    } catch {
-      setAdminStatus({
-        tone: "error",
-        text: "Network error while updating beatmap status. Please try again.",
-      });
-    } finally {
-      setAdminBusy(null);
-    }
-  }
-
-  async function handleSyncAllBeatmaps() {
-    if (adminBusy !== null) return;
-    setAdminBusy("sync");
-    setAdminStatus({ tone: "info", text: adminBusyLabel("sync") });
-    try {
-      const res = await fetch("/api/beatmaps/sync", {
-        method: "POST",
-        headers: { Authorization: `Bearer ${token}` },
-      });
-      const data = await readResponseJson<{
-        synced?: number;
-        error?: string;
-      }>(res);
-      if (!res.ok) {
-        if (isExpiredSessionStatus(res.status)) {
-          clearSession("Your session expired. Please log in again.");
-        }
-        setAdminStatus({
-          tone: "error",
-          text: adminHttpErrorMessage(res.status, "Sync failed", data?.error),
-        });
-        return;
-      }
-      if (typeof data?.synced !== "number") {
-        setAdminStatus({
-          tone: "error",
-          text: "Beatmap sync returned an invalid response",
-        });
-        return;
-      }
-      setAdminStatus({
-        tone: "success",
-        text: `Synced ${data.synced} beatmap(s) from Bancho`,
-      });
-      refreshView();
-      await loadStaffData(token);
-    } catch {
-      setAdminStatus({
-        tone: "error",
-        text: "Network error while syncing beatmaps. Please try again.",
-      });
-    } finally {
-      setAdminBusy(null);
-    }
   }
 
   return (

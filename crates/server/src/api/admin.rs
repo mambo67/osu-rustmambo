@@ -266,22 +266,29 @@ async fn pp_recalc_inner(state: &AppState, beatmap_md5: &str) -> Result<(), Stri
     // Compute everything first (no DB transaction held); any failure aborts
     // the whole recalculation so no half-updated PP is written.
     let mut updates = Vec::with_capacity(scores.len());
-    for (score_id, _user_id, _mode, mods, max_combo, accuracy, count_miss) in scores {
+    for score in scores {
         let _cpu = state.acquire_cpu_permit().await;
         let calc_path = path.clone();
+        let hits = osu_aio_core::PpHitResults {
+            n300: score.count_300.max(0) as u32,
+            n100: score.count_100.max(0) as u32,
+            n50: score.count_50.max(0) as u32,
+            n_geki: score.count_geki.max(0) as u32,
+            n_katu: score.count_katu.max(0) as u32,
+            misses: score.count_miss.max(0) as u32,
+        };
         let summary = tokio::task::spawn_blocking(move || {
-            osu_aio_core::calculate_pp_from_file(
+            osu_aio_core::calculate_pp_from_file_with_hits(
                 &calc_path,
-                mods as u32,
-                max_combo as u32,
-                accuracy,
-                count_miss as u32,
+                score.mods as u32,
+                score.max_combo.max(0) as u32,
+                hits,
             )
         })
         .await
         .map_err(|e| e.to_string())?
         .map_err(|e| e.to_string())?;
-        updates.push((score_id, summary.pp));
+        updates.push((score.id, summary.pp));
     }
     let applied = state
         .db

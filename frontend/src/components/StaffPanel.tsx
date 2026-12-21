@@ -10,7 +10,9 @@ import type {
   AuthUser,
   BeatmapRow,
   InviteCodeRow,
+  RankRequestRow,
   RoleName,
+  ScoreFlagRow,
 } from "../types";
 import { CountryChip, RoleBadge } from "./Badges";
 
@@ -74,8 +76,8 @@ export function StaffPanel({
   const busy = adminBusy !== null;
   const { t } = useI18n();
   const [announcement, setAnnouncement] = useState(currentAnnouncement ?? "");
-  const [rankRequests, setRankRequests] = useState<any[]>([]);
-  const [flags, setFlags] = useState<any[]>([]);
+  const [rankRequests, setRankRequests] = useState<RankRequestRow[]>([]);
+  const [flags, setFlags] = useState<ScoreFlagRow[]>([]);
   const [inspectId, setInspectId] = useState<number|null>(null);
   useEffect(() => {
     setAnnouncement(currentAnnouncement ?? "");
@@ -378,7 +380,7 @@ export function StaffPanel({
               </tr>
             </thead>
             <tbody>
-              {rankRequests.map((r: any) => (
+              {rankRequests.map((r) => (
                 <tr key={r.id}>
                   <td>
                     {r.artist} - {r.title} [{r.version}]{" "}
@@ -432,7 +434,7 @@ export function StaffPanel({
               </tr>
             </thead>
             <tbody>
-              {flags.map((f: any) => (
+              {flags.map((f) => (
                 <tr key={f.id}>
                   <td>{f.username}</td>
                   <td>
