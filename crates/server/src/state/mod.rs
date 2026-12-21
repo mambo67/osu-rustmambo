@@ -258,6 +258,7 @@ pub struct AppState {
     pub semaphore_wait_count: Arc<AtomicU64>,
     pub sse_clients_connected: Arc<AtomicU64>,
     pub live_score_tx: tokio::sync::broadcast::Sender<LiveScoreEvent>,
+    pub shutdown_tx: tokio::sync::watch::Sender<bool>,
     /// Serializes match-history writes per room lifetime (match_id, generation).
     pub mp_persist_locks: MpPersistLocks,
     pub mp_room_generation: Arc<std::sync::atomic::AtomicU64>,
@@ -311,12 +312,21 @@ impl AppState {
             semaphore_wait_count: Arc::new(AtomicU64::new(0)),
             sse_clients_connected: Arc::new(AtomicU64::new(0)),
             live_score_tx: tokio::sync::broadcast::channel(64).0,
+            shutdown_tx: tokio::sync::watch::channel(false).0,
             mp_persist_locks: Arc::new(DashMap::new()),
             mp_room_generation: Arc::new(std::sync::atomic::AtomicU64::new(1)),
             mp_workers: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             mp_workers_done: Arc::new(tokio::sync::Notify::new()),
             mp_persist_failed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
+    }
+
+    pub fn signal_shutdown(&self) {
+        let _ = self.shutdown_tx.send(true);
+    }
+
+    pub fn subscribe_shutdown(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.shutdown_tx.subscribe()
     }
 
     /// Returns the cached failure kind for `key` if present and unexpired.

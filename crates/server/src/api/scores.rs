@@ -406,29 +406,43 @@ impl Drop for SseGuard {
 }
 pub async fn scores_stream(State(state): State<AppState>) -> Response {
     use std::sync::atomic::Ordering;
+    if *state.shutdown_tx.borrow() {
+        return json_error(StatusCode::SERVICE_UNAVAILABLE, "server shutting down");
+    }
     if state.sse_clients_connected.fetch_add(1, Ordering::Relaxed) >= 64 {
         state.sse_clients_connected.fetch_sub(1, Ordering::Relaxed);
         return json_error(StatusCode::SERVICE_UNAVAILABLE, "too many stream clients");
     }
     let guard = SseGuard(state.sse_clients_connected.clone());
     let rx = state.live_score_tx.subscribe();
-    let stream = futures_util::stream::unfold((rx, guard), |(mut rx, guard)| async move {
-        loop {
-            match rx.recv().await {
-                Ok(ev) => {
-                    let data = serde_json::to_string(&ev).unwrap_or_default();
-                    return Some((
-                        Ok::<_, std::convert::Infallible>(
-                            axum::response::sse::Event::default().data(data),
-                        ),
-                        (rx, guard),
-                    ));
-                }
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
+    let shutdown_rx = state.subscribe_shutdown();
+    let stream = futures_util::stream::unfold(
+        (rx, shutdown_rx, guard),
+        |(mut rx, mut shutdown_rx, guard)| async move {
+            if *shutdown_rx.borrow() {
+                return None;
             }
-        }
-    });
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = shutdown_rx.changed() => return None,
+                    recv = rx.recv() => match recv {
+                        Ok(ev) => {
+                            let data = serde_json::to_string(&ev).unwrap_or_default();
+                            return Some((
+                                Ok::<_, std::convert::Infallible>(
+                                    axum::response::sse::Event::default().data(data),
+                                ),
+                                (rx, shutdown_rx, guard),
+                            ));
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
+                    }
+                }
+            }
+        },
+    );
     axum::response::sse::Sse::new(stream)
         .keep_alive(
             axum::response::sse::KeepAlive::new().interval(std::time::Duration::from_secs(15)),

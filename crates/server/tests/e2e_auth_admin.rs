@@ -1755,3 +1755,78 @@ async fn metrics_token_file_and_restricted_delete_guard() {
     handle.abort();
     let _ = std::fs::remove_dir_all(&base_dir);
 }
+
+#[tokio::test]
+async fn graceful_shutdown_closes_active_sse_stream_promptly() {
+    use std::sync::atomic::Ordering;
+
+    let unique = format!(
+        "osu_rustmambo_sse_shutdown_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let base_dir = std::env::temp_dir().join(unique);
+    let data_dir = base_dir.join("data");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    let db_path = data_dir.join("test.db");
+    let config = osu_aio_core::ServerConfig {
+        server_name: "osu!RustMambo-QA".to_string(),
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        domain: "localhost".to_string(),
+        database_url: format!("sqlite://{}", db_path.display()),
+        data_dir: data_dir.to_string_lossy().to_string(),
+        ..Default::default()
+    };
+    let db = osu_aio_core::Database::connect(&config.database_url)
+        .await
+        .unwrap();
+    let state = osu_aio_server::state::AppState::new(config, db);
+    let app = osu_aio_server::build_router(state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let shutdown_state = state.clone();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .with_graceful_shutdown(async move {
+            let _ = shutdown_rx.await;
+            shutdown_state.signal_shutdown();
+        })
+        .await;
+    });
+
+    let client = reqwest::Client::new();
+    let mut sse_res = client
+        .get(format!("http://{addr}/api/scores/stream"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sse_res.status(), 200);
+    assert_eq!(state.sse_clients_connected.load(Ordering::Relaxed), 1);
+
+    let _ = shutdown_tx.send(());
+    tokio::time::timeout(std::time::Duration::from_secs(2), server)
+        .await
+        .expect("server must shut down promptly with active SSE client")
+        .unwrap();
+
+    // Stream must terminate cleanly with EOF and release the gauge.
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_secs(2), sse_res.chunk())
+            .await
+            .expect("SSE stream must close promptly")
+            .unwrap()
+            .is_none()
+    );
+    drop(sse_res);
+    assert_eq!(state.sse_clients_connected.load(Ordering::Relaxed), 0);
+
+    let _ = std::fs::remove_dir_all(&base_dir);
+}
