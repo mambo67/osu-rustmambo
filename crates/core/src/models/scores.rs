@@ -264,3 +264,19 @@ pub struct ScoreFlagEntry {
     pub reviewed_by: Option<i64>,
     pub reviewed_at: Option<String>,
 }
+
+/// Minimal score columns required to recompute classic osu!stable PP from a `.osu` file.
+#[derive(Debug, Clone, FromRow)]
+pub struct PpRecalcScoreRow {
+    pub id: i64,
+    pub user_id: i64,
+    pub mode: i64,
+    pub mods: i64,
+    pub max_combo: i64,
+    pub count_300: i64,
+    pub count_100: i64,
+    pub count_50: i64,
+    pub count_geki: i64,
+    pub count_katu: i64,
+    pub count_miss: i64,
+}

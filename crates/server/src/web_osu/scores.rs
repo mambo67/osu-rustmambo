@@ -154,6 +154,29 @@ fn format_osu_score_line(data_dir: &str, s: &BeatmapScoreEntry) -> String {
     )
 }
 
+const MAX_SUBMIT_REPLAY_BYTES: usize = 10 * 1024 * 1024; // 10 MiB
+
+async fn write_replay_atomic(replay_path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    let parent = replay_path
+        .parent()
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let fname = replay_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("replay.osr");
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_path = parent.join(format!("{fname}.tmp.{}.{nanos}", std::process::id()));
+    tokio::fs::write(&tmp_path, bytes).await?;
+    if let Err(err) = tokio::fs::rename(&tmp_path, replay_path).await {
+        let _ = tokio::fs::remove_file(&tmp_path).await;
+        return Err(err);
+    }
+    Ok(())
+}
+
 /// `/web/osu-submit-modular-selector.php` — decrypts submitted score, computes PP via `rosu-pp`,
 /// stores score & replay, updates player stats, and returns the osu!stable chart response.
 pub async fn submit_score(
@@ -171,16 +194,50 @@ pub async fn submit_score(
     let mut replay_bytes: Option<Vec<u8>> = None;
     let mut quit_flag = false;
 
-    while let Ok(Some(field)) = multipart.next_field().await {
+    loop {
+        let next = multipart.next_field().await;
+        let field = match next {
+            Ok(Some(f)) => f,
+            Ok(None) => break,
+            Err(err) => {
+                warn!("rejected malformed or oversized multipart score submission: {err}");
+                state
+                    .scores_rejected_total
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let status = if err.status() == StatusCode::PAYLOAD_TOO_LARGE {
+                    StatusCode::PAYLOAD_TOO_LARGE
+                } else {
+                    StatusCode::BAD_REQUEST
+                };
+                return (status, "error: no").into_response();
+            }
+        };
         let name = field.name().unwrap_or_default().to_string();
         let has_filename = field.file_name().is_some();
 
         match name.as_str() {
-            "score" if has_filename => {
-                if let Ok(bytes) = field.bytes().await {
+            "score" if has_filename => match field.bytes().await {
+                Ok(bytes) => {
+                    if bytes.len() > MAX_SUBMIT_REPLAY_BYTES {
+                        warn!(
+                            size = bytes.len(),
+                            "rejected oversized replay upload on submit_score"
+                        );
+                        state
+                            .scores_rejected_total
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        return (StatusCode::PAYLOAD_TOO_LARGE, "error: no").into_response();
+                    }
                     replay_bytes = Some(bytes.to_vec());
                 }
-            }
+                Err(err) => {
+                    warn!("failed reading replay multipart field: {err}");
+                    state
+                        .scores_rejected_total
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    return (StatusCode::BAD_REQUEST, "error: no").into_response();
+                }
+            },
             "score" => {
                 if let Ok(text) = field.text().await {
                     score_b64 = Some(text);
@@ -505,13 +562,20 @@ pub async fn submit_score(
         let pp_start = std::time::Instant::now();
         let pp_result = {
             let _cpu = state.acquire_cpu_permit().await;
+            let hits = osu_aio_core::PpHitResults {
+                n300: count_300 as u32,
+                n100: count_100 as u32,
+                n50: count_50 as u32,
+                n_geki: count_geki as u32,
+                n_katu: count_katu as u32,
+                misses: count_miss as u32,
+            };
             tokio::task::spawn_blocking(move || {
-                calculate_pp_from_file(
+                osu_aio_core::calculate_pp_from_file_with_hits(
                     &pp_path,
                     mods as u32,
                     max_combo as u32,
-                    accuracy,
-                    count_miss as u32,
+                    hits,
                 )
             })
             .await
@@ -802,7 +866,9 @@ pub async fn submit_score(
             if let Some(parent) = replay_path.parent() {
                 let _ = tokio::fs::create_dir_all(parent).await;
             }
-            let _ = tokio::fs::write(&replay_path, &bytes).await;
+            if let Err(e) = write_replay_atomic(&replay_path, &bytes).await {
+                warn!(score_id = outcome.score_id, error = %e, "failed writing replay file atomically");
+            }
         }
     }
 
