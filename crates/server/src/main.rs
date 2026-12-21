@@ -63,11 +63,16 @@ async fn main() -> anyhow::Result<()> {
     // expired in-memory state.
     {
         let state = state.clone();
+        let mut shutdown_rx = state.subscribe_shutdown();
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(std::time::Duration::from_secs(30));
             let mut sweep_counter = 0u32;
             loop {
-                tick.tick().await;
+                tokio::select! {
+                    biased;
+                    _ = shutdown_rx.changed() => break,
+                    _ = tick.tick() => {}
+                }
                 let reaped = state.reap_stale_sessions(chrono::Duration::seconds(90));
                 if reaped > 0 {
                     info!(reaped, "reaped stale Bancho sessions");
@@ -90,11 +95,15 @@ async fn main() -> anyhow::Result<()> {
     );
     info!("osu!stable client launch flag: -devserver {bind_addr}");
 
+    let shutdown_state = state.clone();
     axum::serve(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
-    .with_graceful_shutdown(shutdown_signal())
+    .with_graceful_shutdown(async move {
+        shutdown_signal().await;
+        shutdown_state.signal_shutdown();
+    })
     .await?;
 
     match state
