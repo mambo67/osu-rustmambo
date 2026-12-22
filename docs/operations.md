@@ -173,6 +173,85 @@ restore time and recovery point. Use encrypted storage with a separately
 retained recovery key and independent retention. A provider-managed backup
 needs confirmation from the provider even when no local scheduler is present.
 
+##### Encrypted upload and failure alerts
+
+Run from a checkout with Python 3.11+, age, rclone and the migration files.
+The two shell entry points load `scripts/offsite.py`, `scripts/snapshot.py`
+and `scripts/recovery_schema.py`. A scheduler must include the tool directories
+in its PATH. Use the account that owns the backup files. Configure a dedicated
+remote prefix and a public age recipient outside the checkout. Keep the
+decryption identity separately on a recovery machine.
+
+```bash
+export REMOTE_NAME=backup
+export REMOTE_PATH=example/server-snapshots
+export RECIPIENT_FILE="$HOME/.config/backup/age-recipient.txt"
+export OFFSITE_DISCORD_WEBHOOK_FILE="$HOME/.config/backup/discord-webhook.txt"
+scripts/offsite-backup.sh
+```
+
+These are example settings. The uploader has no default remote or recipient.
+Supply one native public recipient from `age-keygen -y`. Store only the
+Discord webhook URL in a regular file owned by the backup account, mode
+0600 or 0400, outside the repository. The file must contain a standard
+`https://discord.com/api/webhooks/ID/TOKEN` URL. Do not put the URL in a
+command, cron line or log. Unset the webhook file variable to disable alerts.
+The uploader sends one failure message per failed run, limited to the
+phase, validated UTC stamp and exit code. Mentions are disabled. A webhook
+timeout, rejected URL or HTTP error records `discord=failed` and preserves
+the original failure code. Monitor the scheduler separately for missed runs,
+startup errors and invalid command arguments.
+
+The uploader selects the newest UTC directory under `daily-backups/` or the
+one named by `--stamp YYYYMMDD-HHMMSS`. It includes matching `extras/` when
+present. It validates manifests and the SQLite ledger, then encrypts on
+private temporary storage. The remote layout is
+`<prefix>/<stamp>/rustmambo-<stamp>.tar.gz.age` and a sibling `.sha256`.
+Allow temporary space for the plaintext, encrypted output and readback.
+
+* On upload and before skipping an existing pair, rclone reads the **full**
+  encrypted object back. The verifier checks the age header and the exact
+  filename and SHA256. This costs one additional download per run.
+* Uploads made by this version also save a private receipt in `ops/offsite/`
+  binding the ciphertext digest to the recipient and input manifests. Keep
+  this directory across upgrades. A legacy pair without a receipt can pass
+  the consistency check (`receipt=0`). The checksum alone cannot prove its
+  origin, recipient or decryptability. Run an independent restore drill.
+* An incomplete pair, changed receipt, failed readback or malformed checksum
+  stops the job. Inspect `ops/offsite/offsite-backup.log`. Preserve the remote
+  files and confirm the intended key and snapshot before using
+  `--stamp <stamp> --force` to replace a pair. A replacement is not atomic.
+* Only a verified new upload triggers remote retention. `RETENTION_DAYS`
+  defaults to 30 and `MIN_KEEP` to 7. Both must be positive. Retain the newest
+  stamps and the current upload. Before pruning, check that each protected
+  stamp contains a complete pair of nonempty files. This listing check does
+  not re-download older archives. Only delete the two named files in an
+  expired directory with exactly that pair. A skip does not prune.
+* A concurrent invocation fails immediately on the shared lock. Do not
+  schedule both the site helper and this replacement. No cron job is
+  installed by these scripts.
+
+##### Restore and sandbox verification
+
+```bash
+# Offline pack into a new, private directory. No alert or remote access.
+out=$(mktemp -d)
+scripts/offsite-backup.sh --pack-only "$out"
+scripts/verify-offsite-restore.sh --local-dir "$out" --identity "$identity"
+
+# On a recovery host with its own read access and offline identity
+scripts/verify-offsite-restore.sh --remote "$REMOTE_NAME" --remote-path "$REMOTE_PATH" \
+  --stamp "$stamp" --identity "$identity"
+
+# Disposable data, new keys, a local rclone alias and mock Discord transport
+python3 -B scripts/test-offsite.py
+```
+
+A successful drill prints `RESTORE_DRILL_OK`. It checks the outer digest,
+decryption, safe extraction, full manifests, SQLite integrity, foreign keys,
+reviewed migration checksums and media archives. It never replaces live data.
+Pack-only and restore drills do not send notifications.
+
 #### Release rollback matrix (sandbox only)
 
 Run Python 3.11+ and GNU `readelf` in the development checkout. Use the original
