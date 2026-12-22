@@ -20,3 +20,10 @@ config.toml
 frontend/dist
 frontend/tsconfig.tsbuildinfo
 **/__pycache__
+**/*.tar.gz.age
+**/*.tar.gz.age.sha256
+**/age-recipient.txt
+**/age-identity.txt
+**/RECOVERY-KEY-*.txt
+**/rclone.conf
+**/discord-webhook.txt
