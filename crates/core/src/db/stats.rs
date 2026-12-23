@@ -223,28 +223,27 @@ impl Database {
     }
 
     pub(super) async fn rebuild_stats(&self, rebuild_totals: bool) -> Result<(), CoreError> {
-        let mut conn = self.pool.acquire().await?;
-        sqlx::query("BEGIN IMMEDIATE").execute(&mut *conn).await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
 
         let res: Result<(), CoreError> = async {
             if rebuild_totals {
                 sqlx::raw_sql(include_str!("../rebuild_standard_totals.sql"))
-                    .execute(&mut *conn)
+                    .execute(&mut *tx)
                     .await?;
             }
             let rows: Vec<(i64, i64)> =
                 sqlx::query_as("SELECT user_id, mode FROM user_stats WHERE user_id != 1")
-                    .fetch_all(&mut *conn)
+                    .fetch_all(&mut *tx)
                     .await?;
             for (user_id, mode) in rows {
-                Self::recompute_user_mode_stats_on_conn(&mut conn, user_id, mode, true).await?;
+                Self::recompute_user_mode_stats_on_conn(&mut tx, user_id, mode, true).await?;
             }
             let rx_users: Vec<(i64,)> =
                 sqlx::query_as("SELECT user_id FROM user_stats_rx WHERE user_id != 1")
-                    .fetch_all(&mut *conn)
+                    .fetch_all(&mut *tx)
                     .await?;
             for (user_id,) in rx_users {
-                Self::recompute_user_rx_stats_on_conn(&mut conn, user_id, true).await?;
+                Self::recompute_user_rx_stats_on_conn(&mut tx, user_id, true).await?;
             }
             Ok(())
         }
@@ -252,13 +251,10 @@ impl Database {
 
         match res {
             Ok(()) => {
-                sqlx::query("COMMIT").execute(&mut *conn).await?;
+                tx.commit().await?;
                 Ok(())
             }
-            Err(e) => {
-                let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
-                Err(e)
-            }
+            Err(e) => Err(e),
         }
     }
 

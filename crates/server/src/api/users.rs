@@ -25,9 +25,8 @@ use crate::state::AppState;
 #[allow(unused_imports)]
 use super::{
     extract_bearer_token, extract_client_ip, hash_password_blocking, internal_error, is_valid_md5,
-    json_error, parse_country_filter, parse_rx_flag, replay_file_exists, require_auth_user,
-    require_staff, serialize_private_user, serialize_public_user, serialize_user_score,
-    verify_password_blocking,
+    json_error, parse_country_filter, parse_rx_flag, require_auth_user, require_staff,
+    serialize_private_user, serialize_public_user, serialize_user_score, verify_password_blocking,
 };
 
 #[derive(Debug, Deserialize)]
@@ -117,32 +116,33 @@ pub async fn get_user(
         .ok()
         .flatten()
         .map(|c| serde_json::json!({ "id": c.id, "tag": c.tag, "name": c.name }));
-    let top_scores: Vec<serde_json::Value> = state
+    let top = state
         .db
         .get_user_top_scores_for_ruleset(user.id, mode, rx, 10)
         .await
-        .unwrap_or_default()
-        .iter()
-        .map(|s| serialize_user_score(&state.config.data_dir, s))
-        .collect();
-    let recent_scores: Vec<serde_json::Value> = state
+        .unwrap_or_default();
+    let recent = state
         .db
         .get_user_recent_scores_for_ruleset(user.id, mode, rx, 10)
         .await
-        .unwrap_or_default()
-        .iter()
-        .map(|s| serialize_user_score(&state.config.data_dir, s))
-        .collect();
-
-    let (first_place_count, first_places_raw) = state
+        .unwrap_or_default();
+    let (first_place_count, first) = state
         .db
         .get_first_places(user.id, mode, rx, 10)
         .await
         .unwrap_or_default();
-    let first_places: Vec<serde_json::Value> = first_places_raw
-        .iter()
-        .map(|s| serialize_user_score(&state.config.data_dir, s))
-        .collect();
+    let available = crate::replay_availability::check(
+        &state.config.data_dir,
+        top.iter()
+            .chain(&recent)
+            .chain(&first)
+            .map(|s| (s.id, s.replay_hash.as_deref())),
+    )
+    .await;
+    let render = |s: &UserScoreEntry| serialize_user_score(s, available.contains(&s.id));
+    let top_scores: Vec<_> = top.iter().map(render).collect();
+    let recent_scores: Vec<_> = recent.iter().map(render).collect();
+    let first_places: Vec<_> = first.iter().map(render).collect();
     Json(serde_json::json!({
         "first_place_count": first_place_count,
         "first_places": first_places,

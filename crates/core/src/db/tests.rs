@@ -1241,3 +1241,150 @@ fn username_unicode_length() {
     assert_eq!("เหมียว".chars().count(), 6);
     assert!((2..=15).contains(&"เหมียว".chars().count()));
 }
+
+#[tokio::test]
+async fn round_a_concurrent_identical_scores_insert_once() {
+    let tmp_db = std::env::temp_dir().join(format!(
+        "osu_rounda_{}.db",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let db = Database::connect(&format!("sqlite://{}", tmp_db.display()))
+        .await
+        .unwrap();
+    let user = db
+        .create_user("RoundA", "rounda@example.com", "password123", "TH", false)
+        .await
+        .unwrap();
+    let input = NewScoreInput {
+        user_id: user.id,
+        beatmap_md5: "a".repeat(32),
+        mode: 0,
+        score: 12000,
+        max_combo: 10,
+        count_300: 10,
+        count_100: 0,
+        count_50: 0,
+        count_miss: 0,
+        count_katu: 0,
+        count_geki: 0,
+        perfect: false,
+        mods: 0,
+        grade: "X".into(),
+        accuracy: 100.0,
+        pp: 10.0,
+        passed: true,
+        beatmap_ranked: true,
+        verification_status: "simulated_verified".into(),
+        replay_hash: Some("hash-round-a".into()),
+    };
+    let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(8));
+    let mut handles = Vec::new();
+    for _ in 0..8 {
+        let (db2, inp, b) = (db.clone(), input.clone(), barrier.clone());
+        handles.push(tokio::spawn(async move {
+            b.wait().await;
+            db2.save_score_and_update_stats(&inp).await
+        }));
+    }
+    for h in handles {
+        let _ = h.await.unwrap();
+    }
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM scores WHERE user_id=?1")
+        .bind(user.id)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        count, 1,
+        "concurrent identical submissions must insert once"
+    );
+    let playcount: i64 =
+        sqlx::query_scalar("SELECT playcount FROM user_stats WHERE user_id=?1 AND mode=0")
+            .bind(user.id)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(playcount, 1);
+    drop(db);
+    let _ = std::fs::remove_file(&tmp_db);
+}
+
+#[tokio::test]
+async fn round_a_legit_same_score_different_hash_and_rx_duplicate() {
+    let tmp_db = std::env::temp_dir().join(format!(
+        "osu_rounda2_{}.db",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let db = Database::connect(&format!("sqlite://{}", tmp_db.display()))
+        .await
+        .unwrap();
+    let user = db
+        .create_user("RoundA2", "rounda2@example.com", "password123", "TH", false)
+        .await
+        .unwrap();
+    let base = NewScoreInput {
+        user_id: user.id,
+        beatmap_md5: "b".repeat(32),
+        mode: 0,
+        score: 12000,
+        max_combo: 10,
+        count_300: 10,
+        count_100: 0,
+        count_50: 0,
+        count_miss: 0,
+        count_katu: 0,
+        count_geki: 0,
+        perfect: false,
+        mods: 0,
+        grade: "X".into(),
+        accuracy: 100.0,
+        pp: 10.0,
+        passed: true,
+        beatmap_ranked: true,
+        verification_status: "simulated_verified".into(),
+        replay_hash: Some("h1".into()),
+    };
+    assert!(
+        !db.save_score_and_update_stats(&base)
+            .await
+            .unwrap()
+            .duplicate
+    );
+    let mut legit = base.clone();
+    legit.replay_hash = Some("h2".into());
+    assert!(
+        !db.save_score_and_update_stats(&legit)
+            .await
+            .unwrap()
+            .duplicate,
+        "same score different replay is legit"
+    );
+    let mut rx = base.clone();
+    rx.mods = 128;
+    rx.replay_hash = Some("h3".into());
+    rx.verification_status = "cursor_simulated".into();
+    assert!(!db.save_score_and_update_stats(&rx).await.unwrap().duplicate);
+    assert!(
+        db.save_score_and_update_stats(&rx).await.unwrap().duplicate,
+        "RX retry duplicate"
+    );
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM scores WHERE user_id=?1")
+        .bind(user.id)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 3);
+    let integrity: String = sqlx::query_scalar("PRAGMA integrity_check")
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(integrity, "ok");
+    drop(db);
+    let _ = std::fs::remove_file(&tmp_db);
+}

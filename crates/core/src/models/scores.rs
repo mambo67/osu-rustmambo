@@ -31,6 +31,8 @@ pub struct ScoreDetail {
     pub status: i64,
     pub verification_status: String,
     pub created_at: String,
+    #[serde(skip)]
+    pub replay_hash: Option<String>,
 }
 
 /// Cached beatmap metadata stored in SQLite.
@@ -107,6 +109,8 @@ pub struct BeatmapScoreEntry {
     pub pp: f64,
     pub verification_status: String,
     pub created_at: String,
+    #[serde(skip)]
+    pub replay_hash: Option<String>,
 }
 
 /// Score entry displayed on a user's Web UI profile.
@@ -128,6 +132,8 @@ pub struct UserScoreEntry {
     pub verification_status: String,
     pub ranking_eligible: bool,
     pub created_at: String,
+    #[serde(skip)]
+    pub replay_hash: Option<String>,
 }
 
 /// Public recent ranking-eligible score activity shown on the community homepage.
@@ -153,6 +159,8 @@ pub struct RecentScoreActivity {
     pub created_at: String,
     #[sqlx(default)]
     pub clan_tag: Option<String>,
+    #[serde(skip)]
+    pub replay_hash: Option<String>,
 }
 
 /// Public score metadata used to package raw LZMA replay frames as a `.osr` file download.
@@ -172,6 +180,7 @@ pub struct ReplayScoreMetadata {
     pub max_combo: i64,
     pub perfect: i64,
     pub mods: i64,
+    pub replay_hash: Option<String>,
 }
 
 /// Parameters for persisting a newly submitted play.
@@ -213,6 +222,7 @@ pub struct ScoreSubmissionOutcome {
     pub old_accuracy: f64,
     pub new_accuracy: f64,
     pub stats: UserStatsRecord,
+    pub duplicate: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
@@ -263,6 +273,8 @@ pub struct ScoreFlagEntry {
     pub created_at: String,
     pub reviewed_by: Option<i64>,
     pub reviewed_at: Option<String>,
+    #[serde(skip)]
+    pub replay_hash: Option<String>,
 }
 
 /// Minimal score columns required to recompute classic osu!stable PP from a `.osu` file.

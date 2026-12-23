@@ -38,7 +38,7 @@ impl Database {
         limit: i64,
     ) -> Result<Vec<ScoreFlagEntry>, CoreError> {
         let cond = if all { "1=1" } else { "f.status='pending'" };
-        let sql=format!("SELECT f.id,f.score_id,f.user_id,u.username,u.country,(u.restricted != 0) AS user_restricted,CASE WHEN (u.privileges & 64)!=0 THEN 'owner' WHEN (u.privileges & 48)!=0 THEN 'admin' ELSE 'player' END AS user_role,s.beatmap_md5,COALESCE(b.artist,'') AS artist,COALESCE(b.title,s.beatmap_md5) AS title,COALESCE(b.version,'Unknown') AS version,s.mode,s.mods,s.pp,s.accuracy,s.max_combo,s.grade,0 AS has_replay,f.flag_type,f.severity,f.details,f.status,f.created_at,f.reviewed_by,f.reviewed_at FROM score_flags f JOIN users u ON u.id=f.user_id JOIN scores s ON s.id=f.score_id LEFT JOIN beatmaps b ON b.md5=s.beatmap_md5 WHERE {cond} ORDER BY f.created_at DESC,f.id DESC LIMIT ?1");
+        let sql=format!("SELECT f.id,f.score_id,f.user_id,u.username,u.country,(u.restricted != 0) AS user_restricted,CASE WHEN (u.privileges & 64)!=0 THEN 'owner' WHEN (u.privileges & 48)!=0 THEN 'admin' ELSE 'player' END AS user_role,s.beatmap_md5,COALESCE(b.artist,'') AS artist,COALESCE(b.title,s.beatmap_md5) AS title,COALESCE(b.version,'Unknown') AS version,s.mode,s.mods,s.pp,s.accuracy,s.max_combo,s.grade,s.replay_hash,0 AS has_replay,f.flag_type,f.severity,f.details,f.status,f.created_at,f.reviewed_by,f.reviewed_at FROM score_flags f JOIN users u ON u.id=f.user_id JOIN scores s ON s.id=f.score_id LEFT JOIN beatmaps b ON b.md5=s.beatmap_md5 WHERE {cond} ORDER BY f.created_at DESC,f.id DESC LIMIT ?1");
         Ok(sqlx::query_as(&sql)
             .bind(limit.clamp(1, 100))
             .fetch_all(&self.pool)
@@ -153,8 +153,7 @@ impl Database {
         reason: &str,
     ) -> Result<Option<UserRecord>, CoreError> {
         use crate::models::is_owner;
-        let mut conn = self.pool.acquire().await?;
-        sqlx::query("BEGIN IMMEDIATE").execute(&mut *conn).await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let result: Result<Option<UserRecord>, CoreError> = async {
             if target_id == 1 {
                 return Err(CoreError::Validation(
@@ -168,7 +167,7 @@ impl Database {
             }
             let target = sqlx::query_as::<_, UserRecord>("SELECT * FROM users WHERE id = ?1")
                 .bind(target_id)
-                .fetch_optional(&mut *conn)
+                .fetch_optional(&mut *tx)
                 .await?;
             let Some(target) = target else {
                 return Ok(None);
@@ -181,10 +180,10 @@ impl Database {
             sqlx::query("UPDATE users SET restricted = ?2 WHERE id = ?1 AND id != 1")
                 .bind(target_id)
                 .bind(i64::from(restricted))
-                .execute(&mut *conn)
+                .execute(&mut *tx)
                 .await?;
             Self::insert_audit_log_on_conn(
-                &mut conn,
+                &mut tx,
                 actor_id,
                 if restricted {
                     "restrict_user"
@@ -207,20 +206,17 @@ impl Database {
             .await?;
             let updated = sqlx::query_as::<_, UserRecord>("SELECT * FROM users WHERE id = ?1")
                 .bind(target_id)
-                .fetch_optional(&mut *conn)
+                .fetch_optional(&mut *tx)
                 .await?;
             Ok(updated)
         }
         .await;
         match result {
             Ok(val) => {
-                sqlx::query("COMMIT").execute(&mut *conn).await?;
+                tx.commit().await?;
                 Ok(val)
             }
-            Err(e) => {
-                let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
-                Err(e)
-            }
+            Err(e) => Err(e),
         }
     }
 
