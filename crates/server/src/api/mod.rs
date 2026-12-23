@@ -14,7 +14,6 @@ pub use scores::*;
 pub use users::*;
 
 use std::net::IpAddr;
-use std::path::PathBuf;
 
 use axum::{
     extract::State,
@@ -257,14 +256,7 @@ pub async fn server_stats(State(state): State<AppState>) -> Response {
     }
 }
 
-fn replay_file_exists(data_dir: &str, score_id: i64) -> bool {
-    PathBuf::from(data_dir)
-        .join("replays")
-        .join(format!("{score_id}.osr"))
-        .is_file()
-}
-
-fn serialize_user_score(data_dir: &str, s: &UserScoreEntry) -> serde_json::Value {
+fn serialize_user_score(s: &UserScoreEntry, has_replay: bool) -> serde_json::Value {
     serde_json::json!({
         "id": s.id,
         "beatmap_md5": s.beatmap_md5,
@@ -281,7 +273,7 @@ fn serialize_user_score(data_dir: &str, s: &UserScoreEntry) -> serde_json::Value
         "status": s.status,
         "verification_status": s.verification_status,
         "ranking_eligible": s.ranking_eligible,
-        "has_replay": replay_file_exists(data_dir, s.id),
+        "has_replay": has_replay,
         "created_at": s.created_at,
     })
 }

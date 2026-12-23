@@ -3,6 +3,7 @@ mod assets;
 mod bancho;
 mod beatmap_cache;
 pub mod multiplayer;
+mod replay_availability;
 pub mod state;
 mod web_osu;
 

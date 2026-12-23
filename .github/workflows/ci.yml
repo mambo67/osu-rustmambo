@@ -83,7 +83,7 @@ jobs:
   rust:
     name: Rust checks, tests, release build, and integration
     needs: frontend
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
       CARGO_INCREMENTAL: "0"
@@ -142,6 +142,15 @@ jobs:
 
       - name: Check MP shutdown, restart and online snapshot with the release binary
         run: python3 -B scripts/test-mp-shutdown.py target/release/osu-aio-server
+
+      - name: Check replay durability, recovery, coverage, and HTTP availability
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends age rclone
+          python3 -B scripts/test-replay-recovery.py target/release/osu-aio-server
+          python3 -B scripts/test-replay-recovery.py target/release/osu-aio-server --case shared --repeat 1
+          python3 -B scripts/test-replay-coverage.py
+          python3 -B scripts/test-replay-availability.py
 
       - name: Install frontend dependencies for integration tests
         working-directory: frontend
