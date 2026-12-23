@@ -25,9 +25,8 @@ use crate::state::AppState;
 #[allow(unused_imports)]
 use super::{
     extract_bearer_token, extract_client_ip, hash_password_blocking, internal_error, is_valid_md5,
-    json_error, parse_country_filter, parse_rx_flag, replay_file_exists, require_auth_user,
-    require_staff, serialize_private_user, serialize_public_user, serialize_user_score,
-    verify_password_blocking,
+    json_error, parse_country_filter, parse_rx_flag, require_auth_user, require_staff,
+    serialize_private_user, serialize_public_user, serialize_user_score, verify_password_blocking,
 };
 
 #[derive(Debug, Deserialize)]
@@ -49,6 +48,11 @@ pub async fn recent_scores(
         .await
     {
         Ok(rows) => {
+            let available = crate::replay_availability::check(
+                &state.config.data_dir,
+                rows.iter().map(|s| (s.id, s.replay_hash.as_deref())),
+            )
+            .await;
             let enriched: Vec<serde_json::Value> = rows
                 .into_iter()
                 .map(|s| {
@@ -70,7 +74,7 @@ pub async fn recent_scores(
                         "pp": s.pp,
                         "verification_status": s.verification_status,
                         "ranking_eligible": s.ranking_eligible,
-                        "has_replay": replay_file_exists(&state.config.data_dir, s.id),
+                        "has_replay": available.contains(&s.id),
                         "created_at": s.created_at,
                         "clan_tag": s.clan_tag,
                     })
@@ -82,7 +86,7 @@ pub async fn recent_scores(
     }
 }
 
-const MAX_PUBLIC_REPLAY_BYTES: u64 = 10 * 1024 * 1024;
+use crate::replay_availability::MAX_REPLAY_BYTES;
 
 /// `GET /api/replays/{score_id}` — serves a playable `.osr` file for any score with a saved replay.
 pub async fn download_replay(State(state): State<AppState>, Path(score_id): Path<i64>) -> Response {
@@ -100,15 +104,23 @@ pub async fn download_replay(State(state): State<AppState>, Path(score_id): Path
         .join("replays")
         .join(format!("{score_id}.osr"));
 
-    let Ok(file_meta) = tokio::fs::metadata(&replay_path).await else {
+    let Ok(file_meta) = tokio::fs::symlink_metadata(&replay_path).await else {
         return json_error(StatusCode::NOT_FOUND, "replay file not available");
     };
-    if file_meta.len() > MAX_PUBLIC_REPLAY_BYTES {
+    if !file_meta.is_file() {
+        return json_error(StatusCode::NOT_FOUND, "replay file not available");
+    }
+    if file_meta.len() > MAX_REPLAY_BYTES {
         return json_error(StatusCode::PAYLOAD_TOO_LARGE, "replay file too large");
     }
 
     match tokio::fs::read(&replay_path).await {
         Ok(bytes) => {
+            if let Some(expected) = &meta.replay_hash {
+                if &osu_aio_core::auth::sha256_hex(&bytes) != expected {
+                    return json_error(StatusCode::NOT_FOUND, "replay unavailable");
+                }
+            }
             let osr = encode_osr_file(&meta, &bytes);
             let mut res = (StatusCode::OK, osr).into_response();
             res.headers_mut().insert(
@@ -215,6 +227,11 @@ pub async fn score_detail(State(state): State<AppState>, Path(id): Path<i64>) ->
                 &detail.verification_status,
             )
         };
+    let available = crate::replay_availability::check(
+        &state.config.data_dir,
+        [(detail.id, detail.replay_hash.as_deref())],
+    )
+    .await;
     Json(serde_json::json!({
         "id": detail.id,
         "user_id": detail.user_id,
@@ -242,7 +259,7 @@ pub async fn score_detail(State(state): State<AppState>, Path(id): Path<i64>) ->
         "pp": detail.pp,
         "verification_status": detail.verification_status,
         "ranking_eligible": ranking_eligible,
-        "has_replay": replay_file_exists(&state.config.data_dir, detail.id),
+        "has_replay": available.contains(&detail.id),
         "created_at": detail.created_at,
     }))
     .into_response()
@@ -272,15 +289,23 @@ pub async fn replay_data(
     let path = PathBuf::from(&state.config.data_dir)
         .join("replays")
         .join(format!("{score_id}.osr"));
-    let Ok(file_meta) = tokio::fs::metadata(&path).await else {
+    let Ok(file_meta) = tokio::fs::symlink_metadata(&path).await else {
         return json_error(StatusCode::NOT_FOUND, "replay file not available");
     };
-    if file_meta.len() > MAX_PUBLIC_REPLAY_BYTES {
+    if !file_meta.is_file() {
+        return json_error(StatusCode::NOT_FOUND, "replay file not available");
+    }
+    if file_meta.len() > MAX_REPLAY_BYTES {
         return json_error(StatusCode::PAYLOAD_TOO_LARGE, "replay file too large");
     }
     let Ok(bytes) = tokio::fs::read(&path).await else {
         return json_error(StatusCode::NOT_FOUND, "replay file not available");
     };
+    if let Some(expected) = &meta.replay_hash {
+        if &osu_aio_core::auth::sha256_hex(&bytes) != expected {
+            return json_error(StatusCode::NOT_FOUND, "replay unavailable");
+        }
+    }
     let expected_md5 = meta.beatmap_md5.clone();
     let expected_user = meta.username.clone();
     let verified = {

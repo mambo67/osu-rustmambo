@@ -25,9 +25,8 @@ use crate::state::AppState;
 #[allow(unused_imports)]
 use super::{
     extract_bearer_token, extract_client_ip, hash_password_blocking, internal_error, is_valid_md5,
-    json_error, parse_country_filter, parse_rx_flag, replay_file_exists, require_auth_user,
-    require_staff, serialize_private_user, serialize_public_user, serialize_user_score,
-    verify_password_blocking,
+    json_error, parse_country_filter, parse_rx_flag, require_auth_user, require_staff,
+    serialize_private_user, serialize_public_user, serialize_user_score, verify_password_blocking,
 };
 
 /// `GET /api/admin/users` (Admin/Owner only)
@@ -562,8 +561,13 @@ pub async fn admin_list_flags(
         .await
     {
         Ok(mut rows) => {
+            let available = crate::replay_availability::check(
+                &state.config.data_dir,
+                rows.iter().map(|s| (s.score_id, s.replay_hash.as_deref())),
+            )
+            .await;
             for f in &mut rows {
-                f.has_replay = replay_file_exists(&state.config.data_dir, f.score_id);
+                f.has_replay = available.contains(&f.score_id);
             }
             Json(serde_json::json!({"flags":rows})).into_response()
         }

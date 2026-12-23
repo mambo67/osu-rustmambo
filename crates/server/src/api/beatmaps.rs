@@ -25,9 +25,9 @@ use crate::state::AppState;
 #[allow(unused_imports)]
 use super::{
     extract_bearer_token, extract_client_ip, hash_password_blocking, internal_error, is_valid_md5,
-    json_error, parse_country_filter, parse_rx_flag, replay_file_exists, require_auth_user,
-    require_staff, serialize_private_user, serialize_public_user, serialize_user_score,
-    verify_password_blocking, LeaderboardQuery,
+    json_error, parse_country_filter, parse_rx_flag, require_auth_user, require_staff,
+    serialize_private_user, serialize_public_user, serialize_user_score, verify_password_blocking,
+    LeaderboardQuery,
 };
 
 #[derive(Debug, Deserialize)]
@@ -220,6 +220,11 @@ pub async fn beatmap_board(
         return json_error(StatusCode::INTERNAL_SERVER_ERROR, "Leaderboard unavailable");
     };
     // Map-local PBs on Qualified/Loved maps do not contribute to global rank.
+    let available = crate::replay_availability::check(
+        &state.config.data_dir,
+        rows.iter().map(|s| (s.id, s.replay_hash.as_deref())),
+    )
+    .await;
     let scores = rows
         .into_iter()
         .map(|s| {
@@ -242,7 +247,7 @@ pub async fn beatmap_board(
                 "verification_status": s.verification_status,
                 "created_at": s.created_at,
                 "ranking_eligible": matches!(map.status, 2 | 3),
-                "has_replay": replay_file_exists(&state.config.data_dir, s.id),
+                "has_replay": available.contains(&s.id),
             })
         })
         .collect::<Vec<_>>();
