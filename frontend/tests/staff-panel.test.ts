@@ -1,0 +1,647 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
+import { JSDOM } from "jsdom";
+import { build } from "vite";
+
+// Interactive JSDOM tests covering StaffPanel and useAdminActions end-to-end
+// (state refreshes, RBAC guards, queues, error paths, busy guard, and 401 logout).
+const bundle = await build({ logLevel: "silent", build: { write: false } });
+const code = bundle.output.find((asset) => asset.type === "chunk" && asset.isEntry)!.code;
+
+type FetchHandler = (
+  url: string,
+  init: RequestInit | undefined,
+  method: string,
+) => Response | Promise<Response> | undefined;
+
+async function until(check: () => boolean, message = "Expected UI update did not arrive") {
+  for (let i = 0; i < 300; i++) {
+    if (check()) return;
+    await delay(10);
+  }
+  assert.fail(message);
+}
+
+function setInputValue(window: Window, el: HTMLInputElement, value: string) {
+  Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value")!.set!.call(
+    el,
+    value,
+  );
+  el.dispatchEvent(new window.Event("input", { bubbles: true }));
+}
+
+function setSelectValue(window: Window, el: HTMLSelectElement, value: string) {
+  Object.getOwnPropertyDescriptor(window.HTMLSelectElement.prototype, "value")!.set!.call(
+    el,
+    value,
+  );
+  el.dispatchEvent(new window.Event("change", { bubbles: true }));
+}
+
+function buttonByText(doc: Document, label: string, scope: ParentNode = doc) {
+  return [...scope.querySelectorAll("button")].find(
+    (b) => b.textContent?.trim() === label,
+  );
+}
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+function staffSection(doc: Document): HTMLElement {
+  const section = [...doc.querySelectorAll("section.card")].find((el) =>
+    /Owner Control Panel|Staff Admin Panel/.test(el.textContent ?? ""),
+  ) as HTMLElement | undefined;
+  assert.ok(section, "StaffPanel section should be rendered");
+  return section;
+}
+
+function app(t: test.TestContext, handler: FetchHandler) {
+  const { window } = new JSDOM('<div id="root"></div>', {
+    url: "https://mock.invalid/",
+    runScripts: "outside-only",
+  });
+  t.after(() => window.close());
+  const doc = window.document;
+  window.Headers = Headers;
+  window.localStorage.setItem("osu_aio_token", "mock-token");
+  window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = typeof input === "string" ? input : input.toString();
+    const method = (init?.method ?? "GET").toUpperCase();
+    const custom = handler(url, init, method);
+    if (custom !== undefined) return custom;
+    if (url.startsWith("/api/users/me/friends")) return Response.json([]);
+    if (url.startsWith("/api/leaderboard")) return Response.json([]);
+    if (url.startsWith("/api/scores/recent")) return Response.json([]);
+    if (url === "/api/beatmaps") return Response.json([]);
+    if (url === "/api/health") return Response.json({ status: "ok", server_name: "Test" });
+    if (url === "/api/stats") return Response.json({ live_announcement: null });
+    if (url === "/api/admin/invites") return Response.json({ invites: [] });
+    if (url === "/api/admin/rank-requests") return Response.json({ requests: [] });
+    if (url === "/api/admin/flags") return Response.json({ flags: [] });
+    if (url.startsWith("/api/admin/audit")) return Response.json([]);
+    return Response.json([]);
+  }) as typeof window.fetch;
+  window.eval(code);
+  return { doc, window };
+}
+
+function makeUsers() {
+  return [
+    { id: 1, username: "BanchoBot", country: "JP", privileges: 64, role: "owner", restricted: false },
+    { id: 2, username: "OwnerUser", country: "TH", privileges: 64, role: "owner", restricted: false },
+    { id: 3, username: "TargetPlayer", country: "TH", privileges: 1, role: "player", restricted: false },
+  ];
+}
+
+test("restrict and unrestrict round-trip refreshes badges, buttons, and audit log", async (t) => {
+  const users = makeUsers();
+  const audit: Array<Record<string, unknown>> = [];
+  const calls: Array<{ url: string; method: string; auth: string | null; body: unknown }> = [];
+
+  const { doc } = app(t, (url, init, method) => {
+    if (url === "/api/auth/me") return Response.json({ user: users[1] });
+    if (url === "/api/admin/users") return Response.json(users);
+    if (url.startsWith("/api/admin/audit")) return Response.json(audit);
+    if (url === "/api/admin/users/3/restrict" && method === "PATCH") {
+      const parsed = JSON.parse(String(init?.body ?? "{}"));
+      calls.push({
+        url,
+        method,
+        auth: new Headers(init?.headers).get("Authorization"),
+        body: parsed,
+      });
+      users[2] = { ...users[2], restricted: Boolean(parsed.restricted) };
+      audit.unshift({
+        id: audit.length + 1,
+        actor_id: 2,
+        actor_username: "OwnerUser",
+        action: parsed.restricted ? "restrict_user" : "unrestrict_user",
+        target_type: "user",
+        target_id: "3",
+        details: "round-trip",
+        created_at: "2026-12-23 11:00:00",
+      });
+      return Response.json({ user: users[2] });
+    }
+    return undefined;
+  });
+
+  await until(() => (doc.body.textContent ?? "").includes("TargetPlayer"));
+  const panel = staffSection(doc);
+
+  const restrictBtn = buttonByText(doc, "Restrict", panel);
+  assert.ok(restrictBtn, "Restrict button should render for TargetPlayer");
+  restrictBtn.click();
+
+  await until(() => (panel.textContent ?? "").includes("TargetPlayer is now restricted"));
+  await until(() => (panel.textContent ?? "").includes("restrict_user"));
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].auth, "Bearer mock-token");
+  assert.deepEqual(calls[0].body, { restricted: true });
+  assert.ok(buttonByText(doc, "Unrestrict", panel), "Button should toggle to Unrestrict");
+  assert.match(panel.textContent ?? "", /Restricted/);
+  assert.equal(panel.querySelector('[role="status"]')?.className, "msg ok");
+
+  buttonByText(doc, "Unrestrict", panel)!.click();
+  await until(() => (panel.textContent ?? "").includes("TargetPlayer is now unrestricted"));
+  await until(() => (panel.textContent ?? "").includes("unrestrict_user"));
+  assert.equal(calls.length, 2);
+  assert.deepEqual(calls[1].body, { restricted: false });
+  assert.ok(buttonByText(doc, "Restrict", panel), "Button should toggle back to Restrict");
+  assert.doesNotMatch(panel.textContent ?? "", /\bRestricted\b/);
+});
+
+test("owner role change refreshes staff data and admin hides role selects and privileged resets", async (t) => {
+  await t.test("owner changes role", async (sub) => {
+    const users = makeUsers();
+    let meCalls = 0;
+    let patchBody: unknown = null;
+    const { doc, window } = app(sub, (url, init, method) => {
+      if (url === "/api/auth/me") {
+        meCalls++;
+        return Response.json({ user: users[1] });
+      }
+      if (url === "/api/admin/users") return Response.json(users);
+      if (url === "/api/admin/users/3/role" && method === "PATCH") {
+        patchBody = JSON.parse(String(init?.body ?? "{}"));
+        users[2] = { ...users[2], role: "mod", privileges: 16 };
+        return Response.json({ user: users[2] });
+      }
+      return undefined;
+    });
+
+    await until(() => !!doc.querySelector('[aria-label="Role for TargetPlayer"]'));
+    const beforeMe = meCalls;
+    const select = doc.querySelector('[aria-label="Role for TargetPlayer"]') as HTMLSelectElement;
+    setSelectValue(window as never, select, "mod");
+
+    await until(() => (doc.body.textContent ?? "").includes("Updated TargetPlayer to MOD"));
+    await until(() => meCalls > beforeMe);
+    assert.deepEqual(patchBody, { role: "mod" });
+    assert.equal(
+      (doc.querySelector('[aria-label="Role for TargetPlayer"]') as HTMLSelectElement).value,
+      "mod",
+    );
+  });
+
+  await t.test("admin sees Staff Admin Panel with no role dropdowns and player-only reset buttons", async (sub) => {
+    const adminUsers = [
+      { id: 1, username: "BanchoBot", country: "JP", privileges: 64, role: "owner", restricted: false },
+      { id: 2, username: "OwnerUser", country: "TH", privileges: 64, role: "owner", restricted: false },
+      { id: 4, username: "AdminUser", country: "TH", privileges: 32, role: "admin", restricted: false },
+      { id: 5, username: "RegularUser", country: "US", privileges: 1, role: "player", restricted: false },
+    ];
+    const { doc } = app(sub, (url) => {
+      if (url === "/api/auth/me") return Response.json({ user: adminUsers[2] });
+      if (url === "/api/admin/users") return Response.json(adminUsers);
+      return undefined;
+    });
+
+    await until(() => (doc.body.textContent ?? "").includes("RegularUser"));
+    const panel = staffSection(doc);
+    assert.match(panel.textContent ?? "", /Staff Admin Panel/);
+    assert.doesNotMatch(panel.textContent ?? "", /Owner Control Panel/);
+    assert.equal(
+      panel.querySelectorAll('select[aria-label^="Role for "]').length,
+      0,
+      "Admins must not see role dropdowns",
+    );
+    const resetButtons = [...panel.querySelectorAll("button")].filter(
+      (b) => b.textContent?.trim() === "Reset PW",
+    );
+    assert.equal(resetButtons.length, 1, "Only RegularUser should show Reset PW for admin");
+  });
+});
+
+test("invite code lifecycle supports create, copy, and revoke", async (t) => {
+  const invites: Array<Record<string, unknown>> = [];
+  const copied: string[] = [];
+  let deletedPath = "";
+
+  const { doc, window } = app(t, (url, _init, method) => {
+    if (url === "/api/auth/me") return Response.json({ user: makeUsers()[1] });
+    if (url === "/api/admin/users") return Response.json(makeUsers());
+    if (url === "/api/admin/invites" && method === "GET") return Response.json({ invites });
+    if (url === "/api/admin/invites" && method === "POST") {
+      invites.push({
+        code: "INV-TEST-1",
+        uses: 0,
+        max_uses: 1,
+        expires_at: null,
+        revoked: false,
+      });
+      return Response.json({ code: "INV-TEST-1" }, { status: 201 });
+    }
+    if (url === "/api/admin/invites/INV-TEST-1" && method === "DELETE") {
+      deletedPath = url;
+      invites[0] = { ...invites[0], revoked: true };
+      return Response.json({ ok: true });
+    }
+    return undefined;
+  });
+
+  Object.defineProperty(window.navigator, "clipboard", {
+    configurable: true,
+    value: {
+      writeText: async (text: string) => {
+        copied.push(text);
+      },
+    },
+  });
+
+  await until(() => (doc.body.textContent ?? "").includes("No invite codes created yet."));
+  const panel = staffSection(doc);
+
+  buttonByText(doc, "Create Invite", panel)!.click();
+  await until(() => (panel.textContent ?? "").includes("Created invite: INV-TEST-1"));
+  await until(() => !!buttonByText(doc, "Copy", panel));
+  assert.match(panel.textContent ?? "", /0\/1/);
+  assert.match(panel.textContent ?? "", /Active/);
+
+  buttonByText(doc, "Copy", panel)!.click();
+  await until(() => copied.length === 1);
+  assert.deepEqual(copied, ["INV-TEST-1"]);
+
+  buttonByText(doc, "Revoke", panel)!.click();
+  await until(() => (panel.textContent ?? "").includes("Revoked invite INV-TEST-1"));
+  assert.equal(deletedPath, "/api/admin/invites/INV-TEST-1");
+  assert.match(panel.textContent ?? "", /Revoked/);
+  assert.equal(buttonByText(doc, "Revoke", panel), undefined);
+});
+
+test("password reset token can be issued and dismissed, and bot row is protected", async (t) => {
+  const users = makeUsers();
+  let resetPosts = 0;
+
+  const { doc } = app(t, (url, _init, method) => {
+    if (url === "/api/auth/me") return Response.json({ user: users[1] });
+    if (url === "/api/admin/users") return Response.json(users);
+    if (url === "/api/admin/users/3/reset-token" && method === "POST") {
+      resetPosts++;
+      return Response.json({ token: "RST-ONCE-999" });
+    }
+    return undefined;
+  });
+
+  await until(() => (doc.body.textContent ?? "").includes("BanchoBot"));
+  const panel = staffSection(doc);
+  const botRow = [...panel.querySelectorAll("tbody tr")].find((r) =>
+    (r.textContent ?? "").includes("BanchoBot"),
+  );
+  assert.ok(botRow, "BanchoBot row should be visible");
+  assert.equal(buttonByText(doc, "Restrict", botRow), undefined);
+  assert.equal(buttonByText(doc, "Reset PW", botRow), undefined);
+
+  const targetRow = [...panel.querySelectorAll("tbody tr")].find((r) =>
+    (r.textContent ?? "").includes("TargetPlayer"),
+  )!;
+  buttonByText(doc, "Reset PW", targetRow)!.click();
+
+  await until(() => (panel.textContent ?? "").includes("RST-ONCE-999"));
+  assert.equal(resetPosts, 1);
+  assert.match(panel.textContent ?? "", /One-time reset token for TargetPlayer:/);
+
+  buttonByText(doc, "Dismiss", panel)!.click();
+  await until(() => !(panel.textContent ?? "").includes("RST-ONCE-999"));
+});
+
+test("beatmap status update and Bancho sync refresh the beatmap table", async (t) => {
+  const md5 = "c".repeat(32);
+  const beatmaps = [
+    {
+      id: 101,
+      set_id: 202,
+      md5,
+      artist: "Tester",
+      title: "Test Song",
+      version: "Hard",
+      creator: "Mapper",
+      mode: 0,
+      status: 0,
+      stars: 4.5,
+      bpm: 180,
+      max_combo: 400,
+    },
+  ];
+  let patchBody: unknown = null;
+  let syncCalls = 0;
+
+  const { doc, window } = app(t, (url, init, method) => {
+    if (url === "/api/auth/me") return Response.json({ user: makeUsers()[1] });
+    if (url === "/api/admin/users") return Response.json(makeUsers());
+    if (url === "/api/beatmaps" && method === "GET") return Response.json(beatmaps);
+    if (url === `/api/admin/beatmaps/${md5}/status` && method === "PATCH") {
+      patchBody = JSON.parse(String(init?.body ?? "{}"));
+      beatmaps[0] = { ...beatmaps[0], status: Number((patchBody as { status: number }).status) };
+      return Response.json({ beatmap: beatmaps[0] });
+    }
+    if (url === "/api/beatmaps/sync" && method === "POST") {
+      syncCalls++;
+      return Response.json({ synced: 4 });
+    }
+    return undefined;
+  });
+
+  await until(() => !!doc.querySelector('[aria-label="Status for Test Song"]'));
+  const select = doc.querySelector('[aria-label="Status for Test Song"]') as HTMLSelectElement;
+  setSelectValue(window as never, select, "2");
+
+  await until(() => (doc.body.textContent ?? "").includes("Updated Test Song status"));
+  assert.deepEqual(patchBody, { status: 2 });
+  assert.equal(
+    (doc.querySelector('[aria-label="Status for Test Song"]') as HTMLSelectElement).value,
+    "2",
+  );
+
+  const panel = staffSection(doc);
+  buttonByText(doc, "Sync Beatmaps", panel)!.click();
+  await until(() => (panel.textContent ?? "").includes("Synced 4 beatmap(s) from Bancho"));
+  assert.equal(syncCalls, 1);
+});
+
+test("live announcement banner publishes and clears cleanly", async (t) => {
+  let liveAnnouncement: string | null = null;
+  const patchBodies: Array<unknown> = [];
+
+  let statsLoaded = false;
+  const { doc, window } = app(t, (url, init, method) => {
+    if (url === "/api/auth/me") return Response.json({ user: makeUsers()[1] });
+    if (url === "/api/admin/users") return Response.json(makeUsers());
+    if (url === "/api/stats") {
+      statsLoaded = true;
+      return Response.json({ live_announcement: liveAnnouncement });
+    }
+    if (url === "/api/admin/announcement" && method === "PUT") {
+      const parsed = JSON.parse(String(init?.body ?? "{}"));
+      patchBodies.push(parsed);
+      liveAnnouncement = parsed.message ?? null;
+      return Response.json({ ok: true });
+    }
+    return undefined;
+  });
+
+  await until(() => statsLoaded && !!doc.querySelector('[aria-label="Live announcement"]'));
+  await delay(20);
+  const panel = staffSection(doc);
+  const input = doc.querySelector('[aria-label="Live announcement"]') as HTMLInputElement;
+  setInputValue(window as never, input, "Maintenance at 03:00 UTC");
+  await until(() => input.value === "Maintenance at 03:00 UTC");
+
+  buttonByText(doc, "Publish Banner", panel)!.click();
+  await until(() => (panel.textContent ?? "").includes("Maintenance at 03:00 UTC"));
+  assert.deepEqual(patchBodies[0], { message: "Maintenance at 03:00 UTC" });
+
+  buttonByText(doc, "Clear Banner", panel)!.click();
+  await until(() => (panel.textContent ?? "").includes("No live announcement."));
+  assert.deepEqual(patchBodies[1], { message: null });
+  assert.equal(
+    (doc.querySelector('[aria-label="Live announcement"]') as HTMLInputElement).value,
+    "",
+  );
+});
+
+test("rank request and anti-cheat queues resolve items and enforce guards", async (t) => {
+  let requests = [
+    {
+      id: 10,
+      beatmap_md5: "a".repeat(32),
+      artist: "ArtA",
+      title: "MapTen",
+      version: "Insane",
+      stars: 5.1,
+      target_status: 2,
+      note: "Please rank",
+      requester_username: "Alice",
+    },
+    {
+      id: 11,
+      beatmap_md5: "b".repeat(32),
+      artist: "ArtB",
+      title: "MapEleven",
+      version: "Extra",
+      stars: 6.2,
+      target_status: 5,
+      note: "",
+      requester_username: "Bob",
+    },
+  ];
+  let flags = [
+    {
+      id: 20,
+      score_id: 99,
+      user_id: 3,
+      username: "TargetPlayer",
+      country: "TH",
+      user_restricted: false,
+      user_role: "player",
+      artist: "FlagArt",
+      title: "SuspectMap",
+      version: "Insane",
+      pp: 300.0,
+      accuracy: 99.1,
+      has_replay: true,
+      flag_type: "timewarp_cadence",
+      severity: "high",
+      details: "median dt < 2.0",
+    },
+    {
+      id: 21,
+      score_id: 100,
+      user_id: 2,
+      username: "OwnerUser",
+      country: "TH",
+      user_restricted: false,
+      user_role: "owner",
+      artist: "FlagArt2",
+      title: "OwnerFlagMap",
+      version: "Normal",
+      pp: 100.0,
+      accuracy: 95.0,
+      has_replay: false,
+      flag_type: "duration_shortfall",
+      severity: "low",
+      details: "short duration",
+    },
+  ];
+  const resolved: Array<{ url: string; action: unknown }> = [];
+  let auditLoads = 0;
+
+  const { doc } = app(t, (url, init, method) => {
+    if (url === "/api/auth/me") return Response.json({ user: makeUsers()[1] });
+    if (url === "/api/admin/users") return Response.json(makeUsers());
+    if (url.startsWith("/api/admin/audit")) {
+      auditLoads++;
+      return Response.json([]);
+    }
+    if (url === "/api/admin/rank-requests") return Response.json({ requests });
+    if (url === "/api/admin/flags") return Response.json({ flags });
+    const reqMatch = url.match(/^\/api\/admin\/rank-requests\/(\d+)\/resolve$/);
+    if (reqMatch && method === "POST") {
+      const id = Number(reqMatch[1]);
+      const action = JSON.parse(String(init?.body ?? "{}")).action;
+      resolved.push({ url, action });
+      requests = requests.filter((r) => r.id !== id);
+      return Response.json({ ok: true });
+    }
+    const flagMatch = url.match(/^\/api\/admin\/flags\/(\d+)\/resolve$/);
+    if (flagMatch && method === "POST") {
+      const id = Number(flagMatch[1]);
+      const action = JSON.parse(String(init?.body ?? "{}")).action;
+      resolved.push({ url, action });
+      flags = flags.filter((f) => f.id !== id);
+      return Response.json({ ok: true });
+    }
+    return undefined;
+  });
+
+  await until(() => (doc.body.textContent ?? "").includes("MapTen"));
+  await until(() => (doc.body.textContent ?? "").includes("OwnerFlagMap"));
+  const panel = staffSection(doc);
+
+  // Guard checks on anti-cheat flag #21 (owner + has_replay: false) vs #20 (player + has_replay: true)
+  const ownerFlagRow = [...panel.querySelectorAll("tbody tr")].find((r) =>
+    (r.textContent ?? "").includes("OwnerFlagMap"),
+  )!;
+  assert.equal(ownerFlagRow.querySelector('a[href="/api/replays/100"]'), null);
+  assert.equal(buttonByText(doc, "Restrict User", ownerFlagRow), undefined);
+  assert.equal(buttonByText(doc, "Inspect Replay", ownerFlagRow), undefined);
+
+  const playerFlagRow = [...panel.querySelectorAll("tbody tr")].find((r) =>
+    (r.textContent ?? "").includes("SuspectMap"),
+  )!;
+  assert.ok(playerFlagRow.querySelector('a[href="/api/replays/99"]'));
+  assert.ok(buttonByText(doc, "Restrict User", playerFlagRow));
+
+  const beforeAudit = auditLoads;
+  const req10Row = [...panel.querySelectorAll("tbody tr")].find((r) =>
+    (r.textContent ?? "").includes("MapTen"),
+  )!;
+  buttonByText(doc, "Approve", req10Row)!.click();
+  await until(() => !(panel.textContent ?? "").includes("MapTen"));
+  await until(() => auditLoads > beforeAudit);
+
+  const req11Row = [...panel.querySelectorAll("tbody tr")].find((r) =>
+    (r.textContent ?? "").includes("MapEleven"),
+  )!;
+  buttonByText(doc, "Reject", req11Row)!.click();
+  await until(() => (panel.textContent ?? "").includes("No pending rank requests."));
+
+  buttonByText(doc, "Dismiss", ownerFlagRow)!.click();
+  await until(() => !(panel.textContent ?? "").includes("OwnerFlagMap"));
+
+  const playerFlagRowAfter = [...panel.querySelectorAll("tbody tr")].find((r) =>
+    (r.textContent ?? "").includes("SuspectMap"),
+  )!;
+  buttonByText(doc, "Restrict User", playerFlagRowAfter)!.click();
+  await until(() => (panel.textContent ?? "").includes("No pending flags."));
+
+  assert.deepEqual(resolved, [
+    { url: "/api/admin/rank-requests/10/resolve", action: "approve" },
+    { url: "/api/admin/rank-requests/11/resolve", action: "reject" },
+    { url: "/api/admin/flags/21/resolve", action: "dismiss" },
+    { url: "/api/admin/flags/20/resolve", action: "restrict" },
+  ]);
+});
+
+test("error paths, busy concurrency guard, and 401 session expiry behave safely", async (t) => {
+  await t.test("surfaces 403, 500, and network errors while keeping session", async (sub) => {
+    const { doc, window } = app(sub, (url, _init, method) => {
+      if (url === "/api/auth/me") return Response.json({ user: makeUsers()[1] });
+      if (url === "/api/admin/users") return Response.json(makeUsers());
+      if (url === "/api/admin/users/3/restrict" && method === "PATCH") {
+        return Response.json({ error: "forbidden" }, { status: 403 });
+      }
+      if (url === "/api/admin/invites" && method === "POST") {
+        return Response.json({ error: "boom" }, { status: 500 });
+      }
+      if (url === "/api/beatmaps/sync" && method === "POST") {
+        return Promise.reject(new TypeError("offline"));
+      }
+      return undefined;
+    });
+
+    await until(() => (doc.body.textContent ?? "").includes("TargetPlayer"));
+    const panel = staffSection(doc);
+
+    buttonByText(doc, "Restrict", panel)!.click();
+    await until(() => /permission/i.test(panel.querySelector('[role="alert"]')?.textContent ?? ""));
+    assert.equal(panel.querySelector('[role="alert"]')?.className, "msg err");
+    assert.equal(window.localStorage.getItem("osu_aio_token"), "mock-token");
+
+    buttonByText(doc, "Create Invite", panel)!.click();
+    await until(() =>
+      (panel.querySelector('[role="alert"]')?.textContent ?? "").includes(
+        "Failed to create invite code",
+      ),
+    );
+
+    buttonByText(doc, "Sync Beatmaps", panel)!.click();
+    await until(() =>
+      (panel.querySelector('[role="alert"]')?.textContent ?? "").includes(
+        "Network error while syncing beatmaps",
+      ),
+    );
+  });
+
+  await t.test("busy guard blocks concurrent actions during pending sync", async (sub) => {
+    const syncGate = deferred<Response>();
+    let invitePostCalls = 0;
+
+    const { doc } = app(sub, (url, _init, method) => {
+      if (url === "/api/auth/me") return Response.json({ user: makeUsers()[1] });
+      if (url === "/api/admin/users") return Response.json(makeUsers());
+      if (url === "/api/beatmaps/sync" && method === "POST") return syncGate.promise;
+      if (url === "/api/admin/invites" && method === "POST") {
+        invitePostCalls++;
+        return Response.json({ code: "SHOULD-NOT-RUN" });
+      }
+      return undefined;
+    });
+
+    await until(() => (doc.body.textContent ?? "").includes("TargetPlayer"));
+    const panel = staffSection(doc);
+
+    buttonByText(doc, "Sync Beatmaps", panel)!.click();
+    await until(() => panel.getAttribute("aria-busy") === "true");
+    assert.ok(buttonByText(doc, "Syncing...", panel)?.disabled);
+    const inviteBtn = buttonByText(doc, "Create Invite", panel)!;
+    assert.equal(inviteBtn.disabled, true);
+    inviteBtn.click();
+    assert.equal(invitePostCalls, 0);
+
+    syncGate.resolve(Response.json({ synced: 2 }));
+    await until(() => panel.getAttribute("aria-busy") === "false");
+    assert.match(panel.textContent ?? "", /Synced 2 beatmap\(s\) from Bancho/);
+    assert.equal(buttonByText(doc, "Create Invite", panel)?.disabled, false);
+  });
+
+  await t.test("401 on role change clears session and returns to login UI", async (sub) => {
+    const { doc, window } = app(sub, (url, _init, method) => {
+      if (url === "/api/auth/me") return Response.json({ user: makeUsers()[1] });
+      if (url === "/api/admin/users") return Response.json(makeUsers());
+      if (url === "/api/admin/users/3/role" && method === "PATCH") {
+        return Response.json({ error: "unauthorized" }, { status: 401 });
+      }
+      return undefined;
+    });
+
+    await until(() => !!doc.querySelector('[aria-label="Role for TargetPlayer"]'));
+    setSelectValue(
+      window as never,
+      doc.querySelector('[aria-label="Role for TargetPlayer"]') as HTMLSelectElement,
+      "admin",
+    );
+
+    await until(() => window.localStorage.getItem("osu_aio_token") === null);
+    await until(() => !(doc.body.textContent ?? "").includes("Owner Control Panel"));
+    assert.match(doc.body.textContent ?? "", /Log In|Login|Sign In/i);
+  });
+});
