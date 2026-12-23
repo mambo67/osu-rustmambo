@@ -381,13 +381,12 @@ impl Database {
             ));
         }
 
-        let mut conn = self.pool.acquire().await?;
-        sqlx::query("BEGIN IMMEDIATE").execute(&mut *conn).await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
 
         let result: Result<Option<UserRecord>, CoreError> = async {
             let target = sqlx::query_as::<_, UserRecord>("SELECT * FROM users WHERE id = ?1")
                 .bind(target_id)
-                .fetch_optional(&mut *conn)
+                .fetch_optional(&mut *tx)
                 .await?;
             let Some(target) = target else {
                 return Ok(None);
@@ -397,7 +396,7 @@ impl Database {
                 let (owner_count,): (i64,) = sqlx::query_as(
                     "SELECT COUNT(*) FROM users WHERE id != 1 AND (privileges & 64) != 0",
                 )
-                .fetch_one(&mut *conn)
+                .fetch_one(&mut *tx)
                 .await?;
                 if owner_count <= 1 {
                     return Err(CoreError::Validation(
@@ -409,10 +408,10 @@ impl Database {
             sqlx::query("UPDATE users SET privileges = ?2 WHERE id = ?1 AND id != 1")
                 .bind(target_id)
                 .bind(new_privileges)
-                .execute(&mut *conn)
+                .execute(&mut *tx)
                 .await?;
             Self::insert_audit_log_on_conn(
-                &mut conn,
+                &mut tx,
                 actor_id,
                 "update_role",
                 "user",
@@ -423,7 +422,7 @@ impl Database {
 
             let updated = sqlx::query_as::<_, UserRecord>("SELECT * FROM users WHERE id = ?1")
                 .bind(target_id)
-                .fetch_optional(&mut *conn)
+                .fetch_optional(&mut *tx)
                 .await?;
             Ok(updated)
         }
@@ -431,13 +430,10 @@ impl Database {
 
         match result {
             Ok(val) => {
-                sqlx::query("COMMIT").execute(&mut *conn).await?;
+                tx.commit().await?;
                 Ok(val)
             }
-            Err(e) => {
-                let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
-                Err(e)
-            }
+            Err(e) => Err(e),
         }
     }
 

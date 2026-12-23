@@ -223,6 +223,10 @@ class Upload:
             sources["extras"] = extras
         manifests = {kind: validate(path, kind == "extras") for kind, path in sources.items()}
         verify_database(sources["snapshot"] / snapshot.DB)
+        snapshot.verify_replay_coverage(
+            sources["snapshot"] / snapshot.DB,
+            sources["snapshot"] / "replays.tar.gz",
+        )
         if not args.pack_only:
             self.phase = "remote-list"
             remote = remote_root(args)
@@ -352,6 +356,7 @@ def verify(args):
         restored = work / "restored"
         restored.mkdir()
         snapshot.prepare(source, restored)
+        snapshot.verify_replay_coverage(source / snapshot.DB, source / "replays.tar.gz")
         level = verify_database(restored / snapshot.DB)
         extras = work / "extras"
         if extras.exists():

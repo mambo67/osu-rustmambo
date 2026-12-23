@@ -248,6 +248,28 @@ class SnapshotTests(unittest.TestCase):
             self.assertEqual(contents(self.target), before)
             self.assertEqual(list((self.target / "rollback").iterdir()), [])
 
+    def test_pack_retries_on_vanishing_file(self):
+        src = self.root / "data" / "replays"
+        archive = self.root / "replays.tar.gz"
+        real_pack_once = snapshot._pack_once
+        calls = 0
+
+        def flaky(s, d):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise FileNotFoundError("staged file finalized mid-pack")
+            return real_pack_once(s, d)
+
+        with patch.object(snapshot, "_pack_once", flaky):
+            snapshot.pack(src, archive)
+        self.assertEqual(calls, 2)
+        self.assertTrue(archive.is_file())
+
+        with patch.object(snapshot, "_pack_once", side_effect=FileNotFoundError("gone")):
+            with self.assertRaisesRegex(RuntimeError, "media changed during snapshot"):
+                snapshot.pack(src, archive)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

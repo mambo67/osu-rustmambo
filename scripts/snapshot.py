@@ -78,7 +78,29 @@ def checksums(folder):
     return "".join(lines)
 
 
+def _media_files(source):
+    if not source.exists():
+        return set()
+    return {str(p.relative_to(source)) for p in source.rglob("*")
+            if p.is_file() and not p.name.endswith(".tmp")}
+
+
 def pack(source, dest):
+    # Consistency: if files appear/move during packing (replay finalization
+    # .staging -> replays/), repack bounded times; never report success
+    # with a set that changed underneath us.
+    for _attempt in range(4):
+        before = _media_files(source)
+        try:
+            _pack_once(source, dest)
+        except FileNotFoundError:
+            continue
+        if _media_files(source) == before:
+            return
+    raise RuntimeError("media changed during snapshot; retry backup")
+
+
+def _pack_once(source, dest):
     # Always write every media archive. An empty directory is meaningful on restore.
     with tarfile.open(dest, "w:gz", dereference=True) as tar:
         if not source.exists():
@@ -137,6 +159,87 @@ def prune(root):
             shutil.rmtree(path)
 
 
+def _required_replays(db_path):
+    # Keep SQLite sidecars out of the snapshot, even on copy/open failures.
+    with tempfile.TemporaryDirectory(prefix="coverage-") as folder:
+        copied = Path(folder) / "snapshot.db"
+        shutil.copyfile(db_path, copied)
+        with contextlib.closing(sqlite3.connect(copied)) as db:
+            cols = {r[1] for r in db.execute("PRAGMA table_info(scores)")}
+            if "replay_hash" not in cols:
+                return {}
+            return {f"{score_id}.osr": expected for score_id, expected in db.execute(
+                "SELECT id, replay_hash FROM scores WHERE status>0 AND replay_hash IS NOT NULL"
+            )}
+
+
+def _replay_digest(src):
+    digest = hashlib.sha256()
+    for block in iter(lambda: src.read(1024 * 1024), b""):
+        digest.update(block)
+    return digest.hexdigest()
+
+
+def _archive_replays(archive, required):
+    with tarfile.open(archive, "r:gz") as tar:
+        for member in tar:
+            path = Path(member.name)
+            # Startup recovery uses read_dir, not a recursive search.
+            final = path.parent == Path("replays") and path.name in required
+            staged = path.parent == Path("replays/.staging") and path.suffix == ".staged"
+            if not (final or staged):
+                continue
+            if not member.isfile():
+                raise RuntimeError("invalid replay archive entry")
+            with tar.extractfile(member) as src:
+                yield path.name, _replay_digest(src)
+
+
+def _preserved_replays(root, required):
+    # Legacy snapshots without a replay archive keep the target media in place.
+    if root is None:
+        return
+    staging = root / ".staging"
+    for folder in (root.parent, root, staging):
+        if folder.is_symlink() or (folder.exists() and not folder.is_dir()):
+            raise RuntimeError("invalid preserved replay directory")
+    for name in required:
+        path = root / name
+        if path.is_symlink() or (path.exists() and not path.is_file()):
+            raise RuntimeError("invalid preserved replay destination")
+        if path.is_file():
+            with path.open("rb") as src:
+                yield name, _replay_digest(src)
+    if staging.is_dir():
+        for path in staging.iterdir():
+            if path.suffix == ".staged" and not path.is_symlink() and path.is_file():
+                with path.open("rb") as src:
+                    yield path.name, _replay_digest(src)
+
+
+def verify_replay_coverage(db_path, archive, *, preserved=None):
+    """Verify the media that will actually exist after restore, before publishing or swapping."""
+    required = _required_replays(db_path)
+    if not required:
+        return
+    files = (_archive_replays(archive, required) if archive is not None
+             else _preserved_replays(preserved, required))
+    finalized = {}
+    staged = set()
+    for name, digest in files:
+        if name in required:
+            if name in finalized:
+                raise RuntimeError("duplicate replay destination")
+            finalized[name] = digest
+        else:
+            staged.add(digest)
+    # A conflicting final file cannot be replaced by startup recovery.
+    missing = [name for name, expected in required.items()
+               if (finalized[name] != expected if name in finalized else expected not in staged)]
+    if missing:
+        raise RuntimeError(f"snapshot incomplete: missing/corrupt required replay for scores {missing[:10]}")
+
+
 def backup(root, backups):
     if (root / "data").resolve() in (backups.resolve(), *backups.resolve().parents):
         raise ValueError("Backup destination must be outside the data directory")
@@ -153,6 +256,7 @@ def backup(root, backups):
                 pack(root / "data" / name, stage / (name + ".tar.gz"))
             if (root / CONFIG).is_file():
                 shutil.copyfile(root / CONFIG, stage / CONFIG)
+            verify_replay_coverage(stage / DB, stage / "replays.tar.gz")
             (stage / "FORMAT").write_text(FORMAT)
             (stage / MANIFEST).write_text(checksums(stage))
             stage.rename(dest)
@@ -160,7 +264,7 @@ def backup(root, backups):
     print(f"Backup completed (mode 700/600): {dest}")
 
 
-def prepare(source, stage):
+def prepare(source, stage, *, preserved_replays=None):
     if not source.is_dir() or not (source / DB).is_file():
         raise ValueError("Snapshot database required")
     if any(p.is_symlink() for p in source.iterdir()):
@@ -176,6 +280,11 @@ def prepare(source, stage):
         print("Legacy backup without checksums. Missing media will be preserved.", file=sys.stderr)
     shutil.copyfile(source / DB, stage / DB)
     check_db(stage / DB)
+    replays = source / "replays.tar.gz"
+    if replays.exists():
+        verify_replay_coverage(stage / DB, replays)
+    else:
+        verify_replay_coverage(stage / DB, None, preserved=preserved_replays)
     # Missing sidecars in the staged tree mean stale sidecars must be moved away.
     names = [DB, *SIDECARS]
     for name in MEDIA:
@@ -231,7 +340,7 @@ def restore(source, root):
     root.mkdir(parents=True, exist_ok=True)
     with exclusive(root), tempfile.TemporaryDirectory(dir=root, prefix=".staging-") as tmp:
         stage = Path(tmp)
-        names = prepare(source, stage)
+        names = prepare(source, stage, preserved_replays=root / "data" / "replays")
         saved = swap(root, stage, names)
     print(f"Restore complete (SQLite integrity=ok). Rollback checkpoint: {saved}")
 

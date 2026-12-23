@@ -89,7 +89,7 @@ pub struct ReplayQuery {
     pub c: Option<i64>,
 }
 
-const MAX_REPLAY_BYTES: u64 = 10 * 1024 * 1024; // 10 MiB
+use crate::replay_availability::MAX_REPLAY_BYTES;
 
 /// `/web/osu-getreplay.php` — serves saved `.osr` replay frames for a verified database score ID.
 pub async fn get_replay(
@@ -113,25 +113,33 @@ pub async fn get_replay(
         return (StatusCode::BAD_REQUEST, "").into_response();
     };
 
-    match state.db.score_exists(score_id).await {
-        Ok(true) => {}
-        Ok(false) => return (StatusCode::NOT_FOUND, "").into_response(),
+    let expected_hash = match state.db.score_replay_hash(score_id).await {
+        Ok(Some(h)) => h,
+        Ok(None) => return (StatusCode::NOT_FOUND, "").into_response(),
         Err(_) => return (StatusCode::INTERNAL_SERVER_ERROR, "").into_response(),
-    }
+    };
 
     let replay_path = PathBuf::from(&state.config.data_dir)
         .join("replays")
         .join(format!("{score_id}.osr"));
 
-    let Ok(meta) = tokio::fs::metadata(&replay_path).await else {
+    let Ok(meta) = tokio::fs::symlink_metadata(&replay_path).await else {
         return (StatusCode::NOT_FOUND, "").into_response();
     };
+    if !meta.is_file() {
+        return (StatusCode::NOT_FOUND, "").into_response();
+    }
     if meta.len() > MAX_REPLAY_BYTES {
         return (StatusCode::PAYLOAD_TOO_LARGE, "").into_response();
     }
 
     match tokio::fs::read(&replay_path).await {
         Ok(bytes) => {
+            if let Some(expected) = &expected_hash {
+                if &osu_aio_core::auth::sha256_hex(&bytes) != expected {
+                    return (StatusCode::NOT_FOUND, "").into_response();
+                }
+            }
             let mut res = (StatusCode::OK, bytes).into_response();
             res.headers_mut().insert(
                 header::CONTENT_TYPE,

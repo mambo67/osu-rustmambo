@@ -37,7 +37,7 @@ impl Database {
                 s.mode, s.score, s.max_combo,
                 s.count_300, s.count_100, s.count_50, s.count_miss,
                 s.mods, s.grade, s.accuracy, s.pp, s.status,
-                s.verification_status, s.created_at
+                s.verification_status, s.created_at, s.replay_hash
              FROM scores s
              JOIN users u ON u.id = s.user_id
              LEFT JOIN beatmaps b ON b.md5 = s.beatmap_md5
@@ -75,7 +75,7 @@ impl Database {
                 s.mode, s.score, s.max_combo, s.mods, s.grade, s.accuracy, s.pp,
                 s.status, s.verification_status,
                 ({pred}) AS ranking_eligible,
-                s.created_at
+                s.created_at, s.replay_hash
              FROM scores s
              LEFT JOIN beatmaps b ON b.md5 = s.beatmap_md5
              WHERE s.user_id = ?1{filter}
@@ -274,20 +274,37 @@ impl Database {
         input: &NewScoreInput,
     ) -> Result<ScoreSubmissionOutcome, CoreError> {
         let is_std_rx = input.mode == 0 && is_relax_mod(input.mods);
-        let mut conn = self.pool.acquire().await?;
-        // Rank calculation happens outside the write transaction so the
-        // SQLite writer lock is held only for the score/stats writes.
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        // Compute old_rank inside the BEGIN IMMEDIATE transaction so rank delta matches the committed snapshot.
         let old_rank = Self::compute_global_rank_for_ruleset_on_conn(
-            &mut conn,
+            &mut tx,
             input.user_id,
             input.mode,
             is_std_rx,
         )
         .await?
         .unwrap_or(0);
-        sqlx::query("BEGIN IMMEDIATE").execute(&mut *conn).await?;
 
         let result: Result<ScoreSubmissionOutcome, CoreError> = async {
+            // Atomic duplicate check inside BEGIN IMMEDIATE: replay_hash identifies
+            // the exact play; without it fall back to recent score/combo/mods.
+            let dup_id: Option<i64> = if let Some(hash) = &input.replay_hash {
+                sqlx::query_scalar("SELECT id FROM scores WHERE user_id=?1 AND beatmap_md5=?2 AND mode=?3 AND replay_hash=?4 AND (mods & 128) = (?5 & 128) AND created_at >= datetime('now','-60 seconds') LIMIT 1")
+                    .bind(input.user_id).bind(&input.beatmap_md5).bind(input.mode).bind(hash).bind(input.mods)
+                    .fetch_optional(&mut *tx).await?
+            } else {
+                sqlx::query_scalar("SELECT id FROM scores WHERE user_id=?1 AND beatmap_md5=?2 AND mode=?3 AND score=?4 AND max_combo=?5 AND mods=?6 AND created_at >= datetime('now','-60 seconds') LIMIT 1")
+                    .bind(input.user_id).bind(&input.beatmap_md5).bind(input.mode).bind(input.score).bind(input.max_combo).bind(input.mods)
+                    .fetch_optional(&mut *tx).await?
+            };
+            if let Some(existing_id) = dup_id {
+                let stats = if is_std_rx {
+                    sqlx::query_as::<_, UserStatsRecord>("SELECT user_id, 0 AS mode, total_score, ranked_score, playcount, accuracy, pp FROM user_stats_rx WHERE user_id=?1").bind(input.user_id).fetch_optional(&mut *tx).await?
+                } else {
+                    sqlx::query_as::<_, UserStatsRecord>("SELECT user_id, mode, total_score, ranked_score, playcount, accuracy, pp FROM user_stats WHERE user_id=?1 AND mode=?2").bind(input.user_id).bind(input.mode).fetch_optional(&mut *tx).await?
+                }.unwrap_or(UserStatsRecord{user_id:input.user_id,mode:input.mode,total_score:0,ranked_score:0,playcount:0,accuracy:100.0,pp:0.0});
+                return Ok(ScoreSubmissionOutcome{score_id:existing_id,is_new_best:false,old_rank,new_rank:old_rank,old_pp:stats.pp,new_pp:stats.pp,old_ranked_score:stats.ranked_score,new_ranked_score:stats.ranked_score,old_accuracy:stats.accuracy,new_accuracy:stats.accuracy,stats,duplicate:true});
+            }
 
             let old_stats = if is_std_rx {
                 sqlx::query_as::<_, UserStatsRecord>(
@@ -295,7 +312,7 @@ impl Database {
                      FROM user_stats_rx WHERE user_id = ?1",
                 )
                 .bind(input.user_id)
-                .fetch_optional(&mut *conn)
+                .fetch_optional(&mut *tx)
                 .await?
             } else {
                 sqlx::query_as::<_, UserStatsRecord>(
@@ -304,7 +321,7 @@ impl Database {
                 )
                 .bind(input.user_id)
                 .bind(input.mode)
-                .fetch_optional(&mut *conn)
+                .fetch_optional(&mut *tx)
                 .await?
             }
             .unwrap_or(UserStatsRecord {
@@ -353,7 +370,7 @@ impl Database {
                     .bind(input.user_id)
                     .bind(&input.beatmap_md5)
                     .bind(input.mode)
-                    .fetch_optional(&mut *conn)
+                    .fetch_optional(&mut *tx)
                     .await?;
 
                 match prev_best {
@@ -375,7 +392,7 @@ impl Database {
                                 .bind(input.user_id)
                                 .bind(&input.beatmap_md5)
                                 .bind(input.mode)
-                                .execute(&mut *conn)
+                                .execute(&mut *tx)
                                 .await?;
                             is_new_best = true;
                             2
@@ -416,15 +433,15 @@ impl Database {
             .bind(score_status)
             .bind(&input.verification_status)
             .bind(&input.replay_hash)
-            .execute(&mut *conn)
+            .execute(&mut *tx)
             .await?;
 
             let score_id = insert_res.last_insert_rowid();
 
             let (weighted_pp, ranked_score_sum, new_accuracy) = if is_std_rx {
-                Self::recompute_user_rx_stats_on_conn(&mut conn, input.user_id, false).await?
+                Self::recompute_user_rx_stats_on_conn(&mut tx, input.user_id, false).await?
             } else {
-                Self::recompute_user_mode_stats_on_conn(&mut conn, input.user_id, input.mode, false)
+                Self::recompute_user_mode_stats_on_conn(&mut tx, input.user_id, input.mode, false)
                     .await?
             };
 
@@ -441,7 +458,7 @@ impl Database {
                 .bind(input.user_id)
                 .bind(new_total_score)
                 .bind(new_playcount)
-                .execute(&mut *conn)
+                .execute(&mut *tx)
                 .await?;
             } else {
                 sqlx::query(
@@ -454,7 +471,7 @@ impl Database {
                 .bind(input.mode)
                 .bind(new_total_score)
                 .bind(new_playcount)
-                .execute(&mut *conn)
+                .execute(&mut *tx)
                 .await?;
             }
 
@@ -472,7 +489,7 @@ impl Database {
                 score_id,
                 is_new_best,
                 old_rank,
-                new_rank: 0, // filled in after commit, outside the write tx
+                new_rank: 0, // filled in below before commit
                 old_pp: old_stats.pp,
                 new_pp: weighted_pp,
                 old_ranked_score: old_stats.ranked_score,
@@ -480,37 +497,36 @@ impl Database {
                 old_accuracy: old_stats.accuracy,
                 new_accuracy,
                 stats: updated_stats,
+                duplicate: false,
             })
         }
         .await;
 
         match result {
             Ok(mut outcome) => {
-                sqlx::query("COMMIT").execute(&mut *conn).await?;
-                // New rank + daily history snapshot after commit.
-                outcome.new_rank = Self::compute_global_rank_for_ruleset_on_conn(
-                    &mut conn,
-                    input.user_id,
-                    input.mode,
-                    is_std_rx,
-                )
-                .await?
-                .unwrap_or(0);
-                Self::snapshot_rank_history_on_conn(
-                    &mut conn,
-                    input.user_id,
-                    input.mode,
-                    is_std_rx,
-                    outcome.new_pp,
-                    outcome.new_accuracy,
-                )
-                .await?;
+                if !outcome.duplicate {
+                    outcome.new_rank = Self::compute_global_rank_for_ruleset_on_conn(
+                        &mut tx,
+                        input.user_id,
+                        input.mode,
+                        is_std_rx,
+                    )
+                    .await?
+                    .unwrap_or(0);
+                    Self::snapshot_rank_history_on_conn(
+                        &mut tx,
+                        input.user_id,
+                        input.mode,
+                        is_std_rx,
+                        outcome.new_pp,
+                        outcome.new_accuracy,
+                    )
+                    .await?;
+                }
+                tx.commit().await?;
                 Ok(outcome)
             }
-            Err(e) => {
-                let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
-                Err(e)
-            }
+            Err(e) => Err(e),
         }
     }
 
@@ -547,7 +563,7 @@ impl Database {
                 s.status,
                 s.verification_status,
                 1 AS ranking_eligible,
-                s.created_at
+                s.created_at, s.replay_hash
              FROM scores s
              LEFT JOIN beatmaps b ON b.md5 = s.beatmap_md5
              WHERE s.user_id = ?1 AND s.mode = ?2 AND {pred}
@@ -608,7 +624,7 @@ impl Database {
                 s.status,
                 s.verification_status,
                 ({pred}) AS ranking_eligible,
-                s.created_at
+                s.created_at, s.replay_hash
              FROM scores s
              LEFT JOIN beatmaps b ON b.md5 = s.beatmap_md5
              WHERE s.user_id = ?1 AND s.mode = ?2{rx_filter}
@@ -666,7 +682,7 @@ impl Database {
                 s.pp,
                 s.verification_status,
                 1 AS ranking_eligible,
-                s.created_at,
+                s.created_at, s.replay_hash,
                 (SELECT c.tag FROM clan_members cm JOIN clans c ON c.id = cm.clan_id
                  WHERE cm.user_id = u.id) AS clan_tag
              FROM scores s
@@ -758,7 +774,8 @@ impl Database {
                 s.score,
                 s.max_combo,
                 s.perfect,
-                s.mods
+                s.mods,
+                s.replay_hash
              FROM scores s
              JOIN users u ON u.id = s.user_id
              WHERE s.id = ?1 AND u.id != 1
@@ -850,7 +867,7 @@ impl Database {
                     COALESCE(b.artist || ' - ' || b.title, s.beatmap_md5) AS beatmap_title,
                     COALESCE(b.version, 'Unknown') AS beatmap_version,
                     s.mode, s.score, s.max_combo, s.mods, s.grade, s.accuracy, s.pp,
-                    s.status, s.verification_status, 1 AS ranking_eligible, s.created_at
+                    s.status, s.verification_status, 1 AS ranking_eligible, s.created_at, s.replay_hash
              FROM ranked
              JOIN scores s ON s.id = ranked.id
              LEFT JOIN beatmaps b ON b.md5 = s.beatmap_md5
@@ -865,6 +882,25 @@ impl Database {
             .fetch_all(&self.pool)
             .await?;
         Ok((count, rows))
+    }
+    pub async fn score_replay_hash(
+        &self,
+        score_id: i64,
+    ) -> Result<Option<Option<String>>, CoreError> {
+        Ok(
+            sqlx::query_scalar::<_, Option<String>>("SELECT replay_hash FROM scores WHERE id=?1")
+                .bind(score_id)
+                .fetch_optional(&self.pool)
+                .await?,
+        )
+    }
+    pub async fn score_ids_by_replay_hash(&self, hash: &str) -> Result<Vec<i64>, CoreError> {
+        Ok(sqlx::query_scalar(
+            "SELECT id FROM scores WHERE replay_hash=?1 AND status>0 ORDER BY id",
+        )
+        .bind(hash)
+        .fetch_all(&self.pool)
+        .await?)
     }
     pub async fn find_prior_replay_hash_owner(
         &self,
@@ -906,18 +942,14 @@ impl Database {
     /// Recompute stats for every player with a score on this beatmap
     /// (vanilla modes present + RX for mode 0).
     pub async fn refresh_beatmap_players(&self, beatmap_md5: &str) -> Result<(), CoreError> {
-        let mut conn = self.pool.acquire().await?;
-        sqlx::query("BEGIN IMMEDIATE").execute(&mut *conn).await?;
-        let result = Self::refresh_map_players(&mut conn, beatmap_md5).await;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let result = Self::refresh_map_players(&mut tx, beatmap_md5).await;
         match result {
             Ok(()) => {
-                sqlx::query("COMMIT").execute(&mut *conn).await?;
+                tx.commit().await?;
                 Ok(())
             }
-            Err(e) => {
-                let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
-                Err(e)
-            }
+            Err(e) => Err(e),
         }
     }
 
@@ -930,13 +962,12 @@ impl Database {
         beatmap_md5: &str,
         updates: &[(i64, f64)],
     ) -> Result<bool, CoreError> {
-        let mut conn = self.pool.acquire().await?;
-        sqlx::query("BEGIN IMMEDIATE").execute(&mut *conn).await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let result: Result<bool, CoreError> = async {
             let status: Option<i64> =
                 sqlx::query_scalar("SELECT status FROM beatmaps WHERE md5 = ?")
                     .bind(beatmap_md5)
-                    .fetch_optional(&mut *conn)
+                    .fetch_optional(&mut *tx)
                     .await?;
             if !matches!(status, Some(2) | Some(3)) {
                 return Ok(false);
@@ -946,22 +977,19 @@ impl Database {
                     .bind(score_id)
                     .bind(beatmap_md5)
                     .bind(pp)
-                    .execute(&mut *conn)
+                    .execute(&mut *tx)
                     .await?;
             }
-            Self::refresh_map_players(&mut conn, beatmap_md5).await?;
+            Self::refresh_map_players(&mut tx, beatmap_md5).await?;
             Ok(true)
         }
         .await;
         match result {
             Ok(applied) => {
-                sqlx::query("COMMIT").execute(&mut *conn).await?;
+                tx.commit().await?;
                 Ok(applied)
             }
-            Err(e) => {
-                let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
-                Err(e)
-            }
+            Err(e) => Err(e),
         }
     }
 }

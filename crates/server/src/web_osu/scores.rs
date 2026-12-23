@@ -104,10 +104,15 @@ pub async fn get_scores(
             }
         },
     };
+    let available = crate::replay_availability::check(
+        &state.config.data_dir,
+        rows.iter().map(|s| (s.id, s.replay_hash.as_deref())),
+    )
+    .await;
     let personal_best = rows
         .iter()
         .find(|s| Some(s.user_id) == requester)
-        .map(|s| format_osu_score_line(&state.config.data_dir, s))
+        .map(|s| format_osu_score_line(s, available.contains(&s.id)))
         .unwrap_or_default();
     let scores = &rows[..rows.partition_point(|s| s.map_rank <= PAGE_SIZE)];
 
@@ -122,18 +127,15 @@ pub async fn get_scores(
     );
 
     for s in scores {
-        out.push_str(&format_osu_score_line(&state.config.data_dir, s));
+        out.push_str(&format_osu_score_line(s, available.contains(&s.id)));
         out.push('\n');
     }
 
     (StatusCode::OK, out).into_response()
 }
 
-fn format_osu_score_line(data_dir: &str, s: &BeatmapScoreEntry) -> String {
-    let replay_path = PathBuf::from(data_dir)
-        .join("replays")
-        .join(format!("{}.osr", s.id));
-    let has_replay = if replay_path.exists() { 1 } else { 0 };
+fn format_osu_score_line(s: &BeatmapScoreEntry, available: bool) -> String {
+    let has_replay = u8::from(available);
     format!(
         "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|0|{}",
         s.id,
@@ -155,27 +157,6 @@ fn format_osu_score_line(data_dir: &str, s: &BeatmapScoreEntry) -> String {
 }
 
 const MAX_SUBMIT_REPLAY_BYTES: usize = 10 * 1024 * 1024; // 10 MiB
-
-async fn write_replay_atomic(replay_path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
-    let parent = replay_path
-        .parent()
-        .unwrap_or_else(|| std::path::Path::new("."));
-    let fname = replay_path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("replay.osr");
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let tmp_path = parent.join(format!("{fname}.tmp.{}.{nanos}", std::process::id()));
-    tokio::fs::write(&tmp_path, bytes).await?;
-    if let Err(err) = tokio::fs::rename(&tmp_path, replay_path).await {
-        let _ = tokio::fs::remove_file(&tmp_path).await;
-        return Err(err);
-    }
-    Ok(())
-}
 
 /// `/web/osu-submit-modular-selector.php` — decrypts submitted score, computes PP via `rosu-pp`,
 /// stores score & replay, updates player stats, and returns the osu!stable chart response.
@@ -379,18 +360,7 @@ pub async fn submit_score(
         return (StatusCode::BAD_REQUEST, "error: no").into_response();
     }
 
-    if state
-        .db
-        .has_recent_duplicate_score(user.id, &beatmap_md5, score, max_combo, mods)
-        .await
-        .unwrap_or(false)
-    {
-        warn!(username = %user.username, "rejected duplicate score submission");
-        state
-            .scores_rejected_total
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        return (StatusCode::OK, "error: no").into_response();
-    }
+    // Duplicate detection is atomic inside save_score_and_update_stats.
 
     let accuracy = compute_accuracy(
         mode, count_300, count_100, count_50, count_miss, count_katu, count_geki,
@@ -723,6 +693,40 @@ pub async fn submit_score(
             .unwrap_or(0)
     };
 
+    // Stage replay durably before DB commit; failure rejects a passed
+    // verified-replay submission instead of committing without replay.
+    let staged_replay: Option<std::path::PathBuf> = if passed {
+        if let Some(bytes) = &verified_replay_bytes {
+            let dir = PathBuf::from(&state.config.data_dir)
+                .join("replays")
+                .join(".staging");
+            let name = match &replay_hash {
+                Some(h) => format!("{h}.{}.staged", uuid::Uuid::new_v4()),
+                None => format!("{}.staged", uuid::Uuid::new_v4()),
+            };
+            let staged = dir.join(&name);
+            let tmp = dir.join(format!("{name}.{}.tmp", uuid::Uuid::new_v4()));
+            let staged_ok = tokio::fs::create_dir_all(&dir).await.is_ok()
+                && tokio::fs::write(&tmp, bytes).await.is_ok()
+                && tokio::fs::rename(&tmp, &staged).await.is_ok();
+            if !staged_ok {
+                let _ = tokio::fs::remove_file(&tmp).await;
+            }
+            if staged_ok {
+                Some(staged)
+            } else {
+                warn!(username = %user.username, "replay staging failed; rejecting submission");
+                state
+                    .scores_rejected_total
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return (StatusCode::INTERNAL_SERVER_ERROR, "error: no").into_response();
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     let outcome = match state
         .db
         .save_score_and_update_stats(&NewScoreInput {
@@ -751,6 +755,9 @@ pub async fn submit_score(
     {
         Ok(o) => o,
         Err(e) => {
+            if let Some(staged) = &staged_replay {
+                let _ = tokio::fs::remove_file(staged).await;
+            }
             warn!("failed to save submitted score: {e}");
             state
                 .scores_rejected_total
@@ -758,6 +765,58 @@ pub async fn submit_score(
             return (StatusCode::INTERNAL_SERVER_ERROR, "error: no").into_response();
         }
     };
+
+    if outcome.duplicate {
+        if let Some(staged) = &staged_replay {
+            let _ = tokio::fs::remove_file(staged).await;
+        }
+        warn!(username = %user.username, "rejected duplicate score submission (atomic)");
+        state
+            .scores_rejected_total
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return (StatusCode::OK, "error: no").into_response();
+    }
+    if let Some(staged) = &staged_replay {
+        let replay_path = PathBuf::from(&state.config.data_dir)
+            .join("replays")
+            .join(format!("{}.osr", outcome.score_id));
+        if let Some(parent) = replay_path.parent() {
+            let _ = tokio::fs::create_dir_all(parent).await;
+        }
+        // Atomic no-replace publication: hard_link fails if destination
+        // exists, so an existing replay can never be overwritten.
+        let finalized = match tokio::fs::hard_link(staged, &replay_path).await {
+            Ok(()) => true,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                match (
+                    tokio::fs::read(staged).await,
+                    tokio::fs::read(&replay_path).await,
+                ) {
+                    (Ok(a), Ok(b)) => a == b,
+                    _ => false,
+                }
+            }
+            Err(_) => false,
+        };
+        if finalized {
+            if let Err(e) = tokio::fs::remove_file(staged).await {
+                warn!(score_id = outcome.score_id, error = %e, "staged cleanup failed after finalize");
+            }
+        } else {
+            warn!(
+                score_id = outcome.score_id,
+                "replay finalize conflict/failure; journaling for recovery"
+            );
+            let journal = PathBuf::from(&state.config.data_dir)
+                .join("replays")
+                .join(".staging")
+                .join(format!("{}.pending", outcome.score_id));
+            let staged_name = staged.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if let Err(e) = tokio::fs::write(&journal, staged_name.as_bytes()).await {
+                warn!(score_id = outcome.score_id, error = %e, "replay journal write failed");
+            }
+        }
+    }
 
     state
         .scores_submitted_total
@@ -856,20 +915,6 @@ pub async fn submit_score(
             },
         )
         .await;
-    }
-
-    if passed {
-        if let Some(bytes) = verified_replay_bytes {
-            let replay_path = PathBuf::from(&state.config.data_dir)
-                .join("replays")
-                .join(format!("{}.osr", outcome.score_id));
-            if let Some(parent) = replay_path.parent() {
-                let _ = tokio::fs::create_dir_all(parent).await;
-            }
-            if let Err(e) = write_replay_atomic(&replay_path, &bytes).await {
-                warn!(score_id = outcome.score_id, error = %e, "failed writing replay file atomically");
-            }
-        }
     }
 
     // Push updated stats to live Bancho session + peers when the score's
