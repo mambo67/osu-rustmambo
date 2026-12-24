@@ -134,6 +134,32 @@ async fn multiplayer_lobby_lifecycle() {
         send(token.clone(), Vec::new()).await;
     }
 
+    // ChannelJoin regression: #lobby always joinable, room-scoped channels are
+    // ignored (no kick) outside a room, unknown channels are kicked.
+    let channel_join = |name: &str| {
+        let mut payload = Vec::new();
+        write_osu_string(&mut payload, name);
+        frame(63, &payload)
+    };
+    let lobby_chat = send(lobby_cho.clone(), channel_join("#lobby")).await;
+    assert!(has_packet(&lobby_chat, 64), "#lobby must be joinable");
+    assert!(!has_packet(&lobby_chat, 66), "#lobby must not be kicked");
+    for scoped in ["#multiplayer", "#spectator"] {
+        let res = send(other_cho.clone(), channel_join(scoped)).await;
+        assert!(
+            !has_packet(&res, 64),
+            "{scoped} must not join outside a room"
+        );
+        assert!(
+            !has_packet(&res, 66),
+            "{scoped} must not kick outside a room"
+        );
+    }
+    let osu = send(other_cho.clone(), channel_join("#osu")).await;
+    assert!(has_packet(&osu, 64));
+    let unknown = send(other_cho.clone(), channel_join("#nope-qa")).await;
+    assert!(has_packet(&unknown, 66), "unknown channel must be kicked");
+
     // Lobby observer joins first (no rooms yet).
     let lobby_join = send(lobby_cho.clone(), frame(30, &[])).await;
     assert!(!has_packet(&lobby_join, 27));
