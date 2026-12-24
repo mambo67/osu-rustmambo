@@ -442,8 +442,9 @@ fn simulate_mania(
     let w50 = (127.0 - 3.0 * od) * clock;
     let mut frames = verified.frames.clone();
     frames.sort_by_key(|f| f.time_ms);
-    // rising edges per column: frame.x is column bitmask
+    // Rising edges and held-key timestamps per column: frame.x is column bitmask.
     let mut edges: Vec<Vec<f64>> = vec![Vec::new(); key_count];
+    let mut held_times: Vec<Vec<f64>> = vec![Vec::new(); key_count];
     let mut prev = 0u32;
     for f in &frames {
         let cur = if f.x.is_finite() && f.x >= 0.0 {
@@ -452,9 +453,14 @@ fn simulate_mania(
             0
         };
         let rising = cur & !prev;
-        for (c, col) in edges.iter_mut().enumerate() {
-            if c < 32 && rising & (1u32 << c) != 0 {
-                col.push(f.time_ms as f64);
+        let t = f.time_ms as f64;
+        for c in 0..key_count.min(32) {
+            let bit = 1u32 << c;
+            if rising & bit != 0 {
+                edges[c].push(t);
+            }
+            if cur & bit != 0 {
+                held_times[c].push(t);
             }
         }
         prev = cur;
@@ -470,7 +476,12 @@ fn simulate_mania(
         }
         let mut best = f64::INFINITY;
         let mut best_idx = None;
-        for (idx, t) in edges[col].iter().enumerate() {
+        let col_edges = &edges[col];
+        let start_idx = col_edges.partition_point(|&t| t < obj.start_time - w50);
+        for (idx, &t) in col_edges.iter().enumerate().skip(start_idx) {
+            if t > obj.start_time + w50 {
+                break;
+            }
             if used[col][idx] {
                 continue;
             }
@@ -509,17 +520,9 @@ fn simulate_mania(
         if head_hit {
             if let HitObjectKind::Hold(h) = &obj.kind {
                 let end = obj.start_time + h.duration;
-                let held = frames.iter().any(|f| {
-                    let mask = if f.x.is_finite() && f.x >= 0.0 {
-                        f.x.round() as u32
-                    } else {
-                        0
-                    };
-                    (f.time_ms as f64) >= obj.start_time
-                        && (f.time_ms as f64) <= end
-                        && col < 32
-                        && (mask & (1u32 << col)) != 0
-                });
+                let col_held = &held_times[col];
+                let idx = col_held.partition_point(|&t| t < obj.start_time);
+                let held = col_held.get(idx).is_some_and(|&t| t <= end);
                 if !held {
                     miss += 1;
                     combo = 0;

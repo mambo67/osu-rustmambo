@@ -880,3 +880,96 @@ fn mania_4k_simulation_verifies_valid_replay_and_rejects_tampered() {
 
     let _ = std::fs::remove_file(&path);
 }
+
+#[test]
+fn parse_and_validate_frames_caps_frame_count() {
+    let mut text = String::with_capacity(500_005 * 10);
+    for _ in 0..=super::MAX_REPLAY_FRAMES {
+        text.push_str("1|0|0|0,");
+    }
+    let err = super::osr::parse_and_validate_frames(&text).unwrap_err();
+    assert!(matches!(err, ReplayError::TooManyFrames));
+}
+
+#[test]
+fn mania_hold_note_check_handles_many_frames() {
+    let path = std::env::temp_dir().join(format!(
+        "osu_mania_hold_perf_{}.osu",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let mut osu = String::from(
+        "osu file format v14\n\
+         [General]\nMode: 3\n\
+         [Difficulty]\nCircleSize:4\nOverallDifficulty:8\n\
+         [HitObjects]\n",
+    );
+    for i in 0..10 {
+        let t = 1000 + i * 500;
+        let end = t + 200;
+        osu.push_str(&format!("64,192,{t},128,0,{end}:0:0:0:0:\n"));
+    }
+    std::fs::write(&path, osu).unwrap();
+
+    let mut frames = Vec::new();
+    for i in 0..10 {
+        let t = 1000 + i * 500;
+        frames.push(ReplayFrame {
+            time_ms: t,
+            x: 1.0,
+            y: 0.0,
+            keys: 0,
+        });
+        frames.push(ReplayFrame {
+            time_ms: t + 100,
+            x: 1.0,
+            y: 0.0,
+            keys: 0,
+        });
+        frames.push(ReplayFrame {
+            time_ms: t + 250,
+            x: 0.0,
+            y: 0.0,
+            keys: 0,
+        });
+    }
+    // Add 5,000 idle padding frames between holds to exercise binary search path.
+    for k in 0..5_000 {
+        frames.push(ReplayFrame {
+            time_ms: 10_000 + k,
+            x: 0.0,
+            y: 0.0,
+            keys: 0,
+        });
+    }
+    let meta = ExpectedReplayMeta {
+        beatmap_md5: "00000000000000000000000000000000",
+        username: "ManiaHold",
+        mode: 3,
+        score: 1_000_000,
+        max_combo: 10,
+        count_300: 10,
+        count_100: 0,
+        count_50: 0,
+        count_geki: 0,
+        count_katu: 0,
+        count_miss: 0,
+        mods: 0,
+        passed: true,
+    };
+    let replay = VerifiedReplay {
+        raw_lzma_bytes: Vec::new(),
+        frame_count: frames.len(),
+        duration_ms: frames.last().map(|f| f.time_ms).unwrap_or(0),
+        had_osr_header: false,
+        frames,
+    };
+    let res = simulate_replay_against_beatmap(&replay, &path, &meta, 10)
+        .expect("mania hold simulation should succeed");
+    assert_eq!(res.tier, ReplayVerificationTier::SimulatedVerified);
+    assert_eq!(res.simulated_300, 10);
+    assert_eq!(res.simulated_miss, 0);
+    let _ = std::fs::remove_file(&path);
+}

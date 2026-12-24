@@ -98,26 +98,34 @@ pub async fn get_replay(
     headers: HeaderMap,
     Query(q): Query<ReplayQuery>,
 ) -> Response {
-    if let (Some(u), Some(h)) = (q.u.as_deref(), q.h.as_deref()) {
-        if let Err(e) = state
+    let requester = if let (Some(u), Some(h)) = (q.u.as_deref(), q.h.as_deref()) {
+        match state
             .authenticate_bancho(&client_ip(&state, peer_addr, &headers), u, h)
             .await
         {
-            return (auth_status(&e), "").into_response();
+            Ok(user) => user,
+            Err(e) => return (auth_status(&e), "").into_response(),
         }
     } else {
         return (StatusCode::UNAUTHORIZED, "").into_response();
-    }
+    };
 
     let Some(score_id) = q.c.filter(|&id| id > 0) else {
         return (StatusCode::BAD_REQUEST, "").into_response();
     };
 
-    let expected_hash = match state.db.score_replay_hash(score_id).await {
-        Ok(Some(h)) => h,
+    let meta = match state.db.get_score_for_replay_download(score_id).await {
+        Ok(Some(m)) => m,
         Ok(None) => return (StatusCode::NOT_FOUND, "").into_response(),
         Err(_) => return (StatusCode::INTERNAL_SERVER_ERROR, "").into_response(),
     };
+    if meta.user_restricted
+        && requester.id != meta.user_id
+        && !osu_aio_core::is_admin_or_owner(requester.privileges)
+    {
+        return (StatusCode::NOT_FOUND, "").into_response();
+    }
+    let expected_hash = meta.replay_hash;
 
     let replay_path = PathBuf::from(&state.config.data_dir)
         .join("replays")

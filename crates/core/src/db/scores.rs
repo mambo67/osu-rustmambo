@@ -762,6 +762,8 @@ impl Database {
         let row = sqlx::query_as::<_, ReplayScoreMetadata>(
             "SELECT
                 s.id,
+                s.user_id,
+                (u.restricted != 0) AS user_restricted,
                 s.mode,
                 s.beatmap_md5,
                 u.username,

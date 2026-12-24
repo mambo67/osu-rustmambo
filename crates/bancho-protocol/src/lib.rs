@@ -14,6 +14,9 @@ pub use writer::PacketWriter;
 
 use thiserror::Error;
 
+pub const MAX_CLIENT_PACKETS_PER_BATCH: usize = 256;
+pub const MAX_STRING_BYTES: usize = 65_536;
+
 /// Errors returned while decoding Bancho packets or login payloads.
 #[derive(Debug, Error)]
 pub enum ProtocolError {
@@ -27,6 +30,10 @@ pub enum ProtocolError {
     UlebOverflow,
     #[error("compressed bancho packets are not supported")]
     CompressedPacketUnsupported,
+    #[error("bancho request exceeded maximum packet count")]
+    TooManyPackets,
+    #[error("bancho string exceeded maximum length")]
+    StringTooLong,
     #[error("malformed login payload")]
     MalformedLoginPayload,
 }

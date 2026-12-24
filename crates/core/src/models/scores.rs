@@ -167,6 +167,10 @@ pub struct RecentScoreActivity {
 #[derive(Debug, Clone, FromRow)]
 pub struct ReplayScoreMetadata {
     pub id: i64,
+    #[sqlx(default)]
+    pub user_id: i64,
+    #[sqlx(default)]
+    pub user_restricted: bool,
     pub mode: i64,
     pub beatmap_md5: String,
     pub username: String,
