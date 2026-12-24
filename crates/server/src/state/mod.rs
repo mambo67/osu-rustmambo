@@ -157,6 +157,12 @@ pub const NEGATIVE_CACHE_CAPACITY: usize = 4096;
 
 /// Maximum outgoing Bancho queue per session (1 MiB).
 pub const MAX_SESSION_QUEUE_BYTES: usize = 1024 * 1024;
+/// Maximum UTF-8 byte length of a Bancho chat message.
+pub const MAX_CHAT_MESSAGE_BYTES: usize = 1024;
+/// Maximum simultaneous spectators watching a single host.
+pub const MAX_SPECTATORS_PER_HOST: usize = 32;
+/// Maximum raw byte size of a single `SpectateFrames` packet.
+pub const MAX_SPECTATE_FRAME_BYTES: usize = 64 * 1024;
 
 fn check_sliding_window(
     deque: &mut VecDeque<std::time::Instant>,
@@ -240,8 +246,14 @@ pub struct AppState {
     /// user_id -> match_id for players inside a room.
     pub user_match: Arc<DashMap<i32, i32>>,
     pub next_match_id: Arc<AtomicI32>,
-    /// Gates CPU-heavy work (Argon2, replay simulation, PP) concurrency.
+    /// Gates CPU-heavy work (replay simulation, PP) concurrency.
     pub cpu_semaphore: Arc<tokio::sync::Semaphore>,
+    /// Dedicated semaphore for Argon2 auth work so heavy replay jobs cannot block logins.
+    pub auth_semaphore: Arc<tokio::sync::Semaphore>,
+    /// Per-user chat rate limit (10 messages / 10s).
+    pub chat_rate_limits: Arc<DashMap<i32, VecDeque<std::time::Instant>>>,
+    /// Per-host spectator frame forwarding rate limit (30 batches / 10s).
+    pub spectate_frame_limits: Arc<DashMap<i32, VecDeque<std::time::Instant>>>,
     /// Failed Bancho/replay auth attempts per client IP (15/min).
     pub failed_auth_ip_limits: Arc<DashMap<String, VecDeque<std::time::Instant>>>,
     /// Failed Bancho/replay auth attempts per normalized username (10/min).
@@ -271,6 +283,46 @@ impl AppState {
     pub fn new(config: ServerConfig, db: Database) -> Self {
         let http = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(10))
+            .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                if attempt.previous().len() >= 2 {
+                    return attempt.error("too many redirects");
+                }
+                let url = attempt.url();
+                if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some()
+                {
+                    return attempt.stop();
+                }
+                let Some(host) = url.host_str() else {
+                    return attempt.stop();
+                };
+                let h = host.to_ascii_lowercase();
+                if h == "localhost" || h.ends_with(".local") || h.ends_with(".internal") {
+                    return attempt.stop();
+                }
+                if let Ok(ip) = h.parse::<std::net::IpAddr>() {
+                    let blocked = match ip {
+                        std::net::IpAddr::V4(v4) => {
+                            v4.is_loopback()
+                                || v4.is_private()
+                                || v4.is_link_local()
+                                || v4.is_unspecified()
+                                || v4.is_multicast()
+                        }
+                        std::net::IpAddr::V6(v6) => {
+                            let seg0 = v6.segments()[0];
+                            v6.is_loopback()
+                                || v6.is_unspecified()
+                                || v6.is_multicast()
+                                || (seg0 & 0xfe00) == 0xfc00
+                                || (seg0 & 0xffc0) == 0xfe80
+                        }
+                    };
+                    if blocked {
+                        return attempt.stop();
+                    }
+                }
+                attempt.follow()
+            }))
             .user_agent(format!(
                 "osu-aio-server/{} (https://{})",
                 env!("CARGO_PKG_VERSION"),
@@ -299,6 +351,9 @@ impl AppState {
             user_match: Arc::new(DashMap::new()),
             next_match_id: Arc::new(AtomicI32::new(1)),
             cpu_semaphore: Arc::new(tokio::sync::Semaphore::new(8)),
+            auth_semaphore: Arc::new(tokio::sync::Semaphore::new(8)),
+            chat_rate_limits: Arc::new(DashMap::new()),
+            spectate_frame_limits: Arc::new(DashMap::new()),
             failed_auth_ip_limits: Arc::new(DashMap::new()),
             failed_auth_user_limits: Arc::new(DashMap::new()),
             mp_rate_limits: Arc::new(DashMap::new()),
@@ -445,17 +500,30 @@ impl AppState {
     }
 
     /// Checks a per-user sliding-window rate limit (20 requests / 60s) and global cap (60 / 60s)
-    /// to protect upstream beatmap mirrors from abuse.
+    /// to protect upstream beatmap mirrors from abuse. Per-user is checked first so a single
+    /// throttled user cannot exhaust the shared global mirror quota.
     pub async fn allow_mirror_request(&self, user_id: i64) -> bool {
         let window = std::time::Duration::from_secs(60);
         {
-            let mut global = self.mirror_global_window.lock().await;
-            if !check_sliding_window(&mut global, 60, window) {
+            let mut entry = self.mirror_rate_limits.entry(user_id).or_default();
+            if !check_sliding_window(&mut entry, 20, window) {
                 return false;
             }
         }
-        let mut entry = self.mirror_rate_limits.entry(user_id).or_default();
-        check_sliding_window(&mut entry, 20, window)
+        let mut global = self.mirror_global_window.lock().await;
+        check_sliding_window(&mut global, 60, window)
+    }
+
+    /// Checks a per-user chat rate limit (10 messages / 10s).
+    pub fn allow_chat_message(&self, user_id: i32) -> bool {
+        let mut entry = self.chat_rate_limits.entry(user_id).or_default();
+        check_sliding_window(&mut entry, 10, std::time::Duration::from_secs(10))
+    }
+
+    /// Checks a per-host spectator frame forwarding rate limit (30 batches / 10s).
+    pub fn allow_spectate_frame(&self, host_id: i32) -> bool {
+        let mut entry = self.spectate_frame_limits.entry(host_id).or_default();
+        check_sliding_window(&mut entry, 30, std::time::Duration::from_secs(10))
     }
 
     /// Checks a per-client rate limit (10 attempts / 60s) for login/register endpoints.
@@ -502,6 +570,28 @@ impl AppState {
         for user_id in overflow {
             self.disconnect_user(user_id);
         }
+    }
+
+    /// Enqueues serialized packets for members joined to `channel`, excluding `sender_id`.
+    /// Drops delivery for recipients whose outgoing queue is full instead of disconnecting them.
+    pub fn broadcast_channel_drop_on_full(&self, channel: &str, sender_id: i32, bytes: &[u8]) {
+        for mut entry in self.sessions.iter_mut() {
+            if entry.user_id != sender_id && entry.channels.contains(channel) {
+                let _ = entry.enqueue(bytes);
+            }
+        }
+    }
+
+    /// Enqueues serialized packets for a specific online user ID if connected.
+    /// Returns `false` if disconnected or queue full WITHOUT disconnecting the recipient.
+    pub fn try_enqueue_for_user(&self, user_id: i32, bytes: &[u8]) -> bool {
+        let Some(token_ref) = self.user_tokens.get(&user_id) else {
+            return false;
+        };
+        let Some(mut session) = self.sessions.get_mut(token_ref.value()) else {
+            return false;
+        };
+        session.enqueue(bytes)
     }
 
     /// Enqueues serialized packets for a specific online user ID if connected.
@@ -572,6 +662,13 @@ impl AppState {
         if self.spectating.get(&user_id).map(|h| *h) == Some(host_id) {
             return true;
         }
+        if self
+            .spectators
+            .get(&host_id)
+            .is_some_and(|set| set.len() >= MAX_SPECTATORS_PER_HOST && !set.contains(&user_id))
+        {
+            return false;
+        }
         self.stop_spectating(user_id);
         let existing: Vec<i32> = self
             .spectators
@@ -636,7 +733,7 @@ impl AppState {
         w.write_spectate_frames(raw);
         let bytes = w.finish();
         for target in targets {
-            self.enqueue_for_user(target, &bytes);
+            let _ = self.try_enqueue_for_user(target, &bytes);
         }
     }
 

@@ -1,4 +1,4 @@
-import type { FormEvent } from "react";
+import { useState, type FormEvent } from "react";
 import { readResponseJson } from "../api";
 import type { ServerStats } from "../types";
 
@@ -55,6 +55,7 @@ export function AuthCard({
   onStatusMsg,
   onSubmit,
 }: AuthCardProps) {
+  const [resetBusy, setResetBusy] = useState(false);
   return (
     <section className="card">
       <div className="tabs">
@@ -141,23 +142,34 @@ export function AuthCard({
               style={{ marginTop: 8 }}
               onSubmit={async (e) => {
                 e.preventDefault();
-                const res = await fetch("/api/auth/reset-password", {
-                  method: "POST",
-                  headers: { "Content-Type": "application/json" },
-                  body: JSON.stringify({
-                    token: resetToken,
-                    new_password: resetNewPassword,
-                  }),
-                });
-                const data = await readResponseJson<{ error?: string }>(res);
-                if (res.ok) {
-                  onResetSuccess();
-                  onStatusMsg({ ok: true, text: "Password reset. Please log in." });
-                } else {
+                if (resetBusy) return;
+                setResetBusy(true);
+                try {
+                  const res = await fetch("/api/auth/reset-password", {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({
+                      token: resetToken,
+                      new_password: resetNewPassword,
+                    }),
+                  });
+                  const data = await readResponseJson<{ error?: string }>(res);
+                  if (res.ok) {
+                    onResetSuccess();
+                    onStatusMsg({ ok: true, text: "Password reset. Please log in." });
+                  } else {
+                    onStatusMsg({
+                      ok: false,
+                      text: data?.error ?? "Reset failed.",
+                    });
+                  }
+                } catch {
                   onStatusMsg({
                     ok: false,
-                    text: data?.error ?? "Reset failed.",
+                    text: "Network error while resetting password.",
                   });
+                } finally {
+                  setResetBusy(false);
                 }
               }}
             >
@@ -174,8 +186,8 @@ export function AuthCard({
                 onChange={(e) => onResetNewPasswordChange(e.target.value)}
                 required
               />
-              <button className="btn" type="submit">
-                Apply new password
+              <button className="btn" type="submit" disabled={resetBusy}>
+                {resetBusy ? "Resetting..." : "Apply new password"}
               </button>
             </form>
           )}

@@ -74,11 +74,23 @@ impl Database {
         auto_owner_first_user: bool,
         invite_code: Option<&str>,
     ) -> Result<UserRecord, CoreError> {
-        let username = username.trim();
+        let raw_username = username;
+        if raw_username != raw_username.trim() {
+            return Err(CoreError::Validation(
+                "username contains invalid characters".to_string(),
+            ));
+        }
+        let username = raw_username.trim();
         let email = email.trim();
         if !(2..=15).contains(&username.chars().count()) {
             return Err(CoreError::Validation(
                 "username must be between 2 and 15 characters".to_string(),
+            ));
+        }
+        if username.chars().any(|c| c.is_control() || c == '|') || to_safe_name(username).is_empty()
+        {
+            return Err(CoreError::Validation(
+                "username contains invalid characters".to_string(),
             ));
         }
         if !is_valid_email(email) {

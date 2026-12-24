@@ -402,9 +402,9 @@ test("live announcement banner publishes and clears cleanly", async (t) => {
   buttonByText(doc, "Clear Banner", panel)!.click();
   await until(() => (panel.textContent ?? "").includes("No live announcement."));
   assert.deepEqual(patchBodies[1], { message: null });
-  assert.equal(
-    (doc.querySelector('[aria-label="Live announcement"]') as HTMLInputElement).value,
-    "",
+  await until(
+    () =>
+      (doc.querySelector('[aria-label="Live announcement"]') as HTMLInputElement).value === "",
   );
 });
 
@@ -472,9 +472,10 @@ test("rank request and anti-cheat queues resolve items and enforce guards", asyn
     },
   ];
   const resolved: Array<{ url: string; action: unknown }> = [];
+  let replayDownloadAuth: string | null = null;
   let auditLoads = 0;
 
-  const { doc } = app(t, (url, init, method) => {
+  const { doc, window } = app(t, (url, init, method) => {
     if (url === "/api/auth/me") return Response.json({ user: makeUsers()[1] });
     if (url === "/api/admin/users") return Response.json(makeUsers());
     if (url.startsWith("/api/admin/audit")) {
@@ -483,6 +484,13 @@ test("rank request and anti-cheat queues resolve items and enforce guards", asyn
     }
     if (url === "/api/admin/rank-requests") return Response.json({ requests });
     if (url === "/api/admin/flags") return Response.json({ flags });
+    if (url === "/api/replays/99" && method === "GET") {
+      replayDownloadAuth = new Headers(init?.headers).get("Authorization");
+      return new Response(new Uint8Array([1, 2, 3]), {
+        status: 200,
+        headers: { "Content-Type": "application/x-osu-replay" },
+      });
+    }
     const reqMatch = url.match(/^\/api\/admin\/rank-requests\/(\d+)\/resolve$/);
     if (reqMatch && method === "POST") {
       const id = Number(reqMatch[1]);
@@ -517,8 +525,22 @@ test("rank request and anti-cheat queues resolve items and enforce guards", asyn
   const playerFlagRow = [...panel.querySelectorAll("tbody tr")].find((r) =>
     (r.textContent ?? "").includes("SuspectMap"),
   )!;
-  assert.ok(playerFlagRow.querySelector('a[href="/api/replays/99"]'));
+  const dlBtn = buttonByText(doc, "↓ .osr", playerFlagRow);
+  assert.ok(dlBtn);
   assert.ok(buttonByText(doc, "Restrict User", playerFlagRow));
+  let replayRevoked = false;
+  window.URL.createObjectURL = () => "blob:mock-replay";
+  window.URL.revokeObjectURL = () => {
+    replayRevoked = true;
+  };
+  dlBtn.click();
+  await until(
+    () =>
+      replayDownloadAuth !== null &&
+      replayRevoked &&
+      !(dlBtn as HTMLButtonElement).disabled,
+  );
+  assert.equal(replayDownloadAuth, "Bearer mock-token");
 
   const beforeAudit = auditLoads;
   const req10Row = [...panel.querySelectorAll("tbody tr")].find((r) =>

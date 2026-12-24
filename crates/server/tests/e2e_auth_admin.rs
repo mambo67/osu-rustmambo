@@ -1830,3 +1830,163 @@ async fn graceful_shutdown_closes_active_sse_stream_promptly() {
 
     let _ = std::fs::remove_dir_all(&base_dir);
 }
+
+#[tokio::test]
+async fn get_scores_rejects_traversal_and_restricted_replays_require_staff() {
+    let env = spawn_test_server("security_audit").await;
+    let client = reqwest::Client::new();
+
+    // Path traversal / non-MD5 beatmap hash must short-circuit to -1|false without hitting mirrors.
+    let res = client
+        .get(format!(
+            "{}/web/osu-osz2-getscores.php?c=..%2F..%2F..%2Fanything%3Fx%3D1",
+            env.base_url
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200);
+    assert_eq!(res.text().await.unwrap(), "-1|false");
+
+    // Register owner (id 2) and player (id 3).
+    let owner_res = client
+        .post(format!("{}/api/auth/register", env.base_url))
+        .json(&serde_json::json!({
+            "username": "StaffOwner",
+            "email": "owner@example.com",
+            "password": "password123",
+            "country": "TH"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json::<serde_json::Value>()
+        .await
+        .unwrap();
+    let owner_token = owner_res["token"].as_str().unwrap().to_string();
+
+    let player_res = client
+        .post(format!("{}/api/auth/register", env.base_url))
+        .json(&serde_json::json!({
+            "username": "RestrPlayer",
+            "email": "restr@example.com",
+            "password": "password123",
+            "country": "TH"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json::<serde_json::Value>()
+        .await
+        .unwrap();
+    let player_id = player_res["user"]["id"].as_i64().unwrap();
+    let player_token = player_res["token"].as_str().unwrap().to_string();
+
+    // Insert a score + matching replay file for player_id.
+    let md5 = seed_fixture_beatmap(&env, 999100, 899100).await;
+    let replay_bytes = b"synthetic-replay-bytes";
+    let replay_hash = osu_aio_core::auth::sha256_hex(replay_bytes);
+    let score_id = env
+        .db
+        .save_score_and_update_stats(&NewScoreInput {
+            user_id: player_id,
+            beatmap_md5: md5,
+            mode: 0,
+            score: 10_000,
+            max_combo: 10,
+            count_300: 10,
+            count_100: 0,
+            count_50: 0,
+            count_miss: 0,
+            count_katu: 0,
+            count_geki: 0,
+            perfect: true,
+            mods: 0,
+            grade: "SS".to_string(),
+            accuracy: 100.0,
+            pp: 10.0,
+            passed: true,
+            beatmap_ranked: true,
+            verification_status: "simulated_verified".to_string(),
+            replay_hash: Some(replay_hash),
+        })
+        .await
+        .unwrap()
+        .score_id;
+    let replays_dir = env.base_dir.join("data").join("replays");
+    std::fs::create_dir_all(&replays_dir).unwrap();
+    std::fs::write(replays_dir.join(format!("{score_id}.osr")), replay_bytes).unwrap();
+
+    // Restrict the player.
+    let restrict_res = client
+        .patch(format!(
+            "{}/api/admin/users/{player_id}/restrict",
+            env.base_url
+        ))
+        .bearer_auth(&owner_token)
+        .json(&serde_json::json!({ "restricted": true, "reason": "qa" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(restrict_res.status(), 200);
+
+    // Unauthenticated & non-staff replay downloads must return 404.
+    let anon = client
+        .get(format!("{}/api/replays/{score_id}", env.base_url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(anon.status(), 404);
+
+    let self_dl = client
+        .get(format!("{}/api/replays/{score_id}", env.base_url))
+        .bearer_auth(&player_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(self_dl.status(), 404);
+
+    // Staff download with Bearer token succeeds.
+    let staff_dl = client
+        .get(format!("{}/api/replays/{score_id}", env.base_url))
+        .bearer_auth(&owner_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(staff_dl.status(), 200);
+
+    // In-game /web/osu-getreplay.php allows staff and blocks unrelated player.
+    let pass_md5 = md5_hex(b"password123");
+    let third = client
+        .post(format!("{}/api/auth/register", env.base_url))
+        .json(&serde_json::json!({
+            "username": "OtherUser",
+            "email": "other@example.com",
+            "password": "password123",
+            "country": "TH"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(third.status(), 201);
+
+    let other_ingame = client
+        .get(format!(
+            "{}/web/osu-getreplay.php?c={score_id}&u=OtherUser&h={pass_md5}",
+            env.base_url
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(other_ingame.status(), 404);
+
+    let staff_ingame = client
+        .get(format!(
+            "{}/web/osu-getreplay.php?c={score_id}&u=StaffOwner&h={pass_md5}",
+            env.base_url
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(staff_ingame.status(), 200);
+}

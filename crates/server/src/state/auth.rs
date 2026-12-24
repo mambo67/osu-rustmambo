@@ -19,13 +19,13 @@ impl AppState {
             }
             Err(e) => return Err(BanchoAuthError::Core(e)),
         };
-        let _cpu = match self.cpu_semaphore.clone().try_acquire_owned() {
+        let _auth = match self.auth_semaphore.clone().try_acquire_owned() {
             Ok(p) => p,
             Err(tokio::sync::TryAcquireError::NoPermits) => {
                 self.semaphore_wait_count.fetch_add(1, Ordering::Relaxed);
                 match tokio::time::timeout(
                     std::time::Duration::from_secs(5),
-                    self.cpu_semaphore.clone().acquire_owned(),
+                    self.auth_semaphore.clone().acquire_owned(),
                 )
                 .await
                 {
@@ -60,7 +60,7 @@ impl AppState {
             .ok_or(osu_aio_core::CoreError::InvalidCredentials)?;
         let plain = password_plaintext.to_string();
         let hash = user.password_hash.clone();
-        let _cpu = self.acquire_cpu_permit().await;
+        let _auth = self.acquire_auth_permit().await;
         let ok = tokio::task::spawn_blocking(move || {
             osu_aio_core::auth::verify_plaintext_password(&plain, &hash)
         })
@@ -130,6 +130,17 @@ impl AppState {
             Err(tokio::sync::TryAcquireError::NoPermits) => {
                 self.semaphore_wait_count.fetch_add(1, Ordering::Relaxed);
                 self.cpu_semaphore.clone().acquire_owned().await.ok()
+            }
+            Err(_) => None,
+        }
+    }
+
+    pub async fn acquire_auth_permit(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        match self.auth_semaphore.clone().try_acquire_owned() {
+            Ok(permit) => Some(permit),
+            Err(tokio::sync::TryAcquireError::NoPermits) => {
+                self.semaphore_wait_count.fetch_add(1, Ordering::Relaxed);
+                self.auth_semaphore.clone().acquire_owned().await.ok()
             }
             Err(_) => None,
         }
@@ -212,6 +223,16 @@ impl AppState {
         prune(&self.score_rate_limits, now, minute);
         prune(&self.rank_request_limits, now, minute);
         prune(&self.mirror_rate_limits, now, minute);
+        prune(
+            &self.chat_rate_limits,
+            now,
+            std::time::Duration::from_secs(10),
+        );
+        prune(
+            &self.spectate_frame_limits,
+            now,
+            std::time::Duration::from_secs(10),
+        );
         prune(
             &self.mp_rate_limits,
             now,

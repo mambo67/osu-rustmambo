@@ -79,6 +79,8 @@ export function StaffPanel({
   const [rankRequests, setRankRequests] = useState<RankRequestRow[]>([]);
   const [flags, setFlags] = useState<ScoreFlagRow[]>([]);
   const [inspectId, setInspectId] = useState<number|null>(null);
+  const [queueBusy, setQueueBusy] = useState(false);
+  const [queueError, setQueueError] = useState<string | null>(null);
   useEffect(() => {
     setAnnouncement(currentAnnouncement ?? "");
   }, [currentAnnouncement]);
@@ -96,16 +98,58 @@ export function StaffPanel({
   };
   useEffect(loadQueues, [token]);
   const resolve = async (url: string, action: string) => {
-    const r = await fetch(url, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${token}`,
-      },
-      body: JSON.stringify({ action }),
-    });
-    loadQueues();
-    if (r.ok) onQueueResolved?.();
+    if (queueBusy) return;
+    setQueueBusy(true);
+    setQueueError(null);
+    try {
+      const r = await fetch(url, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ action }),
+      });
+      if (!r.ok) {
+        setQueueError(`Action failed (HTTP ${r.status}).`);
+      }
+      loadQueues();
+      if (r.ok) onQueueResolved?.();
+    } catch {
+      setQueueError("Network error while updating queue.");
+    } finally {
+      setQueueBusy(false);
+    }
+  };
+  const downloadFlagReplay = async (scoreId: number) => {
+    if (queueBusy) return;
+    setQueueBusy(true);
+    setQueueError(null);
+    try {
+      const r = await fetch(`/api/replays/${scoreId}`, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (!r.ok) {
+        setQueueError(`Failed to download replay (HTTP ${r.status}).`);
+        return;
+      }
+      const blob = await r.blob();
+      const url = URL.createObjectURL(blob);
+      try {
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = `${scoreId}.osr`;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+      } finally {
+        URL.revokeObjectURL(url);
+      }
+    } catch {
+      setQueueError("Network error while downloading replay.");
+    } finally {
+      setQueueBusy(false);
+    }
   };
 
   return (
@@ -365,6 +409,11 @@ export function StaffPanel({
       </div>
 
       <h3 style={{ margin: "18px 0 8px", fontSize: 15 }}>Beatmap Rank Requests</h3>
+      {queueError && (
+        <div className="msg err" role="alert" style={{ marginBottom: 8 }}>
+          {queueError}
+        </div>
+      )}
       {rankRequests.length === 0 ? (
         <div className="empty-state">No pending rank requests.</div>
       ) : (
@@ -394,6 +443,7 @@ export function StaffPanel({
                       <button
                         type="button"
                         className="btn"
+                        disabled={busy || queueBusy}
                         onClick={() =>
                           resolve(`/api/admin/rank-requests/${r.id}/resolve`, "approve")
                         }
@@ -403,6 +453,7 @@ export function StaffPanel({
                       <button
                         type="button"
                         className="btn"
+                        disabled={busy || queueBusy}
                         onClick={() =>
                           resolve(`/api/admin/rank-requests/${r.id}/resolve`, "reject")
                         }
@@ -452,17 +503,19 @@ export function StaffPanel({
                   </td>
                   <td>
                     <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-                      {f.has_replay && (<><button type="button" className="btn" onClick={() => setInspectId(f.score_id)}>{t("inspectReplay")}</button>
-                        <a
+                      {f.has_replay && (<><button type="button" className="btn" disabled={busy || queueBusy} onClick={() => setInspectId(f.score_id)}>{t("inspectReplay")}</button>
+                        <button
+                          type="button"
                           className="btn btn-sm"
-                          href={`/api/replays/${f.score_id}`}
-                          download={`${f.score_id}.osr`}
+                          disabled={busy || queueBusy}
+                          onClick={() => void downloadFlagReplay(f.score_id)}
                         >
                           ↓ .osr
-                        </a></>)}
+                        </button></>)}
                       <button
                         type="button"
                         className="btn"
+                        disabled={busy || queueBusy}
                         onClick={() =>
                           resolve(`/api/admin/flags/${f.id}/resolve`, "dismiss")
                         }
@@ -473,6 +526,7 @@ export function StaffPanel({
                         <button
                           type="button"
                           className="btn"
+                          disabled={busy || queueBusy}
                           onClick={() =>
                             resolve(`/api/admin/flags/${f.id}/resolve`, "restrict")
                           }

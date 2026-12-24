@@ -225,6 +225,8 @@ test("staff panel renders announcement controls, rank requests, and anti-cheat q
   assert.match(text, /Reject/);
   assert.match(text, /Dismiss/);
   assert.match(text, /Restrict User/);
-  const replayLink = doc.querySelector('a[href="/api/replays/99"]');
-  assert.ok(replayLink, "Expected .osr download link in Anti-Cheat Review Queue");
+  const replayBtn = [...doc.querySelectorAll("button")].find(
+    (b) => b.textContent?.trim() === "↓ .osr",
+  );
+  assert.ok(replayBtn, "Expected authenticated .osr download button in Anti-Cheat Review Queue");
 });
