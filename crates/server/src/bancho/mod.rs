@@ -337,15 +337,26 @@ async fn handle_packets(state: AppState, token: &str, body: &[u8]) -> Response {
                 }
             }
             ClientPacket::ChannelJoin(channel) => {
-                let allowed = state
-                    .db
-                    .list_channels()
-                    .await
-                    .map(|list| list.iter().any(|c| c.name == channel))
-                    .unwrap_or(false);
+                let special = matches!(channel.as_str(), "#lobby" | "#multiplayer" | "#spectator");
+                let known_db_channel = !special
+                    && state
+                        .db
+                        .list_channels()
+                        .await
+                        .map(|list| list.iter().any(|c| c.name == channel))
+                        .unwrap_or(false);
+                let decision = decide_channel_join(
+                    &channel,
+                    state.mp_members(user_id).is_some(),
+                    state.spectator_group(user_id).is_some(),
+                    known_db_channel,
+                );
+                if decision == ChannelJoinDecision::Ignore {
+                    continue;
+                }
                 if let Some(mut session) = state.sessions.get_mut(token) {
                     let mut w = PacketWriter::new();
-                    if allowed {
+                    if decision == ChannelJoinDecision::Join {
                         session.channels.insert(channel.clone());
                         w.write_channel_join_success(&channel);
                     } else {
@@ -570,6 +581,36 @@ async fn handle_change_action(state: &AppState, token: &str, user_id: i32, actio
     let mut w = PacketWriter::new();
     w.write_user_stats(&stats_packet);
     state.broadcast_except(None, &w.finish());
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChannelJoinDecision {
+    Join,
+    /// Silently ignore (no kick), e.g. room-scoped channel requested outside a room.
+    Ignore,
+    Kick,
+}
+
+/// Decides how to answer a client `ChannelJoin`. `#lobby` is always allowed
+/// (osu!stable joins it when opening the multiplayer lobby); `#multiplayer` /
+/// `#spectator` are server-managed and only accepted while the user is actually
+/// in a match / spectator group, otherwise ignored so the client tab is not
+/// force-closed. Everything else must be a configured DB channel.
+fn decide_channel_join(
+    channel: &str,
+    in_match: bool,
+    in_spectator_group: bool,
+    known_db_channel: bool,
+) -> ChannelJoinDecision {
+    match channel {
+        "#lobby" => ChannelJoinDecision::Join,
+        "#multiplayer" if in_match => ChannelJoinDecision::Join,
+        "#multiplayer" => ChannelJoinDecision::Ignore,
+        "#spectator" if in_spectator_group => ChannelJoinDecision::Join,
+        "#spectator" => ChannelJoinDecision::Ignore,
+        _ if known_db_channel => ChannelJoinDecision::Join,
+        _ => ChannelJoinDecision::Kick,
+    }
 }
 
 fn bancho_ok_response(token: &str, bytes: Vec<u8>) -> Response {
