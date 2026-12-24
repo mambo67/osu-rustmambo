@@ -95,6 +95,9 @@ impl<'a> PacketReader<'a> {
             0x00 => Ok(String::new()),
             0x0b => {
                 let len = self.read_uleb128()?;
+                if len > crate::MAX_STRING_BYTES {
+                    return Err(ProtocolError::StringTooLong);
+                }
                 let bytes = self.read_bytes(len)?;
                 Ok(String::from_utf8(bytes)?)
             }

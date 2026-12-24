@@ -58,7 +58,7 @@ fn internal_error(context: &str, err: impl std::fmt::Display) -> Response {
 }
 
 async fn hash_password_blocking(state: &AppState, plaintext: String) -> Result<String, String> {
-    let _cpu = state.acquire_cpu_permit().await;
+    let _auth = state.acquire_auth_permit().await;
     tokio::task::spawn_blocking(move || hash_plaintext_password(&plaintext))
         .await
         .map_err(|e| e.to_string())?
@@ -70,7 +70,7 @@ async fn verify_password_blocking(
     plaintext: String,
     stored_hash: String,
 ) -> bool {
-    let _cpu = state.acquire_cpu_permit().await;
+    let _auth = state.acquire_auth_permit().await;
     tokio::task::spawn_blocking(move || verify_plaintext_password(&plaintext, &stored_hash))
         .await
         .unwrap_or(false)
@@ -143,14 +143,20 @@ pub(crate) fn extract_client_ip(
         {
             return ip.to_string();
         }
-        if let Some(first) = headers
-            .get("x-forwarded-for")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.split(',').next())
-            .map(str::trim)
-            .filter(|s| s.parse::<IpAddr>().is_ok())
-        {
-            return first.to_string();
+        if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
+            let mut leftmost_valid: Option<IpAddr> = None;
+            for part in xff.rsplit(',') {
+                let Ok(ip) = part.trim().parse::<IpAddr>() else {
+                    continue;
+                };
+                leftmost_valid = Some(ip);
+                if !is_trusted_proxy(ip, trusted_proxies) {
+                    return ip.to_string();
+                }
+            }
+            if let Some(ip) = leftmost_valid {
+                return ip.to_string();
+            }
         }
     }
     peer_ip.to_string()
@@ -336,6 +342,22 @@ mod tests {
         // Untrusted direct peer trying to spoof CF-Connecting-IP -> ignored, uses peer IP
         let direct_spoof = extract_client_ip("192.0.2.99".parse().unwrap(), &headers, &trusted);
         assert_eq!(direct_spoof, "192.0.2.99");
+    }
+
+    #[test]
+    fn x_forwarded_for_uses_rightmost_untrusted_ip() {
+        let trusted = vec!["127.0.0.1".to_string(), "10.0.0.0/8".to_string()];
+        let mut headers = HeaderMap::new();
+        headers.insert("x-forwarded-for", "1.2.3.4, 203.0.113.5".parse().unwrap());
+        let ip = extract_client_ip("127.0.0.1".parse().unwrap(), &headers, &trusted);
+        assert_eq!(ip, "203.0.113.5");
+
+        headers.insert(
+            "x-forwarded-for",
+            "1.2.3.4, 203.0.113.5, 10.0.0.5".parse().unwrap(),
+        );
+        let ip = extract_client_ip("127.0.0.1".parse().unwrap(), &headers, &trusted);
+        assert_eq!(ip, "203.0.113.5");
     }
 }
 

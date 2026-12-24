@@ -102,3 +102,120 @@ async fn failed_auth_limits_by_ip_and_username() {
     }
     assert!(state.failed_auth_limited("1.2.3.4", "whoever"));
 }
+
+#[tokio::test]
+async fn mirror_rate_limit_checks_user_before_global() {
+    let state = test_state("mirror_quota").await;
+    let mut user1_ok = 0;
+    for _ in 0..60 {
+        if state.allow_mirror_request(10).await {
+            user1_ok += 1;
+        }
+    }
+    assert_eq!(user1_ok, 20);
+    // User 10's 40 rejected requests must NOT consume user 11's global quota.
+    assert!(state.allow_mirror_request(11).await);
+}
+
+#[tokio::test]
+async fn chat_rate_limit_and_drop_on_full_do_not_disconnect_victim() {
+    let state = test_state("chat_flood").await;
+    for _ in 0..10 {
+        assert!(state.allow_chat_message(2));
+    }
+    assert!(!state.allow_chat_message(2));
+    assert!(state.allow_chat_message(3));
+
+    let mut victim = AppState::build_session(
+        3,
+        "Victim".into(),
+        "TH".into(),
+        0.0,
+        0.0,
+        7,
+        1,
+        0,
+        0,
+        100.0,
+        0,
+        0,
+        0,
+    );
+    victim.channels.insert("#osu".into());
+    state.user_tokens.insert(3, "tok-victim".into());
+    state.sessions.insert("tok-victim".into(), victim);
+
+    let big = vec![b'x'; MAX_SESSION_QUEUE_BYTES + 1];
+    state.broadcast_channel_drop_on_full("#osu", 2, &big);
+    assert!(
+        state.sessions.contains_key("tok-victim"),
+        "broadcast overflow must not disconnect victim"
+    );
+    assert!(!state.try_enqueue_for_user(3, &big));
+    assert!(
+        state.sessions.contains_key("tok-victim"),
+        "try_enqueue_for_user overflow must not disconnect victim"
+    );
+}
+
+#[tokio::test]
+async fn spectate_enforces_max_spectators_per_host() {
+    let state = test_state("spec_cap").await;
+    let host = AppState::build_session(
+        2,
+        "Host".into(),
+        "TH".into(),
+        0.0,
+        0.0,
+        7,
+        1,
+        0,
+        0,
+        100.0,
+        0,
+        0,
+        0,
+    );
+    state.user_tokens.insert(2, "tok-host".into());
+    state.sessions.insert("tok-host".into(), host);
+    for i in 0..MAX_SPECTATORS_PER_HOST {
+        let uid = 100 + i as i32;
+        let s = AppState::build_session(
+            uid,
+            format!("S{uid}"),
+            "TH".into(),
+            0.0,
+            0.0,
+            7,
+            1,
+            0,
+            0,
+            100.0,
+            0,
+            0,
+            0,
+        );
+        state.user_tokens.insert(uid, format!("tok-{uid}"));
+        state.sessions.insert(format!("tok-{uid}"), s);
+        assert!(state.start_spectating(uid, 2));
+    }
+    let extra = 200;
+    let s = AppState::build_session(
+        extra,
+        "Extra".into(),
+        "TH".into(),
+        0.0,
+        0.0,
+        7,
+        1,
+        0,
+        0,
+        100.0,
+        0,
+        0,
+        0,
+    );
+    state.user_tokens.insert(extra, "tok-extra".into());
+    state.sessions.insert("tok-extra".into(), s);
+    assert!(!state.start_spectating(extra, 2));
+}

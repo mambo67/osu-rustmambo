@@ -1243,6 +1243,45 @@ fn username_unicode_length() {
 }
 
 #[tokio::test]
+async fn username_charset_validation() {
+    let tmp_db = std::env::temp_dir().join(format!(
+        "osu_uname_charset_{}.db",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let db = Database::connect(&format!("sqlite://{}", tmp_db.display()))
+        .await
+        .unwrap();
+    db.create_user("เหมียว", "thai@example.com", "password123", "TH", false)
+        .await
+        .expect("valid unicode username should be accepted");
+    for (i, bad) in [
+        "bad|name",
+        "bad\nname",
+        " leadspace",
+        "trailspace ",
+        "null\0byte",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let res = db
+            .create_user(
+                bad,
+                &format!("bad{i}@example.com"),
+                "password123",
+                "TH",
+                false,
+            )
+            .await;
+        assert!(res.is_err(), "expected rejection for username {bad:?}");
+    }
+    let _ = std::fs::remove_file(&tmp_db);
+}
+
+#[tokio::test]
 async fn round_a_concurrent_identical_scores_insert_once() {
     let tmp_db = std::env::temp_dir().join(format!(
         "osu_rounda_{}.db",

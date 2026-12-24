@@ -130,11 +130,14 @@ export default function App() {
   const dashboardRequestId = useRef(0);
   const manualRefreshId = useRef(0);
 
-  const [token, setToken] = useState<string>(() =>
-    typeof window === "undefined"
-      ? ""
-      : window.localStorage.getItem("osu_aio_token") || "",
-  );
+  const [token, setToken] = useState<string>(() => {
+    if (typeof window === "undefined") return "";
+    try {
+      return window.localStorage.getItem("osu_aio_token") || "";
+    } catch {
+      return "";
+    }
+  });
   const [currentUser, setCurrentUser] = useState<AuthUser | null>(null);
   const [authTab, setAuthTab] = useState<"login" | "register">("login");
 
@@ -221,7 +224,11 @@ export default function App() {
 
   const clearSession = useCallback((message?: string) => {
     if (typeof window !== "undefined") {
-      window.localStorage.removeItem("osu_aio_token");
+      try {
+        window.localStorage.removeItem("osu_aio_token");
+      } catch {
+        // Ignore storage restrictions
+      }
     }
     setToken("");
     setCurrentUser(null);
@@ -476,7 +483,11 @@ export default function App() {
       }
 
       if (data.token) {
-        window.localStorage.setItem("osu_aio_token", data.token);
+        try {
+          window.localStorage.setItem("osu_aio_token", data.token);
+        } catch {
+          // Ignore storage restrictions
+        }
         setToken(data.token);
         setCurrentUser(data.user ?? null);
       }
@@ -661,10 +672,22 @@ export default function App() {
               onDismissResetToken={() => setIssuedResetToken(null)}
               token={token}
               currentAnnouncement={stats?.live_announcement}
-              onAnnouncementChanged={() => { fetch("/api/stats").then(r=>r.json()).then(setStats).catch(()=>{}); }}
+              onAnnouncementChanged={() => {
+                fetch("/api/stats")
+                  .then((r) => (r.ok ? r.json() : null))
+                  .then((d) => {
+                    if (d) setStats(d);
+                  })
+                  .catch(() => {});
+              }}
               onQueueResolved={() => {
                 if (token) void loadStaffData(token);
-                fetch("/api/stats").then(r=>r.json()).then(setStats).catch(()=>{});
+                fetch("/api/stats")
+                  .then((r) => (r.ok ? r.json() : null))
+                  .then((d) => {
+                    if (d) setStats(d);
+                  })
+                  .catch(() => {});
               }}
             />
           )}

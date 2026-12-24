@@ -113,11 +113,11 @@ This project is built with the following open-source libraries, tools, and proto
 - **[argon2](https://github.com/RustCrypto/password-hashes/tree/master/argon2)** (`0.5.3`) — Argon2id password hashing
 - **[lzma-rs](https://github.com/gendx/lzma-rs)** (`0.3.0`) — Pure-Rust LZMA replay stream decompression and verification
 - **[image](https://github.com/image-rs/image)** (`0.25.10`) — Image decoding, resizing, and PNG re-encoding for custom avatars and banners
-- **[md5](https://github.com/stainless-steel/md5)** (`0.7.0`) — MD5 digest compatibility for osu!stable client logins
+- **[md5](https://github.com/stainless-steel/md5)** (`0.8.1`) — MD5 digest compatibility for osu!stable client logins
 - **[rand_core](https://github.com/rust-random/rand)** (`0.6.4`) — Cryptographic RNG trait (`OsRng`) for password salts
 - **[serde](https://github.com/serde-rs/serde)** (`1.0.230`) — Serialization and deserialization framework
 - **[serde_json](https://github.com/serde-rs/json)** (`1.0.157`) — JSON parser and serializer
-- **[toml](https://github.com/toml-rs/toml)** (`0.8.23`) — TOML parser for `config.toml`
+- **[toml](https://github.com/toml-rs/toml)** (`1.2.3`) — TOML parser for `config.toml`
 - **[bytes](https://github.com/tokio-rs/bytes)** (`1.12.2`) — Byte buffer utilities for Bancho binary packet framing
 - **[base64](https://github.com/marshallpierce/rust-base64)** (`0.22.1`) — Base64 decoding for score submission payloads
 - **[chrono](https://github.com/chronotope/chrono)** (`0.4.46`) — Date and time handling for session tracking
@@ -151,5 +151,7 @@ This project is built with the following open-source libraries, tools, and proto
 ## License
 
 Licensed under the [MIT License](LICENSE).
+
+> **Disclaimer:** `osu!RustMambo` is an independent community project and is not affiliated with or endorsed by ppy Pty Ltd or osu!.
 
 Mania (mode 3) replays are simulated (column key bitmask) and can be SimulatedVerified/ranked; Taiko/Catch remain StructuralOnly beta/unranked. Live score feed: GET /api/scores/stream (SSE). Metrics: GET /metrics (staff or metrics_token_file). Replay viewer data: GET /api/replays/{id}/data.

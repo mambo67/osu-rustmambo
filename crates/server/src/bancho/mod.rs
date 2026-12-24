@@ -268,7 +268,19 @@ async fn handle_packets(state: AppState, token: &str, body: &[u8]) -> Response {
                     w.write_notification(
                         "Your account is restricted: public chat is disabled. You can still PM BanchoBot.",
                     );
-                    state.enqueue_for_user(user_id, &w.finish());
+                    let _ = state.try_enqueue_for_user(user_id, &w.finish());
+                    continue;
+                }
+                if content.len() > crate::state::MAX_CHAT_MESSAGE_BYTES {
+                    let mut w = PacketWriter::new();
+                    w.write_notification("Message is too long.");
+                    let _ = state.try_enqueue_for_user(user_id, &w.finish());
+                    continue;
+                }
+                if !state.allow_chat_message(user_id) {
+                    let mut w = PacketWriter::new();
+                    w.write_notification("You are sending messages too fast.");
+                    let _ = state.try_enqueue_for_user(user_id, &w.finish());
                     continue;
                 }
                 let mut w = PacketWriter::new();
@@ -279,7 +291,7 @@ async fn handle_packets(state: AppState, token: &str, body: &[u8]) -> Response {
                     if let Some(members) = state.mp_members(user_id) {
                         for member in members {
                             if member != user_id {
-                                state.enqueue_for_user(member, &bytes);
+                                let _ = state.try_enqueue_for_user(member, &bytes);
                             }
                         }
                         if content.trim().starts_with("!mp") {
@@ -291,12 +303,12 @@ async fn handle_packets(state: AppState, token: &str, body: &[u8]) -> Response {
                     if let Some(members) = state.spectator_group(user_id) {
                         for member in members {
                             if member != user_id {
-                                state.enqueue_for_user(member, &bytes);
+                                let _ = state.try_enqueue_for_user(member, &bytes);
                             }
                         }
                     }
                 } else {
-                    state.broadcast_channel(&channel, user_id, &bytes);
+                    state.broadcast_channel_drop_on_full(&channel, user_id, &bytes);
                     if content.trim().starts_with('!') {
                         handle_chat_command(&state, token, user_id, &username, &channel, &content)
                             .await;
@@ -304,19 +316,41 @@ async fn handle_packets(state: AppState, token: &str, body: &[u8]) -> Response {
                 }
             }
             ClientPacket::SendPrivateMessage { target, content } => {
+                if content.len() > crate::state::MAX_CHAT_MESSAGE_BYTES {
+                    let mut w = PacketWriter::new();
+                    w.write_notification("Message is too long.");
+                    let _ = state.try_enqueue_for_user(user_id, &w.finish());
+                    continue;
+                }
+                if !state.allow_chat_message(user_id) {
+                    let mut w = PacketWriter::new();
+                    w.write_notification("You are sending messages too fast.");
+                    let _ = state.try_enqueue_for_user(user_id, &w.finish());
+                    continue;
+                }
                 if target.eq_ignore_ascii_case(&state.config.bot_name) {
                     handle_bot_pm(&state, token, user_id, &username, &content).await;
                 } else if let Some(target_id) = state.find_online_user_id(&target) {
                     let mut w = PacketWriter::new();
                     w.write_send_message(&username, &content, &username, user_id);
-                    state.enqueue_for_user(target_id, &w.finish());
+                    let _ = state.try_enqueue_for_user(target_id, &w.finish());
                 }
             }
             ClientPacket::ChannelJoin(channel) => {
+                let allowed = state
+                    .db
+                    .list_channels()
+                    .await
+                    .map(|list| list.iter().any(|c| c.name == channel))
+                    .unwrap_or(false);
                 if let Some(mut session) = state.sessions.get_mut(token) {
-                    session.channels.insert(channel.clone());
                     let mut w = PacketWriter::new();
-                    w.write_channel_join_success(&channel);
+                    if allowed {
+                        session.channels.insert(channel.clone());
+                        w.write_channel_join_success(&channel);
+                    } else {
+                        w.write_channel_kick(&channel);
+                    }
                     session.enqueue(&w.finish());
                 }
             }
@@ -327,7 +361,11 @@ async fn handle_packets(state: AppState, token: &str, body: &[u8]) -> Response {
                 state.stop_spectating(user_id);
             }
             ClientPacket::SpectateFrames(raw) => {
-                state.forward_spectate_frames(user_id, &raw);
+                if raw.len() <= crate::state::MAX_SPECTATE_FRAME_BYTES
+                    && state.allow_spectate_frame(user_id)
+                {
+                    state.forward_spectate_frames(user_id, &raw);
+                }
             }
             ClientPacket::CantSpectate => {
                 state.spectator_cant_spectate(user_id);

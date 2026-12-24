@@ -13,6 +13,7 @@ pub use simulate::simulate_replay_against_beatmap;
 use thiserror::Error;
 
 const MAX_DECOMPRESSED_REPLAY_BYTES: usize = 16 * 1024 * 1024; // 16 MiB zip-bomb cap
+const MAX_REPLAY_FRAMES: usize = 500_000;
 const MOD_NF: u32 = 1 << 0;
 const MOD_EZ: u32 = 1 << 1;
 const MOD_HD: u32 = 1 << 3;
@@ -127,6 +128,8 @@ pub enum ReplayError {
     MalformedFrames,
     #[error("replay contains too few gameplay frames")]
     InsufficientFrames,
+    #[error("replay contains too many gameplay frames")]
+    TooManyFrames,
     #[error("replay simulation failed: {0}")]
     SimulationMismatch(&'static str),
 }
