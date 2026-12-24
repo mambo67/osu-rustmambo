@@ -229,7 +229,9 @@ pub fn verify_replay_payload(
     })
 }
 
-fn parse_and_validate_frames(text: &str) -> Result<(usize, i64, Vec<ReplayFrame>), ReplayError> {
+pub(super) fn parse_and_validate_frames(
+    text: &str,
+) -> Result<(usize, i64, Vec<ReplayFrame>), ReplayError> {
     let mut frame_count = 0usize;
     let mut duration_ms = 0i64;
     let mut cur_time_ms = 0i64;
@@ -271,6 +273,9 @@ fn parse_and_validate_frames(text: &str) -> Result<(usize, i64, Vec<ReplayFrame>
         // `-12345|0|0|<seed>` is osu!'s trailing RNG seed marker, not a gameplay frame.
         if dt == -12345 {
             continue;
+        }
+        if frame_count >= super::MAX_REPLAY_FRAMES {
+            return Err(ReplayError::TooManyFrames);
         }
         cur_time_ms = cur_time_ms.saturating_add(dt);
         frame_count += 1;

@@ -240,7 +240,7 @@ pub async fn ensure_beatmap(
     md5: &str,
 ) -> Option<(BeatmapRecord, Option<PathBuf>)> {
     let md5 = md5.trim().to_ascii_lowercase();
-    if md5.is_empty() {
+    if !is_hex_md5(&md5) {
         return None;
     }
 

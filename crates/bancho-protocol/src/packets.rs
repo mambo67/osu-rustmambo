@@ -467,6 +467,9 @@ pub fn decode_client_packets(raw: &[u8]) -> Result<Vec<ClientPacket>, ProtocolEr
     let mut packets = Vec::new();
 
     while outer.remaining() >= 7 {
+        if packets.len() >= crate::MAX_CLIENT_PACKETS_PER_BATCH {
+            return Err(ProtocolError::TooManyPackets);
+        }
         let id = outer.read_u16()?;
         let compression = outer.read_u8()?;
         if compression != 0 {
@@ -1077,5 +1080,44 @@ mod tests {
         assert_eq!(parsed.utc_offset, 7);
         assert!(parsed.display_city);
         assert!(!parsed.pm_private);
+    }
+
+    #[test]
+    fn rejects_too_many_packets_in_batch() {
+        let mut raw = Vec::new();
+        for _ in 0..=crate::MAX_CLIENT_PACKETS_PER_BATCH {
+            // Ping packet (id=4, compression=0, len=0)
+            raw.extend_from_slice(&4u16.to_le_bytes());
+            raw.push(0);
+            raw.extend_from_slice(&0u32.to_le_bytes());
+        }
+        assert!(matches!(
+            decode_client_packets(&raw),
+            Err(ProtocolError::TooManyPackets)
+        ));
+    }
+
+    #[test]
+    fn rejects_oversized_string() {
+        let len = crate::MAX_STRING_BYTES + 1;
+        let mut raw = vec![0x0b];
+        // encode ULEB128
+        let mut n = len;
+        loop {
+            let mut byte = (n & 0x7f) as u8;
+            n >>= 7;
+            if n != 0 {
+                byte |= 0x80;
+            }
+            raw.push(byte);
+            if n == 0 {
+                break;
+            }
+        }
+        let mut reader = PacketReader::new(&raw);
+        assert!(matches!(
+            reader.read_string(),
+            Err(ProtocolError::StringTooLong)
+        ));
     }
 }

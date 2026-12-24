@@ -37,3 +37,8 @@ bot_name = "BanchoBot"
 # beatmap_mirrors = ["https://catboy.best", "https://osu.direct"]
 # beatmap_download_mirror = "https://catboy.best"
 # metrics_token_file = "/path/to/metrics-token"  # secret file, never log
+
+# Trusted reverse-proxy IPs/CIDRs allowed to set CF-Connecting-IP / X-Forwarded-For.
+# Loopback (127.0.0.1 / ::1) is always trusted. When running in Docker behind a
+# reverse proxy, add your Docker bridge subnet so clients are not rate-limited together.
+# trusted_proxies = ["172.16.0.0/12"]

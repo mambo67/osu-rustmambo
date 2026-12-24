@@ -89,7 +89,11 @@ pub async fn recent_scores(
 use crate::replay_availability::MAX_REPLAY_BYTES;
 
 /// `GET /api/replays/{score_id}` — serves a playable `.osr` file for any score with a saved replay.
-pub async fn download_replay(State(state): State<AppState>, Path(score_id): Path<i64>) -> Response {
+pub async fn download_replay(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(score_id): Path<i64>,
+) -> Response {
     if score_id <= 0 {
         return json_error(StatusCode::BAD_REQUEST, "invalid score id");
     }
@@ -99,6 +103,9 @@ pub async fn download_replay(State(state): State<AppState>, Path(score_id): Path
         Ok(None) => return json_error(StatusCode::NOT_FOUND, "score not found"),
         Err(e) => return internal_error("request failed", e),
     };
+    if meta.user_restricted && require_staff(&state, &headers, false).await.is_err() {
+        return json_error(StatusCode::NOT_FOUND, "replay not found");
+    }
 
     let replay_path = PathBuf::from(&state.config.data_dir)
         .join("replays")

@@ -46,15 +46,30 @@ pub async fn get_scores(
         _ => return (StatusCode::UNAUTHORIZED, "error: pass").into_response(),
     };
 
-    let beatmap_md5 = q.c.unwrap_or_default();
-    if beatmap_md5.is_empty() {
+    let beatmap_md5 = q.c.unwrap_or_default().trim().to_ascii_lowercase();
+    if !(beatmap_md5.len() == 32 && beatmap_md5.bytes().all(|b| b.is_ascii_hexdigit())) {
         return (StatusCode::OK, "-1|false").into_response();
     }
 
     let mode = q.m.unwrap_or(0).clamp(0, 3);
-    let beatmap = beatmap_cache::ensure_beatmap(&state, &beatmap_md5)
+    let cached = state
+        .db
+        .get_beatmap_by_md5(&beatmap_md5)
         .await
-        .map(|(b, _)| b);
+        .ok()
+        .flatten();
+    let beatmap = match cached {
+        Some(bm) if bm.id > 0 && bm.title != "Unknown Title" => Some(bm),
+        other => match user.as_ref() {
+            Some(u) if state.allow_mirror_request(u.id).await => {
+                beatmap_cache::ensure_beatmap(&state, &beatmap_md5)
+                    .await
+                    .map(|(b, _)| b)
+                    .or(other)
+            }
+            _ => other,
+        },
+    };
 
     let Some(b) = beatmap else {
         // Not submitted on Bancho
@@ -1065,7 +1080,8 @@ async fn maybe_send_score_webhook(state: &AppState, event: ScoreFeedEvent) {
         })
         .unwrap_or(0);
     let is_number_one = map_rank == 1;
-    if !is_number_one && !(min_pp > 0.0 && event.pp >= min_pp) {
+    let meets_pp = min_pp > 0.0 && event.pp >= min_pp;
+    if !is_number_one && !meets_pp {
         return;
     }
     let clan_tag = state
