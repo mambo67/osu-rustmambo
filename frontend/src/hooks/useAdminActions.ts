@@ -335,6 +335,64 @@ export function useAdminActions({
     }
   }
 
+  async function handleReverifyLegacyScores() {
+    if (adminBusy !== null) return;
+    setAdminBusy("reverify");
+    setAdminStatus({ tone: "info", text: adminBusyLabel("reverify") });
+    try {
+      const res = await fetch("/api/admin/scores/reverify", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      const data = await readResponseJson<{
+        scanned?: number;
+        promoted?: number;
+        skipped_missing_files?: number;
+        failed_simulation?: number;
+        error?: string;
+      }>(res);
+      if (!res.ok) {
+        if (isExpiredSessionStatus(res.status)) {
+          clearSession("Your session expired. Please log in again.");
+        }
+        setAdminStatus({
+          tone: "error",
+          text: adminHttpErrorMessage(
+            res.status,
+            "Legacy score re-verification failed",
+            data?.error,
+          ),
+        });
+        return;
+      }
+      if (
+        typeof data?.scanned !== "number" ||
+        typeof data?.promoted !== "number" ||
+        typeof data?.skipped_missing_files !== "number" ||
+        typeof data?.failed_simulation !== "number"
+      ) {
+        setAdminStatus({
+          tone: "error",
+          text: "Legacy score re-verification returned an invalid response",
+        });
+        return;
+      }
+      setAdminStatus({
+        tone: "success",
+        text: `Re-verified ${data.scanned} legacy score(s): promoted ${data.promoted}, skipped ${data.skipped_missing_files} missing file(s), ${data.failed_simulation} failed simulation.`,
+      });
+      refreshView();
+      await loadStaffData(token);
+    } catch {
+      setAdminStatus({
+        tone: "error",
+        text: "Network error while re-verifying legacy scores. Please try again.",
+      });
+    } finally {
+      setAdminBusy(null);
+    }
+  }
+
   function resetAdminState() {
     setAdminUsers([]);
     setAuditLog([]);
@@ -365,5 +423,6 @@ export function useAdminActions({
     handleRestrictChange,
     handleBeatmapStatusChange,
     handleSyncAllBeatmaps,
+    handleReverifyLegacyScores,
   };
 }
