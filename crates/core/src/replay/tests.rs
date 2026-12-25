@@ -509,7 +509,7 @@ fn simulate_rejects_nonstandard_map_submitted_under_wrong_mode() {
         )
         .unwrap();
 
-    let frames = "100|256|192|0,16|260|195|5,16|265|200|0,16|270|205|0,16|275|210|0,-12345|0|0|999";
+    let frames = "0|0|0|0,1000|0|0|1,50|0|0|0,450|0|0|4,50|0|0|0,450|0|0|1,50|0|0|0,-12345|0|0|999";
     let raw_lzma = compress_frames(frames);
     let base_meta = ExpectedReplayMeta {
         beatmap_md5: "00112233445566778899aabbccddeeff",
@@ -528,9 +528,9 @@ fn simulate_rejects_nonstandard_map_submitted_under_wrong_mode() {
     };
     let verified = verify_replay_payload(&raw_lzma, &base_meta).unwrap();
 
-    // Correct mode: Taiko diff as Taiko stays structural_only (Beta).
+    // Correct mode: native Taiko diff with matching Don clicks verifies as SimulatedVerified.
     let sim = simulate_replay_against_beatmap(&verified, &taiko_osu_path, &base_meta, 3).unwrap();
-    assert_eq!(sim.tier, ReplayVerificationTier::StructuralOnly);
+    assert_eq!(sim.tier, ReplayVerificationTier::SimulatedVerified);
 
     // Wrong modes (Catch, then standard) are rejected outright.
     for wrong_mode in [2_u8, 0_u8] {
@@ -971,5 +971,345 @@ fn mania_hold_note_check_handles_many_frames() {
     assert_eq!(res.tier, ReplayVerificationTier::SimulatedVerified);
     assert_eq!(res.simulated_300, 10);
     assert_eq!(res.simulated_miss, 0);
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn taiko_simulation_verifies_don_kat_and_rejects_wrong_color_or_tampered() {
+    let path = std::env::temp_dir().join(format!(
+        "osu_aio_taiko_sim_{}_{}.osu",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    // 2 Don (hitsound 0), 2 Kat (hitsound 2 whistle + 8 clap), 1 drumroll slider, 1 swell spinner
+    let osu = "osu file format v14\n\
+        [General]\nMode: 1\n\
+        [Metadata]\nTitle: Taiko Sim\nArtist: QA\nCreator: QA\nVersion: Oni\n\
+        [Difficulty]\nHPDrainRate:5\nCircleSize:4\nOverallDifficulty:5\nApproachRate:5\nSliderMultiplier:1.4\nSliderTickRate:1\n\
+        [TimingPoints]\n0,500,4,1,0,100,1,0\n\
+        [HitObjects]\n\
+        256,192,1000,1,0,0:0:0:0:\n\
+        256,192,1500,1,2,0:0:0:0:\n\
+        256,192,2000,1,0,0:0:0:0:\n\
+        256,192,2500,1,8,0:0:0:0:\n\
+        256,192,3000,2,0,L|400:192,1,140\n\
+        256,192,4000,8,0,4600,0:0:0:0:\n";
+    std::fs::write(&path, osu).unwrap();
+
+    let make_replay = |frames: Vec<ReplayFrame>| VerifiedReplay {
+        raw_lzma_bytes: vec![],
+        frame_count: frames.len(),
+        duration_ms: 4800,
+        had_osr_header: false,
+        frames,
+    };
+    let meta = ExpectedReplayMeta {
+        beatmap_md5: "0123456789abcdef0123456789abcdef",
+        username: "TaikoQA",
+        mode: 1,
+        score: 50_000,
+        max_combo: 4,
+        count_300: 4,
+        count_100: 0,
+        count_50: 0,
+        count_geki: 0,
+        count_katu: 0,
+        count_miss: 0,
+        mods: 0,
+        passed: true,
+    };
+
+    // Valid: Don (1), Kat (2), Don (4), Kat (8)
+    let valid_frames = vec![
+        ReplayFrame {
+            time_ms: 0,
+            x: 0.0,
+            y: 0.0,
+            keys: 0,
+        },
+        ReplayFrame {
+            time_ms: 1000,
+            x: 0.0,
+            y: 0.0,
+            keys: 1,
+        },
+        ReplayFrame {
+            time_ms: 1050,
+            x: 0.0,
+            y: 0.0,
+            keys: 0,
+        },
+        ReplayFrame {
+            time_ms: 1500,
+            x: 0.0,
+            y: 0.0,
+            keys: 2,
+        },
+        ReplayFrame {
+            time_ms: 1550,
+            x: 0.0,
+            y: 0.0,
+            keys: 0,
+        },
+        ReplayFrame {
+            time_ms: 2000,
+            x: 0.0,
+            y: 0.0,
+            keys: 4,
+        },
+        ReplayFrame {
+            time_ms: 2050,
+            x: 0.0,
+            y: 0.0,
+            keys: 0,
+        },
+        ReplayFrame {
+            time_ms: 2500,
+            x: 0.0,
+            y: 0.0,
+            keys: 8,
+        },
+        ReplayFrame {
+            time_ms: 2550,
+            x: 0.0,
+            y: 0.0,
+            keys: 0,
+        },
+    ];
+    let sim = simulate_replay_against_beatmap(&make_replay(valid_frames), &path, &meta, 4)
+        .expect("valid taiko replay must pass");
+    assert_eq!(sim.tier, ReplayVerificationTier::SimulatedVerified);
+    assert_eq!(sim.circles_simulated, 4);
+    assert_eq!(sim.sliders_simulated, 1);
+    assert_eq!(sim.spinners_simulated, 1);
+    assert_eq!(sim.simulated_300, 4);
+    assert_eq!(sim.simulated_miss, 0);
+    assert_eq!(sim.simulated_combo, 4);
+
+    // Wrong color: pressing only Don (bit 1) on Kat notes causes 2 misses -> rejected for claimed 4/4 FC
+    let wrong_color = vec![
+        ReplayFrame {
+            time_ms: 0,
+            x: 0.0,
+            y: 0.0,
+            keys: 0,
+        },
+        ReplayFrame {
+            time_ms: 1000,
+            x: 0.0,
+            y: 0.0,
+            keys: 1,
+        },
+        ReplayFrame {
+            time_ms: 1050,
+            x: 0.0,
+            y: 0.0,
+            keys: 0,
+        },
+        ReplayFrame {
+            time_ms: 1500,
+            x: 0.0,
+            y: 0.0,
+            keys: 1,
+        },
+        ReplayFrame {
+            time_ms: 1550,
+            x: 0.0,
+            y: 0.0,
+            keys: 0,
+        },
+        ReplayFrame {
+            time_ms: 2000,
+            x: 0.0,
+            y: 0.0,
+            keys: 1,
+        },
+        ReplayFrame {
+            time_ms: 2050,
+            x: 0.0,
+            y: 0.0,
+            keys: 0,
+        },
+        ReplayFrame {
+            time_ms: 2500,
+            x: 0.0,
+            y: 0.0,
+            keys: 1,
+        },
+        ReplayFrame {
+            time_ms: 2550,
+            x: 0.0,
+            y: 0.0,
+            keys: 0,
+        },
+    ];
+    assert!(matches!(
+        simulate_replay_against_beatmap(&make_replay(wrong_color), &path, &meta, 4),
+        Err(ReplayError::SimulationMismatch(_))
+    ));
+
+    // Idle replay with zero clicks claiming FC -> rejected
+    let idle_frames = vec![
+        ReplayFrame {
+            time_ms: 0,
+            x: 0.0,
+            y: 0.0,
+            keys: 0,
+        },
+        ReplayFrame {
+            time_ms: 3000,
+            x: 0.0,
+            y: 0.0,
+            keys: 0,
+        },
+    ];
+    assert!(matches!(
+        simulate_replay_against_beatmap(&make_replay(idle_frames), &path, &meta, 4),
+        Err(ReplayError::SimulationMismatch(_))
+    ));
+
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn catch_simulation_verifies_fruits_juice_stream_and_rejects_idle_catcher() {
+    let path = std::env::temp_dir().join(format!(
+        "osu_aio_catch_sim_{}_{}.osu",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    // 2 fruits + 1 linear juice stream (head@2000 x=100, tick@2250 x=170, tick@2500 x=240, tick@2750 x=310, tail@3000 x=380) + 1 banana shower
+    let osu = "osu file format v14\n\
+        [General]\nMode: 2\n\
+        [Metadata]\nTitle: Catch Sim\nArtist: QA\nCreator: QA\nVersion: Rain\n\
+        [Difficulty]\nHPDrainRate:5\nCircleSize:4\nOverallDifficulty:8\nApproachRate:9\nSliderMultiplier:1.4\nSliderTickRate:2\n\
+        [TimingPoints]\n0,500,4,1,0,100,1,0\n\
+        [HitObjects]\n\
+        100,192,1000,1,0,0:0:0:0:\n\
+        400,192,1500,1,0,0:0:0:0:\n\
+        100,192,2000,2,0,L|380:192,1,280\n\
+        256,192,4000,8,0,4800,0:0:0:0:\n";
+    std::fs::write(&path, osu).unwrap();
+
+    let make_replay = |frames: Vec<ReplayFrame>| VerifiedReplay {
+        raw_lzma_bytes: vec![],
+        frame_count: frames.len(),
+        duration_ms: 4800,
+        had_osr_header: false,
+        frames,
+    };
+    let meta = ExpectedReplayMeta {
+        beatmap_md5: "fedcba9876543210fedcba9876543210",
+        username: "CatchQA",
+        mode: 2,
+        score: 80_000,
+        max_combo: 7,
+        count_300: 4, // 2 circle fruits + juice stream head & tail
+        count_100: 3, // 3 juice stream droplets
+        count_50: 0,
+        count_geki: 0,
+        count_katu: 0,
+        count_miss: 0,
+        mods: 0,
+        passed: true,
+    };
+
+    let valid_frames = vec![
+        ReplayFrame {
+            time_ms: 0,
+            x: 256.0,
+            y: 0.0,
+            keys: 0,
+        },
+        ReplayFrame {
+            time_ms: 1000,
+            x: 100.0,
+            y: 0.0,
+            keys: 0,
+        },
+        ReplayFrame {
+            time_ms: 1500,
+            x: 400.0,
+            y: 0.0,
+            keys: 1,
+        },
+        ReplayFrame {
+            time_ms: 2000,
+            x: 100.0,
+            y: 0.0,
+            keys: 1,
+        },
+        ReplayFrame {
+            time_ms: 2250,
+            x: 170.0,
+            y: 0.0,
+            keys: 0,
+        },
+        ReplayFrame {
+            time_ms: 2500,
+            x: 240.0,
+            y: 0.0,
+            keys: 0,
+        },
+        ReplayFrame {
+            time_ms: 2750,
+            x: 310.0,
+            y: 0.0,
+            keys: 0,
+        },
+        ReplayFrame {
+            time_ms: 3000,
+            x: 380.0,
+            y: 0.0,
+            keys: 0,
+        },
+        ReplayFrame {
+            time_ms: 4500,
+            x: 256.0,
+            y: 0.0,
+            keys: 0,
+        },
+    ];
+    let sim = simulate_replay_against_beatmap(&make_replay(valid_frames.clone()), &path, &meta, 7)
+        .expect("valid catch replay must pass");
+    assert_eq!(sim.tier, ReplayVerificationTier::SimulatedVerified);
+    assert_eq!(sim.simulated_300, 4);
+    assert_eq!(sim.simulated_100, 3);
+    assert_eq!(sim.simulated_miss, 0);
+    assert_eq!(sim.simulated_combo, 7);
+
+    // HR mod also passes with HR horizontal jitter allowance
+    let mut hr_meta = meta.clone();
+    hr_meta.mods = MOD_HR;
+    let sim_hr = simulate_replay_against_beatmap(&make_replay(valid_frames), &path, &hr_meta, 7)
+        .expect("valid catch HR replay must pass");
+    assert_eq!(sim_hr.tier, ReplayVerificationTier::SimulatedVerified);
+
+    // Stationary catcher far at x=10 claiming FC must be rejected
+    let idle_frames = vec![
+        ReplayFrame {
+            time_ms: 0,
+            x: 10.0,
+            y: 0.0,
+            keys: 0,
+        },
+        ReplayFrame {
+            time_ms: 4500,
+            x: 10.0,
+            y: 0.0,
+            keys: 0,
+        },
+    ];
+    assert!(matches!(
+        simulate_replay_against_beatmap(&make_replay(idle_frames), &path, &meta, 7),
+        Err(ReplayError::SimulationMismatch(_))
+    ));
+
     let _ = std::fs::remove_file(&path);
 }

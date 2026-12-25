@@ -128,3 +128,15 @@ pub struct UserMatchScoreRecord {
     pub passed: i64,
     pub started_at: String,
 }
+
+/// Beatmap rank request submitted by a user (for account export).
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct UserRankRequestRecord {
+    pub id: i64,
+    pub beatmap_md5: String,
+    pub target_status: i64,
+    pub note: String,
+    pub status: String,
+    pub created_at: String,
+    pub reviewed_at: Option<String>,
+}

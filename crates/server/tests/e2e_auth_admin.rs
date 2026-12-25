@@ -1990,3 +1990,149 @@ async fn get_scores_rejects_traversal_and_restricted_replays_require_staff() {
         .unwrap();
     assert_eq!(staff_ingame.status(), 200);
 }
+
+#[tokio::test]
+async fn export_dedupes_rx_scores_and_includes_rank_requests() {
+    let env = spawn_test_server("export_dedupe_rank_req").await;
+    let client = reqwest::Client::new();
+
+    let reg = client
+        .post(format!("{}/api/auth/register", env.base_url))
+        .json(&serde_json::json!({
+            "username": "ExportTester",
+            "email": "exporttester@example.com",
+            "password": "password123",
+            "country": "TH"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reg.status(), 201);
+    let reg_json: Value = reg.json().await.unwrap();
+    let token = reg_json["token"].as_str().unwrap().to_string();
+    let user_id = reg_json["user"]["id"].as_i64().unwrap();
+
+    let map_md5 = "abcdef0123456789abcdef0123456789";
+    env.db
+        .upsert_beatmap(&BeatmapRecord {
+            id: 770001,
+            set_id: 770000,
+            md5: map_md5.to_string(),
+            artist: "QA".to_string(),
+            title: "Export Map".to_string(),
+            version: "Insane".to_string(),
+            creator: "Mapper".to_string(),
+            mode: 0,
+            status: 0, // Pending so user can request Ranked
+            stars: 4.5,
+            max_combo: 100,
+            bpm: 180.0,
+        })
+        .await
+        .unwrap();
+
+    // Insert 1 Vanilla score and 1 RX score in mode 0.
+    let v_out = env
+        .db
+        .save_score_and_update_stats(&NewScoreInput {
+            user_id,
+            beatmap_md5: map_md5.to_string(),
+            mode: 0,
+            score: 100_000,
+            max_combo: 50,
+            count_300: 50,
+            count_100: 0,
+            count_50: 0,
+            count_miss: 0,
+            count_katu: 0,
+            count_geki: 10,
+            perfect: true,
+            mods: 0,
+            grade: "X".to_string(),
+            accuracy: 100.0,
+            pp: 0.0,
+            passed: true,
+            beatmap_ranked: false,
+            verification_status: "simulated_verified".to_string(),
+            replay_hash: Some("hash_vanilla_1".to_string()),
+        })
+        .await
+        .unwrap();
+    let rx_out = env
+        .db
+        .save_score_and_update_stats(&NewScoreInput {
+            user_id,
+            beatmap_md5: map_md5.to_string(),
+            mode: 0,
+            score: 90_000,
+            max_combo: 50,
+            count_300: 50,
+            count_100: 0,
+            count_50: 0,
+            count_miss: 0,
+            count_katu: 0,
+            count_geki: 10,
+            perfect: true,
+            mods: 128,
+            grade: "X".to_string(),
+            accuracy: 100.0,
+            pp: 0.0,
+            passed: true,
+            beatmap_ranked: false,
+            verification_status: "cursor_simulated".to_string(),
+            replay_hash: Some("hash_rx_1".to_string()),
+        })
+        .await
+        .unwrap();
+
+    // Submit a rank request for the pending map.
+    let req_res = client
+        .post(format!(
+            "{}/api/beatmaps/{map_md5}/rank-request",
+            env.base_url
+        ))
+        .bearer_auth(&token)
+        .json(&serde_json::json!({
+            "target_status": 2,
+            "note": "please rank this"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(req_res.status(), 201);
+
+    // Export and verify no RX duplication + rank_requests present + sanitized.
+    let exp_res = client
+        .get(format!("{}/api/users/me/export", env.base_url))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(exp_res.status(), 200);
+    let raw_text = exp_res.text().await.unwrap();
+    assert!(!raw_text.contains("password_hash"));
+
+    let exp: Value = serde_json::from_str(&raw_text).unwrap();
+    let scores = exp["scores"].as_array().expect("scores array");
+    assert_eq!(scores.len(), 2, "expected 2 unique scores, got {scores:?}");
+    let mut ids: Vec<i64> = scores
+        .iter()
+        .map(|s| s["score"]["id"].as_i64().unwrap())
+        .collect();
+    ids.sort();
+    let mut expected_ids = vec![v_out.score_id, rx_out.score_id];
+    expected_ids.sort();
+    assert_eq!(ids, expected_ids, "export must not duplicate RX scores");
+    let rx_flags: Vec<bool> = scores.iter().map(|s| s["rx"].as_bool().unwrap()).collect();
+    assert_eq!(rx_flags.iter().filter(|&&b| b).count(), 1);
+    assert_eq!(rx_flags.iter().filter(|&&b| !b).count(), 1);
+
+    let rank_requests = exp["rank_requests"]
+        .as_array()
+        .expect("rank_requests array");
+    assert_eq!(rank_requests.len(), 1);
+    assert_eq!(rank_requests[0]["beatmap_md5"], map_md5);
+    assert_eq!(rank_requests[0]["target_status"], 2);
+    assert_eq!(rank_requests[0]["note"], "please rank this");
+    assert_eq!(rank_requests[0]["status"], "pending");
+}
