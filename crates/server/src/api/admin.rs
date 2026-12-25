@@ -627,3 +627,224 @@ pub async fn admin_resolve_flag(
         Err(e) => internal_error("request failed", e),
     }
 }
+
+struct ReverifyGuard(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for ReverifyGuard {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct ReverifyScoresRequest {
+    #[serde(default)]
+    pub mode: Option<i64>,
+    #[serde(default)]
+    pub limit: Option<i64>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ReverifyScoresResponse {
+    pub scanned: usize,
+    pub promoted: usize,
+    pub skipped_missing_files: usize,
+    pub failed_simulation: usize,
+    pub affected_maps: usize,
+}
+
+enum ReverifyOutcome {
+    Promoted(f64),
+    MissingFiles,
+    FailedSimulation,
+}
+
+/// `POST /api/admin/scores/reverify` (Admin/Owner only)
+/// Re-simulates legacy passed `structural_only` native Taiko/Catch/Mania scores
+/// against stored `.osr` replays and locally cached `.osu` beatmaps.
+pub async fn admin_reverify_legacy_scores(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    use std::io::{ErrorKind, Read};
+    use std::sync::atomic::Ordering;
+
+    let actor = match require_staff(&state, &headers, false).await {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+
+    let req: ReverifyScoresRequest = if body.is_empty() {
+        ReverifyScoresRequest::default()
+    } else {
+        match serde_json::from_slice(&body) {
+            Ok(parsed) => parsed,
+            Err(_) => return json_error(StatusCode::BAD_REQUEST, "invalid JSON payload"),
+        }
+    };
+
+    if let Some(m) = req.mode {
+        if !matches!(m, 1..=3) {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                "invalid mode (expected: 1=Taiko, 2=Catch, 3=Mania)",
+            );
+        }
+    }
+    let limit = req.limit.unwrap_or(500).clamp(1, 2000);
+
+    if state
+        .reverify_inflight
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return json_error(
+            StatusCode::CONFLICT,
+            "legacy score re-verification is already running",
+        );
+    }
+    let _guard = ReverifyGuard(state.reverify_inflight.clone());
+
+    let candidates = match state
+        .db
+        .list_legacy_reverify_candidates(req.mode, limit)
+        .await
+    {
+        Ok(rows) => rows,
+        Err(e) => return internal_error("request failed", e),
+    };
+
+    let scanned = candidates.len();
+    let mut skipped_missing_files = 0usize;
+    let mut failed_simulation = 0usize;
+    let mut promotions: Vec<(i64, String, f64)> = Vec::new();
+    let replay_root = PathBuf::from(&state.config.data_dir).join("replays");
+
+    for cand in candidates {
+        let osu_path =
+            crate::beatmap_cache::cached_osu_path(&state.config.data_dir, cand.beatmap_id);
+        let replay_path = replay_root.join(format!("{}.osr", cand.score_id));
+        let score_id = cand.score_id;
+        let beatmap_md5 = cand.beatmap_md5.clone();
+
+        let _cpu = state.acquire_cpu_permit().await;
+        let outcome = tokio::task::spawn_blocking(move || {
+            let osu_meta = match osu_path.symlink_metadata() {
+                Ok(m) => m,
+                Err(e) if e.kind() == ErrorKind::NotFound => return ReverifyOutcome::MissingFiles,
+                Err(_) => return ReverifyOutcome::FailedSimulation,
+            };
+            let replay_meta = match replay_path.symlink_metadata() {
+                Ok(m) => m,
+                Err(e) if e.kind() == ErrorKind::NotFound => return ReverifyOutcome::MissingFiles,
+                Err(_) => return ReverifyOutcome::FailedSimulation,
+            };
+            if !osu_meta.is_file()
+                || !replay_meta.is_file()
+                || replay_meta.len() > crate::replay_availability::MAX_REPLAY_BYTES
+            {
+                return ReverifyOutcome::FailedSimulation;
+            }
+
+            let mut raw_bytes = Vec::new();
+            let read_ok = std::fs::File::open(&replay_path)
+                .and_then(|f| {
+                    f.take(crate::replay_availability::MAX_REPLAY_BYTES + 1)
+                        .read_to_end(&mut raw_bytes)
+                })
+                .is_ok();
+            if !read_ok || raw_bytes.len() as u64 > crate::replay_availability::MAX_REPLAY_BYTES {
+                return ReverifyOutcome::FailedSimulation;
+            }
+
+            if let Some(expected_hash) = cand.replay_hash.as_deref() {
+                if osu_aio_core::auth::sha256_hex(&raw_bytes) != expected_hash {
+                    return ReverifyOutcome::FailedSimulation;
+                }
+            }
+
+            let meta = osu_aio_core::ExpectedReplayMeta {
+                beatmap_md5: &cand.beatmap_md5,
+                username: &cand.username,
+                mode: cand.mode.max(0) as u8,
+                score: cand.score.max(0) as i32,
+                max_combo: cand.max_combo.max(0) as u16,
+                count_300: cand.count_300.max(0) as u16,
+                count_100: cand.count_100.max(0) as u16,
+                count_50: cand.count_50.max(0) as u16,
+                count_geki: cand.count_geki.max(0) as u16,
+                count_katu: cand.count_katu.max(0) as u16,
+                count_miss: cand.count_miss.max(0) as u16,
+                mods: cand.mods.max(0) as u32,
+                passed: true,
+            };
+
+            let Ok(verified) = osu_aio_core::verify_replay_payload(&raw_bytes, &meta) else {
+                return ReverifyOutcome::FailedSimulation;
+            };
+
+            let hits = osu_aio_core::PpHitResults {
+                n300: cand.count_300.max(0) as u32,
+                n100: cand.count_100.max(0) as u32,
+                n50: cand.count_50.max(0) as u32,
+                n_geki: cand.count_geki.max(0) as u32,
+                n_katu: cand.count_katu.max(0) as u32,
+                misses: cand.count_miss.max(0) as u32,
+            };
+            let Ok(summary) = osu_aio_core::calculate_pp_from_file_with_hits(
+                &osu_path,
+                cand.mods.max(0) as u32,
+                cand.max_combo.max(0) as u32,
+                hits,
+            ) else {
+                return ReverifyOutcome::FailedSimulation;
+            };
+            if summary.max_combo > 0 && cand.max_combo > summary.max_combo as i64 + 5 {
+                return ReverifyOutcome::FailedSimulation;
+            }
+
+            match osu_aio_core::simulate_replay_against_beatmap(
+                &verified,
+                &osu_path,
+                &meta,
+                summary.max_combo,
+            ) {
+                Ok(sim) if sim.tier == osu_aio_core::ReplayVerificationTier::SimulatedVerified => {
+                    ReverifyOutcome::Promoted(summary.pp)
+                }
+                _ => ReverifyOutcome::FailedSimulation,
+            }
+        })
+        .await
+        .unwrap_or(ReverifyOutcome::FailedSimulation);
+
+        match outcome {
+            ReverifyOutcome::Promoted(pp) => promotions.push((score_id, beatmap_md5, pp)),
+            ReverifyOutcome::MissingFiles => skipped_missing_files += 1,
+            ReverifyOutcome::FailedSimulation => failed_simulation += 1,
+        }
+    }
+
+    match state
+        .db
+        .apply_legacy_score_reverification(
+            actor.id,
+            &promotions,
+            scanned,
+            skipped_missing_files,
+            failed_simulation,
+        )
+        .await
+    {
+        Ok((promoted, affected_maps)) => Json(ReverifyScoresResponse {
+            scanned,
+            promoted,
+            skipped_missing_files,
+            failed_simulation,
+            affected_maps,
+        })
+        .into_response(),
+        Err(e) => internal_error("request failed", e),
+    }
+}

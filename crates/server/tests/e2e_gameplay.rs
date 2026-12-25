@@ -1777,3 +1777,320 @@ async fn e2e_taiko_and_catch_simulated_verified_leaderboards() {
         );
     }
 }
+
+#[tokio::test]
+async fn e2e_admin_reverify_legacy_scores() {
+    let env = spawn_test_server("admin_reverify_legacy").await;
+    let client = reqwest::Client::new();
+
+    // First registered user becomes Owner; second is a regular Player.
+    let owner_reg = client
+        .post(format!("{}/api/auth/register", env.base_url))
+        .json(&serde_json::json!({
+            "username": "OwnerQA",
+            "email": "ownerqa@example.com",
+            "password": "password123"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(owner_reg.status(), 201);
+    let owner_token = owner_reg.json::<Value>().await.unwrap()["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let player_reg = client
+        .post(format!("{}/api/auth/register", env.base_url))
+        .json(&serde_json::json!({
+            "username": "PlayerQA",
+            "email": "playerqa@example.com",
+            "password": "password123"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(player_reg.status(), 201);
+    let player_json: Value = player_reg.json().await.unwrap();
+    let player_token = player_json["token"].as_str().unwrap().to_string();
+    let player_id = player_json["user"]["id"].as_i64().unwrap();
+
+    // Auth and validation checks.
+    assert_eq!(
+        client
+            .post(format!("{}/api/admin/scores/reverify", env.base_url))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        reqwest::StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        client
+            .post(format!("{}/api/admin/scores/reverify", env.base_url))
+            .bearer_auth(&player_token)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        reqwest::StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        client
+            .post(format!("{}/api/admin/scores/reverify", env.base_url))
+            .bearer_auth(&owner_token)
+            .json(&serde_json::json!({ "mode": 0 }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        reqwest::StatusCode::BAD_REQUEST
+    );
+
+    // Seed beatmaps on disk & DB.
+    let taiko_osu = "osu file format v14\n\
+        [General]\nMode: 1\n\
+        [Metadata]\nTitle: Legacy Taiko\nArtist: QA\nCreator: QA\nVersion: Oni\n\
+        [Difficulty]\nHPDrainRate:5\nCircleSize:4\nOverallDifficulty:6\nApproachRate:5\nSliderMultiplier:1.4\nSliderTickRate:1\n\
+        [TimingPoints]\n0,500,4,1,0,100,1,0\n\
+        [HitObjects]\n\
+        256,192,1000,1,0,0:0:0:0:\n\
+        256,192,1250,1,2,0:0:0:0:\n\
+        256,192,1500,1,0,0:0:0:0:\n\
+        256,192,1750,1,8,0:0:0:0:\n\
+        256,192,2000,1,0,0:0:0:0:\n\
+        256,192,2250,1,2,0:0:0:0:\n\
+        256,192,2500,1,0,0:0:0:0:\n\
+        256,192,2750,1,8,0:0:0:0:\n";
+    let taiko_md5 = md5_hex(taiko_osu.as_bytes());
+    std::fs::write(
+        env.base_dir.join("data/beatmaps/991101.osu"),
+        taiko_osu.as_bytes(),
+    )
+    .unwrap();
+    env.db
+        .upsert_beatmap(&BeatmapRecord {
+            id: 991101,
+            set_id: 991100,
+            md5: taiko_md5.clone(),
+            artist: "QA".to_string(),
+            title: "Legacy Taiko".to_string(),
+            version: "Oni".to_string(),
+            creator: "QA".to_string(),
+            mode: 1,
+            status: 2,
+            stars: 2.5,
+            max_combo: 8,
+            bpm: 120.0,
+        })
+        .await
+        .unwrap();
+
+    let catch_osu = "osu file format v14\n\
+        [General]\nMode: 2\n\
+        [Metadata]\nTitle: Legacy Catch\nArtist: QA\nCreator: QA\nVersion: Rain\n\
+        [Difficulty]\nHPDrainRate:5\nCircleSize:4\nOverallDifficulty:8\nApproachRate:9\nSliderMultiplier:1.4\nSliderTickRate:1\n\
+        [TimingPoints]\n0,500,4,1,0,100,1,0\n\
+        [HitObjects]\n\
+        80,192,1000,1,0,0:0:0:0:\n\
+        420,192,1400,1,0,0:0:0:0:\n\
+        100,192,1800,1,0,0:0:0:0:\n\
+        400,192,2200,1,0,0:0:0:0:\n\
+        120,192,2600,1,0,0:0:0:0:\n\
+        380,192,3000,1,0,0:0:0:0:\n\
+        140,192,3400,1,0,0:0:0:0:\n\
+        360,192,3800,1,0,0:0:0:0:\n";
+    let catch_md5 = md5_hex(catch_osu.as_bytes());
+    std::fs::write(
+        env.base_dir.join("data/beatmaps/991202.osu"),
+        catch_osu.as_bytes(),
+    )
+    .unwrap();
+    env.db
+        .upsert_beatmap(&BeatmapRecord {
+            id: 991202,
+            set_id: 991200,
+            md5: catch_md5.clone(),
+            artist: "QA".to_string(),
+            title: "Legacy Catch".to_string(),
+            version: "Rain".to_string(),
+            creator: "QA".to_string(),
+            mode: 2,
+            status: 2,
+            stars: 2.5,
+            max_combo: 8,
+            bpm: 120.0,
+        })
+        .await
+        .unwrap();
+
+    let convert_osu_md5 = seed_fixture_beatmap(&env, 991303, 991300).await;
+
+    let pool = sqlx::SqlitePool::connect(&format!(
+        "sqlite://{}",
+        env.base_dir.join("data/test.db").display()
+    ))
+    .await
+    .unwrap();
+
+    let insert_legacy_score = |md5: &str,
+                               mode: i64,
+                               replay_bytes: Option<&[u8]>,
+                               score: i64,
+                               status: i64| {
+        let pool = pool.clone();
+        let replays_dir = env.base_dir.join("data/replays");
+        let md5 = md5.to_string();
+        let replay_owned = replay_bytes.map(|b| b.to_vec());
+        async move {
+            let hash = replay_owned.as_deref().map(osu_aio_core::auth::sha256_hex);
+            let id: i64 = sqlx::query_scalar(
+                    "INSERT INTO scores (
+                    beatmap_md5, user_id, score, max_combo,
+                    count_300, count_100, count_50, count_geki, count_katu, count_miss,
+                    perfect, mods, grade, accuracy, pp, status, mode, verification_status, replay_hash
+                 ) VALUES (?1, ?2, ?3, 8, 8, 0, 0, 0, 0, 0, 1, 0, 'X', 100.0, 0.0, ?4, ?5, 'structural_only', ?6)
+                 RETURNING id",
+                )
+                .bind(md5)
+                .bind(player_id)
+                .bind(score)
+                .bind(status)
+                .bind(mode)
+                .bind(hash)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            if let Some(bytes) = replay_owned {
+                std::fs::create_dir_all(&replays_dir).unwrap();
+                std::fs::write(replays_dir.join(format!("{id}.osr")), bytes).unwrap();
+            }
+            id
+        }
+    };
+
+    let valid_taiko_lzma = compress_lzma(
+        "0|0|0|0,1000|0|0|1,50|0|0|0,200|0|0|2,50|0|0|0,200|0|0|4,50|0|0|0,200|0|0|8,50|0|0|0,200|0|0|1,50|0|0|0,200|0|0|2,50|0|0|0,200|0|0|4,50|0|0|0,200|0|0|8,50|0|0|0,-12345|0|0|0",
+    );
+    let spoofed_taiko_lzma = compress_lzma("0|0|0|0,1000|0|0|0,1000|0|0|0,-12345|0|0|0");
+    let valid_catch_lzma = compress_lzma(
+        "0|256|0|0,1000|80|0|0,400|420|0|1,400|100|0|1,400|400|0|1,400|120|0|1,400|380|0|1,400|140|0|1,400|360|0|1,-12345|0|0|0",
+    );
+
+    let id_taiko_ok = insert_legacy_score(&taiko_md5, 1, Some(&valid_taiko_lzma), 250_000, 2).await;
+    let id_catch_ok = insert_legacy_score(&catch_md5, 2, Some(&valid_catch_lzma), 260_000, 2).await;
+    let id_taiko_spoof =
+        insert_legacy_score(&taiko_md5, 1, Some(&spoofed_taiko_lzma), 240_000, 1).await;
+    let id_catch_missing = insert_legacy_score(&catch_md5, 2, None, 230_000, 1).await;
+    let id_convert =
+        insert_legacy_score(&convert_osu_md5, 1, Some(&valid_taiko_lzma), 220_000, 2).await;
+
+    // Before re-verify, PlayerQA is absent from both mode leaderboards.
+    for mode in [1_i64, 2_i64] {
+        let lb: Value = client
+            .get(format!("{}/api/leaderboard?mode={mode}", env.base_url))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(
+            !lb.as_array()
+                .unwrap()
+                .iter()
+                .any(|p| p["username"] == "PlayerQA"),
+            "PlayerQA should not be ranked before re-verify (mode={mode})"
+        );
+    }
+
+    // Run re-verify as Owner with an empty body.
+    let res = client
+        .post(format!("{}/api/admin/scores/reverify", env.base_url))
+        .bearer_auth(&owner_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200);
+    let summary: Value = res.json().await.unwrap();
+    assert_eq!(summary["scanned"], 4, "summary={summary}");
+    assert_eq!(summary["promoted"], 2, "summary={summary}");
+    assert_eq!(summary["skipped_missing_files"], 1, "summary={summary}");
+    assert_eq!(summary["failed_simulation"], 1, "summary={summary}");
+    assert_eq!(summary["affected_maps"], 2, "summary={summary}");
+
+    // Verify DB state after re-verify.
+    for id in [id_taiko_ok, id_catch_ok] {
+        let (v_status, pp, status): (String, f64, i64) =
+            sqlx::query_as("SELECT verification_status, pp, status FROM scores WHERE id = ?1")
+                .bind(id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(v_status, "simulated_verified", "score_id={id}");
+        assert!(pp > 0.0, "score_id={id} expected pp > 0, got {pp}");
+        assert_eq!(status, 2, "score_id={id}");
+    }
+    for id in [id_taiko_spoof, id_catch_missing, id_convert] {
+        let (v_status, pp): (String, f64) =
+            sqlx::query_as("SELECT verification_status, pp FROM scores WHERE id = ?1")
+                .bind(id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(v_status, "structural_only", "score_id={id}");
+        assert_eq!(pp, 0.0, "score_id={id}");
+    }
+
+    // After re-verify, PlayerQA appears on both leaderboards with pp > 0.
+    for mode in [1_i64, 2_i64] {
+        let lb: Value = client
+            .get(format!("{}/api/leaderboard?mode={mode}", env.base_url))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let entry = lb
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["username"] == "PlayerQA")
+            .expect("PlayerQA missing after re-verify");
+        assert!(entry["pp"].as_f64().unwrap() > 0.0, "mode={mode}");
+    }
+
+    // Audit log recorded the run.
+    let audit: Value = client
+        .get(format!("{}/api/admin/audit", env.base_url))
+        .bearer_auth(&owner_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let entry = audit
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["action"] == "reverify_legacy_scores")
+        .expect("missing reverify_legacy_scores audit row");
+    assert!(
+        entry["details"].as_str().unwrap().contains("promoted=2"),
+        "unexpected audit details: {entry}"
+    );
+
+    // Second run is idempotent.
+    let res2 = client
+        .post(format!("{}/api/admin/scores/reverify", env.base_url))
+        .bearer_auth(&owner_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res2.status(), 200);
+    let summary2: Value = res2.json().await.unwrap();
+    assert_eq!(summary2["promoted"], 0, "summary2={summary2}");
+    assert_eq!(summary2["affected_maps"], 0, "summary2={summary2}");
+}

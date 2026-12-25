@@ -342,6 +342,7 @@ export default function App() {
     handleRestrictChange,
     handleBeatmapStatusChange,
     handleSyncAllBeatmaps,
+    handleReverifyLegacyScores,
   } = useAdminActions({
     token,
     clearSession,
@@ -664,6 +665,7 @@ export default function App() {
               onRoleChange={handleRoleChange}
               onBeatmapStatusChange={handleBeatmapStatusChange}
               onSyncAllBeatmaps={handleSyncAllBeatmaps}
+              onReverifyLegacyScores={handleReverifyLegacyScores}
               invites={invites}
               issuedResetToken={issuedResetToken}
               onCreateInvite={handleCreateInvite}

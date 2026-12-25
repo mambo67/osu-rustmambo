@@ -39,5 +39,6 @@ test("busy labels cover every admin operation and reset state", () => {
   assert.match(adminBusyLabel("role"), /Updating role/);
   assert.match(adminBusyLabel("beatmap"), /beatmap status/);
   assert.match(adminBusyLabel("sync"), /Syncing/);
+  assert.match(adminBusyLabel("reverify"), /Re-verifying/);
   assert.equal(adminBusyLabel(null), "");
 });
