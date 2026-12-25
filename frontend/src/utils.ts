@@ -12,15 +12,15 @@ export const MODES: ModeMeta[] = [
     id: 1,
     label: "osu!taiko",
     shortLabel: "Taiko",
-    experimental: true,
-    statusTag: "Beta",
+    experimental: false,
+    statusTag: "Verified",
   },
   {
     id: 2,
     label: "osu!catch",
     shortLabel: "Catch",
-    experimental: true,
-    statusTag: "Beta",
+    experimental: false,
+    statusTag: "Verified",
   },
   {
     id: 3,
@@ -58,9 +58,9 @@ export const RULESET_TABS: RulesetTab[] = [
     rx: false,
     label: "osu!taiko",
     shortLabel: "Taiko",
-    experimental: true,
+    experimental: false,
     isRelax: false,
-    statusTag: "Beta",
+    statusTag: "Verified",
   },
   {
     key: "catch",
@@ -68,9 +68,9 @@ export const RULESET_TABS: RulesetTab[] = [
     rx: false,
     label: "osu!catch",
     shortLabel: "Catch",
-    experimental: true,
+    experimental: false,
     isRelax: false,
-    statusTag: "Beta",
+    statusTag: "Verified",
   },
   {
     key: "mania",
@@ -226,7 +226,7 @@ export function getVerificationMeta(status: VerificationStatus): VerificationMet
       return {
         label: "simulated_verified",
         tone: "verified",
-        title: "Replay simulated against .osu beatmap (cursor, clicks, OD windows, combo, ScoreV1)",
+        title: "Replay simulated against .osu beatmap (osu!standard, Taiko, Catch, and Mania)",
       };
     case "cursor_simulated":
       return {
@@ -239,7 +239,7 @@ export function getVerificationMeta(status: VerificationStatus): VerificationMet
         label: "structural_only",
         tone: "structural",
         title:
-          "LZMA / .osr structure verified only (no frame simulation for this mode/beatmap). Beta: Taiko/Catch structural_only plays are unranked and do not count toward leaderboards; osu!standard and osu!mania require simulated_verified.",
+          "LZMA / .osr structure verified only (converts, Autopilot, or unsimulated replays). Structural-only plays are unranked and do not count toward leaderboards; competitive rankings require simulated_verified.",
       };
     default:
       return {

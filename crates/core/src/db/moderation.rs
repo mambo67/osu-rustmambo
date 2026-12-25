@@ -9,8 +9,8 @@ use crate::models::{
     ClanMemberEntry, ClanSummary, FriendEntry, GradeCounts, LeaderboardEntry, MatchGameEntry,
     MatchHistoryEntry, MatchScoreEntry, NewMatchScore, NewScoreInput, RankHistoryPoint,
     RankRequestEntry, RecentScoreActivity, ReplayScoreMetadata, ScoreDetail, ScoreFlagEntry,
-    ScoreSubmissionOutcome, ServerOverviewStats, UserRecord, UserScoreEntry, UserStatsRecord,
-    PRIV_FULL_OWNER, PRIV_PLAYER,
+    ScoreSubmissionOutcome, ServerOverviewStats, UserRankRequestRecord, UserRecord, UserScoreEntry,
+    UserStatsRecord, PRIV_FULL_OWNER, PRIV_PLAYER,
 };
 use crate::CoreError;
 
@@ -250,6 +250,27 @@ impl Database {
              ORDER BY a.created_at DESC, a.id DESC LIMIT ?1",
         )
         .bind(limit.clamp(1, 200))
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows)
+    }
+
+    // ---- Account export helpers ----
+
+    pub async fn list_user_rank_requests_for_export(
+        &self,
+        user_id: i64,
+        limit: i64,
+    ) -> Result<Vec<UserRankRequestRecord>, CoreError> {
+        let rows = sqlx::query_as::<_, UserRankRequestRecord>(
+            "SELECT id, beatmap_md5, target_status, note, status, created_at, reviewed_at
+             FROM beatmap_rank_requests
+             WHERE requested_by = ?1
+             ORDER BY id DESC
+             LIMIT ?2",
+        )
+        .bind(user_id)
+        .bind(limit.clamp(1, 1_000))
         .fetch_all(&self.pool)
         .await?;
         Ok(rows)
