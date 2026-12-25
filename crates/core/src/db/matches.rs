@@ -183,7 +183,7 @@ impl Database {
              LIMIT ?2",
         )
         .bind(user_id)
-        .bind(limit.clamp(1, 500))
+        .bind(limit.clamp(1, 10_000))
         .fetch_all(&self.pool)
         .await?;
         Ok(rows)

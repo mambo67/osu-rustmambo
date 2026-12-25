@@ -2,6 +2,7 @@
 use std::borrow::Cow;
 use std::path::Path;
 
+use rosu_map::section::hit_objects::hit_samples::HitSoundType;
 use rosu_map::section::hit_objects::{
     Curve, CurveBuffers, PathControlPoint, SliderEvent, SliderEventType, SliderEventsIter,
 };
@@ -580,12 +581,389 @@ fn simulate_mania(
     })
 }
 
-/// Evaluates decoded replay frames against the original `.osu` beatmap for `osu!standard`.
+fn simulate_taiko(
+    map: &Beatmap,
+    verified: &VerifiedReplay,
+    expected: &ExpectedReplayMeta<'_>,
+    beatmap_max_combo: u32,
+) -> Result<ReplaySimulationResult, ReplayError> {
+    let attrs = map.attributes().mods(expected.mods).build();
+    let clock_rate = attrs.clock_rate().max(0.1);
+    let hw = attrs.hit_windows();
+    let w_great = hw.od_great.unwrap_or(50.0) * clock_rate + 4.0;
+    let w_ok = hw.od_ok.unwrap_or(120.0) * clock_rate + 4.0;
+
+    let mut frames = verified.frames.clone();
+    frames.sort_by_key(|f| f.time_ms);
+
+    // Official osu! legacy TaikoReplayFrame button bits:
+    // Don (Centre) = Left1 (1) | Left2 (4), Kat (Rim) = Right1 (2) | Right2 (8).
+    let mut don_edges: Vec<f64> = Vec::new();
+    let mut kat_edges: Vec<f64> = Vec::new();
+    let mut prev = 0u32;
+    for f in &frames {
+        let cur = f.keys;
+        let t = f.time_ms as f64;
+        if (cur & 1) != 0 && (prev & 1) == 0 {
+            don_edges.push(t);
+        }
+        if (cur & 4) != 0 && (prev & 4) == 0 {
+            don_edges.push(t);
+        }
+        if (cur & 2) != 0 && (prev & 2) == 0 {
+            kat_edges.push(t);
+        }
+        if (cur & 8) != 0 && (prev & 8) == 0 {
+            kat_edges.push(t);
+        }
+        prev = cur;
+    }
+
+    let mut don_used = vec![false; don_edges.len()];
+    let mut kat_used = vec![false; kat_edges.len()];
+
+    let mut sim_300 = 0usize;
+    let mut sim_100 = 0usize;
+    let mut sim_miss = 0usize;
+    let mut combo = 0u32;
+    let mut max_combo = 0u32;
+    let mut circles_simulated = 0usize;
+    let mut sliders_simulated = 0usize;
+    let mut spinners_simulated = 0usize;
+
+    for (idx, obj) in map.hit_objects.iter().enumerate() {
+        match &obj.kind {
+            HitObjectKind::Circle => {
+                circles_simulated += 1;
+                let is_rim = map
+                    .hit_sounds
+                    .get(idx)
+                    .copied()
+                    .unwrap_or_default()
+                    .has_flag(HitSoundType::WHISTLE | HitSoundType::CLAP);
+                let (edges, used) = if is_rim {
+                    (&kat_edges, &mut kat_used)
+                } else {
+                    (&don_edges, &mut don_used)
+                };
+
+                let start_idx = edges.partition_point(|&t| t < obj.start_time - w_ok);
+                let mut best = f64::INFINITY;
+                let mut best_idx = None;
+                for (edge_idx, &t) in edges.iter().enumerate().skip(start_idx) {
+                    if t > obj.start_time + w_ok {
+                        break;
+                    }
+                    if used[edge_idx] {
+                        continue;
+                    }
+                    let diff = (t - obj.start_time).abs();
+                    if diff < best {
+                        best = diff;
+                        best_idx = Some(edge_idx);
+                    }
+                }
+
+                if best <= w_great {
+                    if let Some(edge_idx) = best_idx {
+                        used[edge_idx] = true;
+                    }
+                    sim_300 += 1;
+                    combo += 1;
+                } else if best <= w_ok {
+                    if let Some(edge_idx) = best_idx {
+                        used[edge_idx] = true;
+                    }
+                    sim_100 += 1;
+                    combo += 1;
+                } else {
+                    sim_miss += 1;
+                    combo = 0;
+                }
+                max_combo = max_combo.max(combo);
+            }
+            HitObjectKind::Slider(_) => {
+                // Drumrolls do not produce 300/100/miss or combo in Taiko.
+                sliders_simulated += 1;
+            }
+            HitObjectKind::Spinner(_) | HitObjectKind::Hold(_) => {
+                // Swells do not produce 300/100/miss or combo in Taiko.
+                spinners_simulated += 1;
+            }
+        }
+    }
+
+    let hit_slack = (circles_simulated / 25).max(1);
+    let combo_slack = ((beatmap_max_combo as usize) / 25).max(2) as u32;
+    let achievable_combo_upper = max_combo.saturating_add(combo_slack);
+
+    if expected.passed {
+        if circles_simulated >= 10 && don_edges.is_empty() && kat_edges.is_empty() {
+            return Err(ReplayError::SimulationMismatch(
+                "no key press edges recorded in taiko replay",
+            ));
+        }
+        let claimed_hits = usize::from(expected.count_300) + usize::from(expected.count_100);
+        if claimed_hits > sim_300 + sim_100 + hit_slack {
+            return Err(ReplayError::SimulationMismatch(
+                "claimed hits exceed simulated taiko hits",
+            ));
+        }
+        if u32::from(expected.max_combo) > achievable_combo_upper {
+            return Err(ReplayError::SimulationMismatch(
+                "claimed max_combo exceeds simulated achievable combo",
+            ));
+        }
+        let claimed_total = claimed_hits + usize::from(expected.count_miss);
+        if claimed_total > 0 && circles_simulated > 0 {
+            let claimed_acc = (f64::from(expected.count_300) + 0.5 * f64::from(expected.count_100))
+                / (claimed_total as f64)
+                * 100.0;
+            let upper_300 = (sim_300 + hit_slack).min(circles_simulated);
+            let upper_100 = sim_100.min(circles_simulated.saturating_sub(upper_300));
+            let upper_acc =
+                (upper_300 as f64 + 0.5 * upper_100 as f64) / (circles_simulated as f64) * 100.0;
+            if claimed_acc > upper_acc + 8.0 {
+                return Err(ReplayError::SimulationMismatch(
+                    "claimed accuracy exceeds simulated taiko hit windows",
+                ));
+            }
+        }
+    }
+
+    let simulated_accuracy = if circles_simulated > 0 {
+        (sim_300 as f64 + 0.5 * sim_100 as f64) / (circles_simulated as f64) * 100.0
+    } else {
+        100.0
+    };
+
+    Ok(ReplaySimulationResult {
+        tier: ReplayVerificationTier::SimulatedVerified,
+        simulated_300: sim_300,
+        simulated_100: sim_100,
+        simulated_50: 0,
+        simulated_miss: sim_miss,
+        simulated_combo: max_combo,
+        achievable_combo_upper,
+        simulated_accuracy,
+        simulated_score: (sim_300 * 300 + sim_100 * 150) as i64,
+        score_upper_bound: i64::MAX,
+        circles_simulated,
+        sliders_simulated,
+        slider_ticks_hit: 0,
+        slider_ticks_total: 0,
+        slider_repeats_hit: 0,
+        slider_repeats_total: 0,
+        spinners_simulated,
+        total_objects: map.hit_objects.len(),
+        note: "taiko don/kat key and OD hit window simulation verified against .osu",
+        object_time_span_ms: match (map.hit_objects.first(), map.hit_objects.last()) {
+            (Some(f), Some(l)) => Some((f.start_time as i64, l.start_time as i64)),
+            _ => None,
+        },
+    })
+}
+
+fn catcher_reaches(
+    sorted_frames: &[ReplayFrame],
+    target_ms: f64,
+    target_x: f64,
+    half_width: f64,
+    time_window: f64,
+) -> bool {
+    let (ix, _) = interp_cursor(sorted_frames, target_ms);
+    if (f64::from(ix) - target_x).abs() <= half_width {
+        return true;
+    }
+    let lo = sorted_frames.partition_point(|f| (f.time_ms as f64) < target_ms - time_window);
+    let hi = sorted_frames.partition_point(|f| (f.time_ms as f64) <= target_ms + time_window);
+    sorted_frames[lo..hi]
+        .iter()
+        .any(|f| (f64::from(f.x) - target_x).abs() <= half_width)
+}
+
+fn simulate_catch(
+    map: &Beatmap,
+    verified: &VerifiedReplay,
+    expected: &ExpectedReplayMeta<'_>,
+    beatmap_max_combo: u32,
+) -> Result<ReplaySimulationResult, ReplayError> {
+    let attrs = map.attributes().mods(expected.mods).build();
+    let cs = attrs.cs();
+    let is_hr = (expected.mods & MOD_HR) != 0;
+    let clock_rate = attrs.clock_rate().max(0.1);
+
+    // Catcher catch width matching rosu-pp Catcher + replay sampling slack (+HR jitter allowance).
+    let scale = ((1.0_f64 - 0.7_f64 * ((f64::from(cs) - 5.0) / 5.0)) as f32).abs();
+    let half_width =
+        f64::from(106.75_f32 * scale * 0.8_f32) * 0.5 + 12.0 + if is_hr { 36.0 } else { 0.0 };
+    let time_window = 24.0 * clock_rate;
+
+    let mut frames = verified.frames.clone();
+    frames.sort_by_key(|f| f.time_ms);
+
+    let mut targets: Vec<(f64, f64, bool)> = Vec::new();
+    let mut circles_simulated = 0usize;
+    let mut sliders_simulated = 0usize;
+    let mut slider_ticks_total = 0usize;
+    let mut slider_repeats_total = 0usize;
+    let mut spinners_simulated = 0usize;
+
+    let mut curve_bufs = CurveBuffers::default();
+    let mut ticks_buf = Vec::new();
+
+    for obj in &map.hit_objects {
+        match &obj.kind {
+            HitObjectKind::Circle => {
+                circles_simulated += 1;
+                targets.push((obj.start_time, f64::from(obj.pos.x).clamp(0.0, 512.0), true));
+            }
+            HitObjectKind::Slider(slider) => {
+                sliders_simulated += 1;
+                let curve = Curve::new(
+                    GameMode::Catch,
+                    slider.control_points.as_ref(),
+                    slider.expected_dist,
+                    &mut curve_bufs,
+                );
+                let beat_len = find_beat_len(&map.timing_points, obj.start_time);
+                let (slider_velocity, generate_ticks) =
+                    find_slider_difficulty(&map.difficulty_points, obj.start_time);
+                let velocity = 100.0 * map.slider_multiplier
+                    / precision_adjusted_beat_len(slider_velocity, beat_len);
+                let scoring_dist = velocity * beat_len;
+                let span_duration = curve.dist() / velocity.max(0.001);
+                let tick_dist_mult = if map.version < 8 {
+                    slider_velocity.recip()
+                } else {
+                    1.0
+                };
+                let tick_dist = if generate_ticks {
+                    scoring_dist / map.slider_tick_rate.max(0.01) * tick_dist_mult
+                } else {
+                    f64::INFINITY
+                };
+
+                ticks_buf.clear();
+                for ev in SliderEventsIter::new(
+                    obj.start_time,
+                    span_duration,
+                    velocity,
+                    tick_dist,
+                    curve.dist(),
+                    slider.span_count() as i32,
+                    &mut ticks_buf,
+                ) {
+                    let x = f64::from(obj.pos.x + curve.position_at(ev.path_progress).x)
+                        .clamp(0.0, 512.0);
+                    match ev.kind {
+                        SliderEventType::Head | SliderEventType::Tail => {
+                            targets.push((ev.time, x, true));
+                        }
+                        SliderEventType::Repeat => {
+                            slider_repeats_total += 1;
+                            targets.push((ev.time, x, true));
+                        }
+                        SliderEventType::Tick => {
+                            slider_ticks_total += 1;
+                            targets.push((ev.time, x, false));
+                        }
+                        SliderEventType::LastTick => {}
+                    }
+                }
+            }
+            HitObjectKind::Spinner(_) | HitObjectKind::Hold(_) => {
+                // Banana showers do not affect combo or misses in osu!catch.
+                spinners_simulated += 1;
+            }
+        }
+    }
+
+    targets.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+    let mut sim_300 = 0usize;
+    let mut sim_100 = 0usize;
+    let mut sim_miss = 0usize;
+    let mut slider_ticks_hit = 0usize;
+    let mut combo = 0u32;
+    let mut max_combo = 0u32;
+
+    for &(t, x, is_fruit) in &targets {
+        if catcher_reaches(&frames, t, x, half_width, time_window) {
+            if is_fruit {
+                sim_300 += 1;
+            } else {
+                sim_100 += 1;
+                slider_ticks_hit += 1;
+            }
+            combo += 1;
+            max_combo = max_combo.max(combo);
+        } else {
+            sim_miss += 1;
+            combo = 0;
+        }
+    }
+
+    let catchable = targets.len();
+    let hit_slack = (catchable / 25).max(1);
+    let combo_slack = ((beatmap_max_combo as usize) / 25).max(2) as u32;
+    let achievable_combo_upper = max_combo.saturating_add(combo_slack);
+
+    if expected.passed {
+        // count_300 = fruits caught, count_100 = droplets caught (count_50 = tiny droplets, not simulated).
+        let claimed_caught = usize::from(expected.count_300) + usize::from(expected.count_100);
+        if claimed_caught > sim_300 + sim_100 + hit_slack {
+            return Err(ReplayError::SimulationMismatch(
+                "claimed caught fruits/droplets exceed simulated catcher positions",
+            ));
+        }
+        if u32::from(expected.max_combo) > achievable_combo_upper {
+            return Err(ReplayError::SimulationMismatch(
+                "claimed max_combo exceeds simulated achievable combo",
+            ));
+        }
+    }
+
+    let simulated_accuracy = if catchable > 0 {
+        ((sim_300 + sim_100) as f64 / (catchable as f64)) * 100.0
+    } else {
+        100.0
+    };
+
+    Ok(ReplaySimulationResult {
+        tier: ReplayVerificationTier::SimulatedVerified,
+        simulated_300: sim_300,
+        simulated_100: sim_100,
+        simulated_50: 0,
+        simulated_miss: sim_miss,
+        simulated_combo: max_combo,
+        achievable_combo_upper,
+        simulated_accuracy,
+        simulated_score: (sim_300 * 300 + sim_100 * 100) as i64,
+        score_upper_bound: i64::MAX,
+        circles_simulated,
+        sliders_simulated,
+        slider_ticks_hit,
+        slider_ticks_total,
+        slider_repeats_hit: 0,
+        slider_repeats_total,
+        spinners_simulated,
+        total_objects: map.hit_objects.len(),
+        note: "catch catcher position and fruit/droplet simulation verified against .osu",
+        object_time_span_ms: match (map.hit_objects.first(), map.hit_objects.last()) {
+            (Some(f), Some(l)) => Some((f.start_time as i64, l.start_time as i64)),
+            _ => None,
+        },
+    })
+}
+
+/// Evaluates decoded replay frames against the original `.osu` beatmap for all four native modes
+/// (`osu!standard`, `osu!taiko`, `osu!catch`, and `osu!mania`).
 ///
 /// Limitations (explicitly tracked via [`ReplayVerificationTier`]):
 /// - Stack offsets (`stack_leniency`), ScoreV1 notelock overlaps, and sub-frame spinner RPM precision
 ///   are approximated with conservative tolerances (`hit_slack`, `+8.0px` stack allowance).
-/// - Non-osu!standard modes (`taiko`/`catch`/`mania`) and `Autopilot` return `StructuralOnly`.
+/// - Converted `osu!standard` beatmaps played in another mode, `Autopilot`, and empty inputs return `StructuralOnly`.
 ///   A non-standard beatmap diff submitted under a different mode is rejected here
 ///   (raw LZMA frames carry no mode byte); osu!standard diffs may convert to any mode.
 /// - `Relax` omits player click edges (`keys == 0`), so it verifies cursor & slider-follow reachability only (`CursorSimulated`).
@@ -599,13 +977,22 @@ pub fn simulate_replay_against_beatmap(
         .map_err(|_| ReplayError::MalformedOsr("unreadable .osu beatmap"))?;
     let total_objects = map.hit_objects.len();
 
-    if map.mode == GameMode::Mania
-        && expected.mode == 3
-        && (expected.mods & (MOD_RELAX | MOD_AUTOPILOT)) == 0
+    if (expected.mods & (MOD_RELAX | MOD_AUTOPILOT)) == 0
         && total_objects > 0
         && !verified.frames.is_empty()
     {
-        return simulate_mania(&map, verified, expected, beatmap_max_combo);
+        match (map.mode, expected.mode) {
+            (GameMode::Taiko, 1) => {
+                return simulate_taiko(&map, verified, expected, beatmap_max_combo);
+            }
+            (GameMode::Catch, 2) => {
+                return simulate_catch(&map, verified, expected, beatmap_max_combo);
+            }
+            (GameMode::Mania, 3) => {
+                return simulate_mania(&map, verified, expected, beatmap_max_combo);
+            }
+            _ => {}
+        }
     }
     if map.mode != GameMode::Osu
         || expected.mode != 0
@@ -648,7 +1035,7 @@ pub fn simulate_replay_against_beatmap(
             slider_repeats_total: 0,
             spinners_simulated: 0,
             total_objects,
-            note: "simulation skipped for non-standard mode, autopilot, or empty object list",
+            note: "simulation skipped for converted beatmap, autopilot, or empty object list",
             object_time_span_ms: None,
         });
     }

@@ -3,9 +3,9 @@
 An all-in-one **osu!stable** private server compiled into a **single binary**:
 
 - **Bancho Protocol Server** (`crates/bancho-protocol`, `crates/server`) — Login, presence (252-country mapping + Cloudflare GeoIP), chat & channels, in-game commands (`!help`, `/np`, `!rs`, `!top`, `!stats`, `!with`, `!roll`, `!sync`, `!rank`, `!announce`, `!setrole`), friends, spectator mode, multiplayer rooms + referee commands + match history, medals, clans, and optional Discord score-feed webhook.
-- **Score Submission, Replays & osu!direct** (`crates/core`, `crates/server`) — Rijndael-256 CBC decryption, mirror caching (`catboy.best` / `osu.direct`) with negative cache & atomic MD5 verification, **rosu-pp** calculation, `.osr` simulation & heuristic flag queue, isolated `osu!standard (RX)` leaderboards, and in-game osu!direct search.
+- **Score Submission, Replays & osu!direct** (`crates/core`, `crates/server`) — Rijndael-256 CBC decryption, mirror caching (`catboy.best` / `osu.direct`) with negative cache & atomic MD5 verification, **rosu-pp** calculation, 4-mode `.osr` simulation (`osu!standard`, `Taiko`, `Catch`, and `Mania`) & heuristic flag queue, isolated `osu!standard (RX)` leaderboards, and in-game osu!direct search.
 - **Embedded SQLite & Role System** (`crates/core`) — **SQLite** (WAL mode, compile-time embedded migrations `0001`–`0010`), Argon2id + MD5 auth, SHA-256 persisted web sessions, invite codes, password reset tokens, and bitflag roles (`Owner`, `Admin`, `Mod`, `BAT`, `Supporter`, `Player`).
-- **Web Server & Embedded React SPA** (`crates/server`, `frontend/`) — **Axum** backend + **React / TypeScript / Vite** SPA bundled into the binary via `rust-embed`, with security headers/CSP, global & RX leaderboards, beatmap browser, player profiles (`#1 First Places`, avatars/banners), rank requests, and Staff Panel queues.
+- **Web Server & Embedded React SPA** (`crates/server`, `frontend/`) — **Axum** backend + **React / TypeScript / Vite** SPA bundled into the binary via `rust-embed`, with security headers/CSP, global & RX leaderboards, beatmap browser, player profiles (`#1 First Places`, avatars/banners), Canvas Replay Viewer, live SSE score feed (`/api/scores/stream`), Prometheus `/metrics`, account JSON export & self-deletion, rank requests, and Staff Panel queues.
 
 ## Project Structure
 
@@ -153,5 +153,3 @@ This project is built with the following open-source libraries, tools, and proto
 Licensed under the [MIT License](LICENSE).
 
 > **Disclaimer:** `osu!RustMambo` is an independent community project and is not affiliated with or endorsed by ppy Pty Ltd or osu!.
-
-Mania (mode 3) replays are simulated (column key bitmask) and can be SimulatedVerified/ranked; Taiko/Catch remain StructuralOnly beta/unranked. Live score feed: GET /api/scores/stream (SSE). Metrics: GET /metrics (staff or metrics_token_file). Replay viewer data: GET /api/replays/{id}/data.

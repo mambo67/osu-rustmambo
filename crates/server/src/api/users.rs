@@ -551,20 +551,10 @@ pub async fn export_my_data(State(state): State<AppState>, headers: HeaderMap) -
         Err(r) => return r,
     };
     let mut stats = Vec::new();
-    let mut scores = Vec::new();
     let mut history = Vec::new();
     for mode in 0..4 {
         if let Ok(Some(st)) = state.db.get_user_stats(me.id, mode).await {
             stats.push(serde_json::json!({"mode":mode,"stats":st}));
-        }
-        if let Ok(list) = state
-            .db
-            .get_user_recent_scores_for_ruleset(me.id, mode, false, 200)
-            .await
-        {
-            for s in list {
-                scores.push(serde_json::json!({"mode": mode, "rx": false, "score": s}));
-            }
         }
         if let Ok(h) = state.db.get_rank_history(me.id, mode, false).await {
             if !h.is_empty() {
@@ -573,26 +563,33 @@ pub async fn export_my_data(State(state): State<AppState>, headers: HeaderMap) -
         }
     }
     let rx = state.db.get_user_stats_rx(me.id).await.ok().flatten();
-    if let Ok(rx_scores) = state
-        .db
-        .get_user_recent_scores_for_ruleset(me.id, 0, true, 200)
-        .await
-    {
-        for s in rx_scores {
-            scores.push(serde_json::json!({"mode": 0, "rx": true, "score": s}));
-        }
-    }
     if let Ok(rx_hist) = state.db.get_rank_history(me.id, 0, true).await {
         if !rx_hist.is_empty() {
             history.push(serde_json::json!({"mode": 0, "rx": true, "points": rx_hist}));
         }
     }
+    let scores: Vec<serde_json::Value> = state
+        .db
+        .list_user_scores_for_export(me.id, 10_000)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|s| {
+            let is_rx = s.mode == 0 && osu_aio_core::is_relax_mod(s.mods);
+            serde_json::json!({"mode": s.mode, "rx": is_rx, "score": s})
+        })
+        .collect();
     let medals = state.db.list_user_medals(me.id).await.unwrap_or_default();
     let clan = state.db.get_user_clan(me.id).await.ok().flatten();
     let friends = state.db.list_friends(me.id).await.unwrap_or_default();
     let match_scores = state
         .db
-        .list_user_match_scores(me.id, 200)
+        .list_user_match_scores(me.id, 10_000)
+        .await
+        .unwrap_or_default();
+    let rank_requests = state
+        .db
+        .list_user_rank_requests_for_export(me.id, 1_000)
         .await
         .unwrap_or_default();
     let body = serde_json::json!({
@@ -605,6 +602,7 @@ pub async fn export_my_data(State(state): State<AppState>, headers: HeaderMap) -
         "rank_history": history,
         "friends": friends,
         "match_scores": match_scores,
+        "rank_requests": rank_requests,
     });
     let mut res = Json(body).into_response();
     if let Ok(cd) = HeaderValue::from_str(&format!(

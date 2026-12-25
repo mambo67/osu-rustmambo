@@ -70,8 +70,8 @@ export function ConnectGuideCard({
         <li>Open a shortcut or terminal for <code>osu!.exe</code> with the flag above.</li>
         <li>Sign in inside osu!stable using your server username and password.</li>
         <li>
-          Play ranked osu!standard beatmaps without unranked mods to earn verified PP (
-          <code>simulated_verified</code>).
+          Play ranked beatmaps in osu!standard, Taiko, Catch, or Mania without unranked mods to earn
+          verified PP (<code>simulated_verified</code>).
         </li>
       </ol>
 

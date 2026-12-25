@@ -652,6 +652,47 @@ impl Database {
             .await
     }
 
+    /// Returns a player's scores across all modes and rulesets for account export,
+    /// without duplicating `osu!standard` Relax plays.
+    pub async fn list_user_scores_for_export(
+        &self,
+        user_id: i64,
+        limit: i64,
+    ) -> Result<Vec<UserScoreEntry>, CoreError> {
+        let relax_pred = RELAX_SQL.as_str();
+        let vanilla_pred = VANILLA_SQL.as_str();
+        let sql = format!(
+            "SELECT
+                s.id,
+                s.beatmap_md5,
+                b.set_id AS beatmap_set_id,
+                COALESCE(b.artist || ' - ' || b.title, s.beatmap_md5) AS beatmap_title,
+                COALESCE(b.version, 'Unknown') AS beatmap_version,
+                s.mode,
+                s.score,
+                s.max_combo,
+                s.mods,
+                s.grade,
+                s.accuracy,
+                s.pp,
+                s.status,
+                s.verification_status,
+                CASE WHEN s.mode = 0 AND (s.mods & 128) != 0 THEN ({relax_pred}) ELSE ({vanilla_pred}) END AS ranking_eligible,
+                s.created_at, s.replay_hash
+             FROM scores s
+             LEFT JOIN beatmaps b ON b.md5 = s.beatmap_md5
+             WHERE s.user_id = ?1
+             ORDER BY s.id DESC
+             LIMIT ?2"
+        );
+        let rows = sqlx::query_as::<_, UserScoreEntry>(&sql)
+            .bind(user_id)
+            .bind(limit.clamp(1, 10_000))
+            .fetch_all(&self.pool)
+            .await?;
+        Ok(rows)
+    }
+
     /// Returns the latest ranking-eligible public score activities for Vanilla (`rx=false`) or Standard Relax (`rx=true`).
     pub async fn get_recent_eligible_scores_for_ruleset(
         &self,
