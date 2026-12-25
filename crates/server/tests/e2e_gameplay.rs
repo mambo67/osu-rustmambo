@@ -1563,3 +1563,217 @@ async fn submit_score_allows_over_2mb_and_rejects_over_10mb() {
         .unwrap();
     assert_eq!(res.status(), 413);
 }
+
+#[tokio::test]
+async fn e2e_taiko_and_catch_simulated_verified_leaderboards() {
+    let env = spawn_test_server("taiko_catch_sim").await;
+    let client = reqwest::Client::new();
+
+    let reg = client
+        .post(format!("{}/api/auth/register", env.base_url))
+        .json(&serde_json::json!({
+            "username": "TaikoCatchQA",
+            "email": "taikocatch@example.com",
+            "password": "password123"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reg.status(), 201);
+    let pass_md5 = md5_hex(b"password123");
+
+    // Helper to build encrypted multipart submission for any mode.
+    let submit_mode = |map_md5: &str,
+                       mode: u8,
+                       c300: i64,
+                       c100: i64,
+                       max_combo: i64,
+                       replay_lzma: &[u8]| {
+        let payload = format!(
+            "{map_md5}:TaikoCatchQA:chk:{c300}:{c100}:0:0:0:0:250000:{max_combo}:True:X:0:True:{mode}:20250101"
+        );
+        let mut key = [0u8; 32];
+        key.copy_from_slice(&"osu!-scoreburgr---------20250101".as_bytes()[..32]);
+        let iv = [9u8; 32];
+        let cipher = rijndael256::encrypt_cbc_pkcs7(payload.as_bytes(), &key, &iv);
+        let score_b64 = BASE64.encode(&cipher);
+        let iv_b64 = BASE64.encode(iv);
+        let boundary = "----tc-e2e-boundary";
+        let mut raw = Vec::new();
+        for (name, val) in [
+            ("score", score_b64.as_str()),
+            ("iv", iv_b64.as_str()),
+            ("osuver", "20250101"),
+            ("pass", pass_md5.as_str()),
+            ("bmk", map_md5),
+        ] {
+            raw.extend_from_slice(
+                format!(
+                    "--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{val}\r\n"
+                )
+                .as_bytes(),
+            );
+        }
+        raw.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"score\"; filename=\"replay\"\r\nContent-Type: application/octet-stream\r\n\r\n"
+            )
+            .as_bytes(),
+        );
+        raw.extend_from_slice(replay_lzma);
+        raw.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+        (format!("multipart/form-data; boundary={boundary}"), raw)
+    };
+
+    // 1. Seed a ranked native Taiko (mode=1) beatmap (8 alternating Don/Kat hits).
+    let taiko_osu = "osu file format v14\n\
+        [General]\nMode: 1\n\
+        [Metadata]\nTitle: Taiko E2E\nArtist: QA\nCreator: QA\nVersion: Oni\n\
+        [Difficulty]\nHPDrainRate:5\nCircleSize:4\nOverallDifficulty:6\nApproachRate:5\nSliderMultiplier:1.4\nSliderTickRate:1\n\
+        [TimingPoints]\n0,500,4,1,0,100,1,0\n\
+        [HitObjects]\n\
+        256,192,1000,1,0,0:0:0:0:\n\
+        256,192,1250,1,2,0:0:0:0:\n\
+        256,192,1500,1,0,0:0:0:0:\n\
+        256,192,1750,1,8,0:0:0:0:\n\
+        256,192,2000,1,0,0:0:0:0:\n\
+        256,192,2250,1,2,0:0:0:0:\n\
+        256,192,2500,1,0,0:0:0:0:\n\
+        256,192,2750,1,8,0:0:0:0:\n";
+    let taiko_md5 = md5_hex(taiko_osu.as_bytes());
+    std::fs::write(
+        env.base_dir.join("data/beatmaps/990101.osu"),
+        taiko_osu.as_bytes(),
+    )
+    .unwrap();
+    env.db
+        .upsert_beatmap(&BeatmapRecord {
+            id: 990101,
+            set_id: 990100,
+            md5: taiko_md5.clone(),
+            artist: "QA".to_string(),
+            title: "Taiko E2E".to_string(),
+            version: "Oni".to_string(),
+            creator: "QA".to_string(),
+            mode: 1,
+            status: 2,
+            stars: 2.5,
+            max_combo: 8,
+            bpm: 120.0,
+        })
+        .await
+        .unwrap();
+
+    let taiko_replay = compress_lzma(
+        "0|0|0|0,1000|0|0|1,50|0|0|0,200|0|0|2,50|0|0|0,200|0|0|4,50|0|0|0,200|0|0|8,50|0|0|0,200|0|0|1,50|0|0|0,200|0|0|2,50|0|0|0,200|0|0|4,50|0|0|0,200|0|0|8,50|0|0|0,-12345|0|0|0",
+    );
+    let (ct1, body1) = submit_mode(&taiko_md5, 1, 8, 0, 8, &taiko_replay);
+    let res1 = client
+        .post(format!(
+            "{}/web/osu-submit-modular-selector.php",
+            env.base_url
+        ))
+        .header("content-type", ct1)
+        .body(body1)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res1.status(), 200);
+    let text1 = res1.text().await.unwrap();
+    assert!(
+        !text1.contains("error: no"),
+        "taiko submit rejected: {text1}"
+    );
+
+    // 2. Seed a ranked native Catch (mode=2) beatmap (8 fruits spaced across playfield).
+    let catch_osu = "osu file format v14\n\
+        [General]\nMode: 2\n\
+        [Metadata]\nTitle: Catch E2E\nArtist: QA\nCreator: QA\nVersion: Rain\n\
+        [Difficulty]\nHPDrainRate:5\nCircleSize:4\nOverallDifficulty:8\nApproachRate:9\nSliderMultiplier:1.4\nSliderTickRate:1\n\
+        [TimingPoints]\n0,500,4,1,0,100,1,0\n\
+        [HitObjects]\n\
+        80,192,1000,1,0,0:0:0:0:\n\
+        420,192,1400,1,0,0:0:0:0:\n\
+        100,192,1800,1,0,0:0:0:0:\n\
+        400,192,2200,1,0,0:0:0:0:\n\
+        120,192,2600,1,0,0:0:0:0:\n\
+        380,192,3000,1,0,0:0:0:0:\n\
+        140,192,3400,1,0,0:0:0:0:\n\
+        360,192,3800,1,0,0:0:0:0:\n";
+    let catch_md5 = md5_hex(catch_osu.as_bytes());
+    std::fs::write(
+        env.base_dir.join("data/beatmaps/990202.osu"),
+        catch_osu.as_bytes(),
+    )
+    .unwrap();
+    env.db
+        .upsert_beatmap(&BeatmapRecord {
+            id: 990202,
+            set_id: 990200,
+            md5: catch_md5.clone(),
+            artist: "QA".to_string(),
+            title: "Catch E2E".to_string(),
+            version: "Rain".to_string(),
+            creator: "QA".to_string(),
+            mode: 2,
+            status: 2,
+            stars: 2.5,
+            max_combo: 8,
+            bpm: 120.0,
+        })
+        .await
+        .unwrap();
+
+    let catch_replay = compress_lzma(
+        "0|256|0|0,1000|80|0|0,400|420|0|1,400|100|0|1,400|400|0|1,400|120|0|1,400|380|0|1,400|140|0|1,400|360|0|1,-12345|0|0|0",
+    );
+    let (ct2, body2) = submit_mode(&catch_md5, 2, 8, 0, 8, &catch_replay);
+    let res2 = client
+        .post(format!(
+            "{}/web/osu-submit-modular-selector.php",
+            env.base_url
+        ))
+        .header("content-type", ct2)
+        .body(body2)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res2.status(), 200);
+    let text2 = res2.text().await.unwrap();
+    assert!(
+        !text2.contains("error: no"),
+        "catch submit rejected: {text2}"
+    );
+
+    // Verify DB verification_status == simulated_verified, pp > 0.0, and both leaderboards list TaikoCatchQA.
+    let pool = sqlx::SqlitePool::connect(&format!(
+        "sqlite://{}",
+        env.base_dir.join("data/test.db").display()
+    ))
+    .await
+    .unwrap();
+    for mode in [1_i64, 2_i64] {
+        let (v_status, pp): (String, f64) =
+            sqlx::query_as("SELECT verification_status, pp FROM scores WHERE mode = ?1 LIMIT 1")
+                .bind(mode)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(v_status, "simulated_verified", "mode={mode}");
+        assert!(pp > 0.0, "mode={mode} expected pp > 0, got {pp}");
+
+        let lb: Value = client
+            .get(format!("{}/api/leaderboard?mode={mode}", env.base_url))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let arr = lb.as_array().expect("leaderboard array");
+        assert!(
+            arr.iter().any(|p| p["username"] == "TaikoCatchQA"),
+            "TaikoCatchQA missing from mode={mode} leaderboard: {lb}"
+        );
+    }
+}

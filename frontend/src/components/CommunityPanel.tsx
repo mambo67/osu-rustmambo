@@ -35,9 +35,9 @@ export function CommunityPanel({ stats }: CommunityPanelProps) {
         ) : (
           <ul className="community-list">
             <li>
-              <strong>osu!standard Verification Active:</strong> Passed No-Mod and ranked mod
-              plays are verified against the cached <code>.osu</code> beatmap via replay
-              simulation (<code>simulated_verified</code>).
+              <strong>4-Mode Replay Verification Active:</strong> Passed plays in osu!standard,
+              Taiko, Catch, and Mania are verified against the cached <code>.osu</code> beatmap via
+              replay simulation (<code>simulated_verified</code>).
             </li>
             <li>
               <strong>Fair Ranking Policy:</strong> Unverified plays stay in history. Eligible Relax plays
