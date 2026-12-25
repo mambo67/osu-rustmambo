@@ -5,7 +5,7 @@ export interface AdminStatus {
   text: string;
 }
 
-export type AdminBusy = "role" | "beatmap" | "sync" | "restrict" | null;
+export type AdminBusy = "role" | "beatmap" | "sync" | "restrict" | "reverify" | null;
 
 export type VerificationStatus =
   | "simulated_verified"

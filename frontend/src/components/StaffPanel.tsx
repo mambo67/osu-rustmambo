@@ -38,6 +38,7 @@ interface StaffPanelProps {
   onRoleChange: (userId: number, role: RoleName) => void;
   onBeatmapStatusChange: (md5: string, status: number) => void;
   onSyncAllBeatmaps: () => void;
+  onReverifyLegacyScores?: () => void;
   invites?: InviteCodeRow[];
   issuedResetToken?: { username: string; token: string } | null;
   onCreateInvite?: () => void;
@@ -62,6 +63,7 @@ export function StaffPanel({
   onRoleChange,
   onBeatmapStatusChange,
   onSyncAllBeatmaps,
+  onReverifyLegacyScores,
   invites = [],
   issuedResetToken = null,
   onCreateInvite,
@@ -163,14 +165,26 @@ export function StaffPanel({
             Manage player roles, beatmap ranked statuses, and Bancho sync
           </div>
         </div>
-        <button
-          type="button"
-          className="btn primary"
-          onClick={onSyncAllBeatmaps}
-          disabled={busy}
-        >
-          {adminBusy === "sync" ? "Syncing..." : "Sync Beatmaps"}
-        </button>
+        <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+          {onReverifyLegacyScores && (
+            <button
+              type="button"
+              className="btn"
+              onClick={onReverifyLegacyScores}
+              disabled={busy}
+            >
+              {adminBusy === "reverify" ? "Re-verifying..." : "Re-verify Legacy Scores"}
+            </button>
+          )}
+          <button
+            type="button"
+            className="btn primary"
+            onClick={onSyncAllBeatmaps}
+            disabled={busy}
+          >
+            {adminBusy === "sync" ? "Syncing..." : "Sync Beatmaps"}
+          </button>
+        </div>
       </div>
 
       {adminStatus && (
