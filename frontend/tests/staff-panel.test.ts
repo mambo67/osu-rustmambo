@@ -666,4 +666,66 @@ test("error paths, busy concurrency guard, and 401 session expiry behave safely"
     await until(() => !(doc.body.textContent ?? "").includes("Owner Control Panel"));
     assert.match(doc.body.textContent ?? "", /Log In|Login|Sign In/i);
   });
+
+  await t.test("re-verify legacy scores shows summary, refreshes audit log, and surfaces 409", async (sub) => {
+    let reverifyCalls = 0;
+    let auditRows: Array<Record<string, unknown>> = [];
+
+    const { doc } = app(sub, (url, _init, method) => {
+      if (url === "/api/auth/me") return Response.json({ user: makeUsers()[1] });
+      if (url === "/api/admin/users") return Response.json(makeUsers());
+      if (url === "/api/admin/audit?limit=50" || url === "/api/admin/audit") {
+        return Response.json(auditRows);
+      }
+      if (url === "/api/admin/scores/reverify" && method === "POST") {
+        reverifyCalls++;
+        if (reverifyCalls === 1) {
+          auditRows = [
+            {
+              id: 1,
+              actor_id: 2,
+              actor_username: "OwnerUser",
+              action: "reverify_legacy_scores",
+              target_type: "scores",
+              target_id: "legacy_structural_only",
+              details: "scanned=4 promoted=2 skipped_missing_files=1 failed_simulation=1 affected_maps=2",
+              created_at: "2026-12-25 10:00:00",
+            },
+          ];
+          return Response.json({
+            scanned: 4,
+            promoted: 2,
+            skipped_missing_files: 1,
+            failed_simulation: 1,
+            affected_maps: 2,
+          });
+        }
+        return Response.json(
+          { error: "legacy score re-verification is already running" },
+          { status: 409 },
+        );
+      }
+      return undefined;
+    });
+
+    await until(() => (doc.body.textContent ?? "").includes("TargetPlayer"));
+    const panel = staffSection(doc);
+    const btn = buttonByText(doc, "Re-verify Legacy Scores", panel);
+    assert.ok(btn, "Re-verify Legacy Scores button should be visible");
+
+    btn.click();
+    await until(() =>
+      (panel.textContent ?? "").includes(
+        "Re-verified 4 legacy score(s): promoted 2, skipped 1 missing file(s), 1 failed simulation.",
+      ),
+    );
+    await until(() => (panel.textContent ?? "").includes("reverify_legacy_scores"));
+    assert.equal(reverifyCalls, 1);
+
+    buttonByText(doc, "Re-verify Legacy Scores", panel)!.click();
+    await until(() =>
+      (panel.textContent ?? "").includes("legacy score re-verification is already running"),
+    );
+    assert.equal(reverifyCalls, 2);
+  });
 });

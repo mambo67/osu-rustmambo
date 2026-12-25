@@ -178,6 +178,10 @@ pub fn build_router(state: AppState) -> Router {
             "/admin/beatmaps/{md5}/status",
             patch(api::admin_update_beatmap_status),
         )
+        .route(
+            "/admin/scores/reverify",
+            post(api::admin_reverify_legacy_scores),
+        )
         .fallback(api::not_found);
 
     let osu_web_routes = Router::new()

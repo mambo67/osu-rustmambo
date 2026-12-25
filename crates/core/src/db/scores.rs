@@ -6,11 +6,11 @@ use crate::medals::{evaluate_medals, medal_by_id, MedalEntry, MedalScoreInput};
 use crate::models::{
     is_relax_mod, is_score_ranking_eligible, is_score_rx_ranking_eligible, AdminAuditEntry,
     BeatmapDifficulty, BeatmapRecord, BeatmapScoreEntry, BeatmapSearchRow, ChannelRecord,
-    ClanMemberEntry, ClanSummary, FriendEntry, GradeCounts, LeaderboardEntry, MatchGameEntry,
-    MatchHistoryEntry, MatchScoreEntry, NewMatchScore, NewScoreInput, PpRecalcScoreRow,
-    RankHistoryPoint, RankRequestEntry, RecentScoreActivity, ReplayScoreMetadata, ScoreDetail,
-    ScoreFlagEntry, ScoreSubmissionOutcome, ServerOverviewStats, UserRecord, UserScoreEntry,
-    UserStatsRecord, PRIV_FULL_OWNER, PRIV_PLAYER,
+    ClanMemberEntry, ClanSummary, FriendEntry, GradeCounts, LeaderboardEntry,
+    LegacyReverifyCandidate, MatchGameEntry, MatchHistoryEntry, MatchScoreEntry, NewMatchScore,
+    NewScoreInput, PpRecalcScoreRow, RankHistoryPoint, RankRequestEntry, RecentScoreActivity,
+    ReplayScoreMetadata, ScoreDetail, ScoreFlagEntry, ScoreSubmissionOutcome, ServerOverviewStats,
+    UserRecord, UserScoreEntry, UserStatsRecord, PRIV_FULL_OWNER, PRIV_PLAYER, UNRANKED_MODS_MASK,
 };
 use crate::CoreError;
 
@@ -1031,6 +1031,137 @@ impl Database {
             Ok(applied) => {
                 tx.commit().await?;
                 Ok(applied)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Lists passed legacy `structural_only` native non-standard scores (`mode IN (1, 2, 3)`
+    /// matching `beatmaps.mode = scores.mode`, excluding BanchoBot and unranked mods) for
+    /// staff-triggered replay re-verification.
+    pub async fn list_legacy_reverify_candidates(
+        &self,
+        mode: Option<i64>,
+        limit: i64,
+    ) -> Result<Vec<LegacyReverifyCandidate>, CoreError> {
+        let rows = sqlx::query_as::<_, LegacyReverifyCandidate>(
+            "SELECT
+                s.id AS score_id,
+                s.user_id,
+                u.username,
+                b.id AS beatmap_id,
+                s.beatmap_md5,
+                b.status AS beatmap_status,
+                s.mode,
+                s.score,
+                s.max_combo,
+                s.count_300,
+                s.count_100,
+                s.count_50,
+                s.count_geki,
+                s.count_katu,
+                s.count_miss,
+                s.mods,
+                s.replay_hash
+             FROM scores s
+             JOIN users u ON u.id = s.user_id
+             JOIN beatmaps b ON b.md5 = s.beatmap_md5
+             WHERE s.verification_status = 'structural_only'
+               AND s.status IN (1, 2)
+               AND s.user_id != 1
+               AND s.mode IN (1, 2, 3)
+               AND b.mode = s.mode
+               AND (s.mods & ?1) = 0
+               AND (?2 IS NULL OR s.mode = ?2)
+             ORDER BY s.id ASC
+             LIMIT ?3",
+        )
+        .bind(UNRANKED_MODS_MASK)
+        .bind(mode)
+        .bind(limit.clamp(1, 2000))
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows)
+    }
+
+    /// Atomically promotes re-verified legacy `structural_only` scores to `simulated_verified`,
+    /// recomputing PP only for beatmaps currently Ranked/Approved, refreshing PBs and player stats
+    /// for every affected beatmap, and recording an admin audit log row.
+    /// Returns `(promoted_count, affected_maps_count)`.
+    pub async fn apply_legacy_score_reverification(
+        &self,
+        actor_id: i64,
+        promotions: &[(i64, String, f64)],
+        scanned: usize,
+        skipped_missing_files: usize,
+        failed_simulation: usize,
+    ) -> Result<(usize, usize), CoreError> {
+        use std::collections::{BTreeSet, HashMap};
+
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let result: Result<(usize, usize), CoreError> = async {
+            let mut status_cache: HashMap<String, Option<i64>> = HashMap::new();
+            let mut promoted: usize = 0;
+            let mut affected_maps: BTreeSet<String> = BTreeSet::new();
+
+            for (score_id, md5, computed_pp) in promotions {
+                let status = if let Some(cached) = status_cache.get(md5) {
+                    *cached
+                } else {
+                    let s: Option<i64> =
+                        sqlx::query_scalar("SELECT status FROM beatmaps WHERE md5 = ?1")
+                            .bind(md5)
+                            .fetch_optional(&mut *tx)
+                            .await?;
+                    status_cache.insert(md5.clone(), s);
+                    s
+                };
+                let final_pp = if matches!(status, Some(2) | Some(3)) {
+                    *computed_pp
+                } else {
+                    0.0
+                };
+                let res = sqlx::query(
+                    "UPDATE scores
+                     SET verification_status = 'simulated_verified', pp = ?3
+                     WHERE id = ?1 AND beatmap_md5 = ?2 AND verification_status = 'structural_only'",
+                )
+                .bind(score_id)
+                .bind(md5)
+                .bind(final_pp)
+                .execute(&mut *tx)
+                .await?;
+                if res.rows_affected() > 0 {
+                    promoted += 1;
+                    affected_maps.insert(md5.clone());
+                }
+            }
+
+            for md5 in &affected_maps {
+                Self::refresh_map_players(&mut tx, md5).await?;
+            }
+
+            let details = format!(
+                "scanned={scanned} promoted={promoted} skipped_missing_files={skipped_missing_files} failed_simulation={failed_simulation} affected_maps={}",
+                affected_maps.len()
+            );
+            sqlx::query(
+                "INSERT INTO admin_audit_logs (actor_id, action, target_type, target_id, details)
+                 VALUES (?1, 'reverify_legacy_scores', 'scores', 'legacy_structural_only', ?2)",
+            )
+            .bind(actor_id)
+            .bind(details)
+            .execute(&mut *tx)
+            .await?;
+
+            Ok((promoted, affected_maps.len()))
+        }
+        .await;
+
+        match result {
+            Ok(counts) => {
+                tx.commit().await?;
+                Ok(counts)
             }
             Err(e) => Err(e),
         }
