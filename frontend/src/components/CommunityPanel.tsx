@@ -1,3 +1,4 @@
+import { useI18n } from "../i18n";
 import type { ServerStats } from "../types";
 
 interface CommunityPanelProps {
@@ -5,13 +6,14 @@ interface CommunityPanelProps {
 }
 
 export function CommunityPanel({ stats }: CommunityPanelProps) {
+  const { t } = useI18n();
   const announcements = stats?.announcements?.filter((a) => a.trim().length > 0) ?? [];
   const discordUrl = stats?.discord_url?.trim() || null;
 
   return (
     <section className="card">
       <div className="section-head" style={{ marginBottom: 10 }}>
-        <h2 style={{ margin: 0, fontSize: 18 }}>Community &amp; Rules</h2>
+        <h2 style={{ margin: 0, fontSize: 18 }}>{t("communityRules")}</h2>
         {discordUrl && (
           <a
             className="btn btn-sm primary"
@@ -19,13 +21,13 @@ export function CommunityPanel({ stats }: CommunityPanelProps) {
             target="_blank"
             rel="noopener noreferrer"
           >
-            Join Discord
+            {t("joinDiscord")}
           </a>
         )}
       </div>
 
       <div className="community-block">
-        <div className="community-label">Announcements</div>
+        <div className="community-label">{t("announcements")}</div>
         {announcements.length > 0 ? (
           <ul className="community-list">
             {announcements.map((item, idx) => (
@@ -48,7 +50,7 @@ export function CommunityPanel({ stats }: CommunityPanelProps) {
       </div>
 
       <div className="community-block" style={{ marginTop: 12 }}>
-        <div className="community-label">Server Rules</div>
+        <div className="community-label">{t("serverRules")}</div>
         <ul className="community-list">
           <li>No cheated clients, timewarp, relax bots, or replay editing on competitive maps.</li>
           <li>One account per player; shared or automated spam accounts are restricted.</li>

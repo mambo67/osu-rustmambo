@@ -99,6 +99,7 @@ function app(
     textAlign: "",
     scale: (...args: unknown[]) => canvasCalls.push({ op: "scale", args }),
     fillRect: (...args: unknown[]) => canvasCalls.push({ op: "fillRect", args }),
+    strokeRect: (...args: unknown[]) => canvasCalls.push({ op: "strokeRect", args }),
     beginPath: () => canvasCalls.push({ op: "beginPath", args: [] }),
     moveTo: (...args: unknown[]) => canvasCalls.push({ op: "moveTo", args }),
     lineTo: (...args: unknown[]) => canvasCalls.push({ op: "lineTo", args }),
@@ -607,4 +608,164 @@ test("ReplayViewerModal flips HR hit objects, draws keys, handles controls, Esca
       "Replay unavailable",
     ),
   );
+});
+
+test("ReplayViewerModal renders Taiko, Catch, and Mania (incl. hold & Mirror) canvases", async (t) => {
+  const owner = {
+    id: 1,
+    username: "Owner",
+    email: "owner@example.com",
+    country: "TH",
+    privileges: 127,
+    role: "owner",
+    restricted: false,
+  };
+  let activePayload: Record<string, unknown> = {};
+
+  const { doc, window, canvasCalls } = app(
+    t,
+    (url) => {
+      if (url === "/api/auth/me") return Response.json({ user: owner });
+      if (url === "/api/admin/users") return Response.json([owner]);
+      if (url === "/api/admin/flags") {
+        return Response.json({
+          flags: [
+            {
+              id: 8,
+              score_id: 99,
+              user_id: 3,
+              username: "ModeQA",
+              country: "TH",
+              user_restricted: false,
+              user_role: "player",
+              beatmap_md5: "00112233445566778899aabbccddeeff",
+              artist: "QA",
+              title: "Multi",
+              version: "Diff",
+              mode: 1,
+              mods: 0,
+              pp: 50,
+              accuracy: 99,
+              max_combo: 10,
+              grade: "S",
+              has_replay: true,
+              flag_type: "test",
+              severity: "low",
+              details: "qa",
+              status: "pending",
+              created_at: "2026-12-27 00:00:00",
+            },
+          ],
+        });
+      }
+      if (url === "/api/replays/99/data") return Response.json(activePayload);
+      return undefined;
+    },
+    { token: "owner-tok" },
+  );
+
+  await until(() => Boolean(buttonByText(doc, "Inspect Replay")));
+
+  // 1. Taiko (mode 1)
+  activePayload = {
+    score: { id: 99, username: "ModeQA", mode: 1, accuracy: 99.0, max_combo: 10 },
+    beatmap: {
+      circle_radius: 30,
+      approach_time_ms: 600,
+      mods: 0,
+      hit_objects: [
+        { x: 256, y: 192, time: 300, type: "circle", hit_sound: 0 },
+        { x: 256, y: 192, time: 500, type: "circle", hit_sound: 2 },
+      ],
+    },
+    frames: [
+      [0, 0, 0, 1],
+      [500, 0, 0, 2],
+    ],
+  };
+  canvasCalls.length = 0;
+  buttonByText(doc, "Inspect Replay")!.click();
+  await until(() => canvasCalls.some((c) => c.op === "fillText"));
+  let texts = canvasCalls.filter((c) => c.op === "fillText").map((c) => String(c.args[0]));
+  for (const label of ["L-Kat", "L-Don", "R-Don", "R-Kat"]) {
+    assert.ok(texts.includes(label), `Taiko missing key label ${label}`);
+  }
+  assert.ok(canvasCalls.filter((c) => c.op === "arc").length >= 3, "expected Taiko receptor + Don/Kat arcs");
+  window.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Escape" }));
+  await until(() => !doc.querySelector('[role="dialog"][aria-label="Replay viewer"]'));
+
+  // 2. Catch (mode 2)
+  activePayload = {
+    score: { id: 99, username: "ModeQA", mode: 2 },
+    beatmap: {
+      cs: 4,
+      circle_radius: 30,
+      approach_time_ms: 800,
+      catcher_width: 97,
+      mods: 0,
+      hit_objects: [{ x: 180, y: 192, time: 400, type: "circle" }],
+    },
+    frames: [
+      [0, 200, 0, 1],
+      [500, 180, 0, 0],
+    ],
+  };
+  canvasCalls.length = 0;
+  buttonByText(doc, "Inspect Replay")!.click();
+  await until(() => canvasCalls.some((c) => c.op === "fillText"));
+  texts = canvasCalls.filter((c) => c.op === "fillText").map((c) => String(c.args[0]));
+  assert.ok(texts.includes("DASH"), "Catch missing DASH badge");
+  assert.ok(canvasCalls.some((c) => c.op === "fillRect" && c.args[2] === 97), "expected Catch plate width 97");
+  window.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Escape" }));
+  await until(() => !doc.querySelector('[role="dialog"][aria-label="Replay viewer"]'));
+
+  // 3. Mania 4K (mode 3) with hold note and Mirror mod (1 << 30)
+  activePayload = {
+    score: { id: 99, username: "ModeQA", mode: 3 },
+    beatmap: {
+      cs: 4,
+      key_count: 4,
+      circle_radius: 30,
+      approach_time_ms: 600,
+      mods: 1 << 30,
+      hit_objects: [{ x: 64, y: 192, time: 200, type: "hold", end_time: 600 }],
+    },
+    frames: [
+      [0, 8, 0, 0],
+      [500, 8, 0, 0],
+    ],
+  };
+  canvasCalls.length = 0;
+  buttonByText(doc, "Inspect Replay")!.click();
+  await until(() => canvasCalls.some((c) => c.op === "fillText"));
+  texts = canvasCalls.filter((c) => c.op === "fillText").map((c) => String(c.args[0]));
+  for (const lane of ["1", "2", "3", "4"]) {
+    assert.ok(texts.includes(lane), `Mania missing lane label ${lane}`);
+  }
+  // Under Mirror mod, col 0 (x=64) flips to col 3 (laneX = 148 + 3*54 + 2 = 312).
+  assert.ok(
+    canvasCalls.some((c) => c.op === "fillRect" && c.args[0] === 312 && c.args[2] === 50),
+    `expected mirrored Mania note in lane 4 (x=312), got ${JSON.stringify(canvasCalls.filter((c) => c.op === "fillRect"))}`,
+  );
+});
+
+test("language toggle switches web portal between EN and TH and persists", async (t) => {
+  const { doc, window } = app(t, () => undefined);
+  await until(() => (doc.body.textContent ?? "").includes("Global Leaderboard"));
+
+  const thBtn = buttonByText(doc, "ไทย");
+  assert.ok(thBtn, "ไทย language toggle button should exist");
+  thBtn.click();
+
+  await until(() => window.localStorage.getItem("osu_lang") === "th");
+  await until(() => (doc.body.textContent ?? "").includes("อันดับโลก"));
+  assert.match(doc.body.textContent ?? "", /ผู้เล่นออนไลน์/);
+  assert.match(doc.body.textContent ?? "", /ชุมชนและกฎเซิร์ฟเวอร์/);
+  assert.match(doc.body.textContent ?? "", /เข้าสู่ระบบ/);
+
+  const enBtn = buttonByText(doc, "EN");
+  assert.ok(enBtn, "EN language toggle button should exist");
+  enBtn.click();
+  await until(() => (doc.body.textContent ?? "").includes("Global Leaderboard"));
+  assert.equal(window.localStorage.getItem("osu_lang"), "en");
 });
