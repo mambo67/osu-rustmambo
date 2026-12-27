@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { fetchFriends } from "../api";
+import { useI18n } from "../i18n";
 import type { FriendEntry } from "../types";
 import { CountryChip, RoleBadge } from "./Badges";
 
@@ -11,6 +12,7 @@ interface Props {
 }
 
 export function FriendsPanel({ token, avatar, onOpenPlayer, refreshRevision = 0 }: Props) {
+  const { t } = useI18n();
   const [friends, setFriends] = useState<FriendEntry[] | null>(null);
   const [error, setError] = useState("");
 
@@ -29,18 +31,16 @@ export function FriendsPanel({ token, avatar, onOpenPlayer, refreshRevision = 0 
   return (
     <section className="card friends-panel">
       <div className="section-head" style={{ marginBottom: 10 }}>
-        <h2 style={{ margin: 0, fontSize: 18 }}>Friends{friends ? ` (${friends.length})` : ""}</h2>
+        <h2 style={{ margin: 0, fontSize: 18 }}>{t("friends")}{friends ? ` (${friends.length})` : ""}</h2>
       </div>
       {error ? (
         <div className="msg err" role="alert">
           Failed to load friends: {error}
         </div>
       ) : !friends ? (
-        <p role="status">Loading friends…</p>
+        <p role="status">{t("loadingFriends")}</p>
       ) : friends.length === 0 ? (
-        <div className="empty-state">
-          No friends yet. Open a player profile and choose + Add Friend.
-        </div>
+        <div className="empty-state">{t("noFriends")}</div>
       ) : (
         <ul className="online-list">
           {friends.map((f) => (
@@ -52,10 +52,10 @@ export function FriendsPanel({ token, avatar, onOpenPlayer, refreshRevision = 0 
                   <strong>{f.username}</strong>
                 </button>
                 <RoleBadge role={f.role} />
-                {f.mutual && <span className="mutual-pill">Mutual</span>}
+                {f.mutual && <span className="mutual-pill">{t("mutual")}</span>}
               </div>
               <span className={`presence-pill ${f.online ? "online" : "offline"}`}>
-                {f.online ? "Online" : "Offline"}
+                {f.online ? t("online") : t("offline")}
               </span>
             </li>
           ))}

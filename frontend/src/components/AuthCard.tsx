@@ -1,5 +1,6 @@
 import { useState, type FormEvent } from "react";
 import { readResponseJson } from "../api";
+import { useI18n } from "../i18n";
 import type { ServerStats } from "../types";
 
 interface AuthCardProps {
@@ -55,6 +56,7 @@ export function AuthCard({
   onStatusMsg,
   onSubmit,
 }: AuthCardProps) {
+  const { t } = useI18n();
   const [resetBusy, setResetBusy] = useState(false);
   return (
     <section className="card">
@@ -64,20 +66,20 @@ export function AuthCard({
           className={`btn ${authTab === "login" ? "active" : ""}`}
           onClick={() => onTabChange("login")}
         >
-          Login
+          {t("login")}
         </button>
         <button
           type="button"
           className={`btn ${authTab === "register" ? "active" : ""}`}
           onClick={() => onTabChange("register")}
         >
-          Register
+          {t("register")}
         </button>
       </div>
 
       <form className="form" onSubmit={onSubmit}>
         <input
-          placeholder="Username"
+          placeholder={t("username")}
           autoComplete="username"
           value={username}
           onChange={(e) => onUsernameChange(e.target.value)}
@@ -86,7 +88,7 @@ export function AuthCard({
         {authTab === "register" && (
           <input
             type="email"
-            placeholder="Email"
+            placeholder={t("email")}
             autoComplete="email"
             value={email}
             onChange={(e) => onEmailChange(e.target.value)}
@@ -95,9 +97,7 @@ export function AuthCard({
         )}
         <input
           type="password"
-          placeholder={
-            authTab === "register" ? "Password (at least 8 characters)" : "Password"
-          }
+          placeholder={authTab === "register" ? t("passwordMin8") : t("password")}
           minLength={authTab === "register" ? 8 : undefined}
           autoComplete={authTab === "register" ? "new-password" : "current-password"}
           value={password}
@@ -106,7 +106,7 @@ export function AuthCard({
         />
         {authTab === "register" && stats?.require_invite && (
           <input
-            placeholder="Invite Code"
+            placeholder={t("inviteCode")}
             value={inviteCode}
             onChange={(e) => onInviteCodeChange(e.target.value)}
             required
@@ -114,18 +114,14 @@ export function AuthCard({
         )}
         {authTab === "register" && (
           <input
-            placeholder="Country (e.g. TH)"
+            placeholder={t("countryPlaceholder")}
             maxLength={2}
             value={country}
             onChange={(e) => onCountryChange(e.target.value.toUpperCase())}
           />
         )}
         <button className="btn primary" type="submit" disabled={authBusy}>
-          {authBusy
-            ? "Submitting..."
-            : authTab === "login"
-              ? "Login"
-              : "Create Account"}
+          {authBusy ? t("submitting") : authTab === "login" ? t("login") : t("createAccount")}
         </button>
         {statusMsg && (
           <div className={`msg ${statusMsg.ok ? "ok" : "err"}`}>{statusMsg.text}</div>
@@ -134,7 +130,7 @@ export function AuthCard({
       {authTab === "login" && (
         <div style={{ marginTop: 10 }}>
           <button type="button" className="btn" onClick={onToggleResetForm}>
-            {showResetForm ? "Hide password reset" : "Reset password with token"}
+            {showResetForm ? t("hideReset") : t("resetWithToken")}
           </button>
           {showResetForm && (
             <form
@@ -174,20 +170,20 @@ export function AuthCard({
               }}
             >
               <input
-                placeholder="Reset token"
+                placeholder={t("resetTokenPlaceholder")}
                 value={resetToken}
                 onChange={(e) => onResetTokenChange(e.target.value)}
                 required
               />
               <input
                 type="password"
-                placeholder="New password (8–128 chars)"
+                placeholder={t("newPasswordRange")}
                 value={resetNewPassword}
                 onChange={(e) => onResetNewPasswordChange(e.target.value)}
                 required
               />
               <button className="btn" type="submit" disabled={resetBusy}>
-                {resetBusy ? "Resetting..." : "Apply new password"}
+                {resetBusy ? t("resetting") : t("applyNewPassword")}
               </button>
             </form>
           )}

@@ -7,6 +7,7 @@ import {
   joinClan,
   leaveClan,
 } from "../api";
+import { useI18n } from "../i18n";
 import type { ClanDetail, ClanSummary } from "../types";
 import { formatScoreNumber, formatUtcTimestamp } from "../utils";
 import { ClanTag, CountryChip, RoleBadge } from "./Badges";
@@ -24,6 +25,7 @@ export function ClansView({
   refreshRevision,
   onOpenPlayer,
 }: ClansViewProps) {
+  const { t } = useI18n();
   const [clans, setClans] = useState<ClanSummary[]>([]);
   const [detail, setDetail] = useState<ClanDetail | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -100,8 +102,8 @@ export function ClansView({
     <section className="card clans-view">
       <div className="section-head" style={{ marginBottom: 12 }}>
         <div>
-          <h2 style={{ margin: 0, fontSize: 18 }}>Clans</h2>
-          <div className="muted">Ranked by total member PP</div>
+          <h2 style={{ margin: 0, fontSize: 18 }}>{t("clans")}</h2>
+          <div className="muted">{t("clansSub")}</div>
         </div>
       </div>
 
@@ -119,7 +121,7 @@ export function ClansView({
       {detail ? (
         <div className="clan-detail">
           <button type="button" className="btn btn-sm" onClick={() => setDetail(null)}>
-            Back to Clans
+            {t("backToClans")}
           </button>
           <h3 className="clan-detail-title">
             <ClanTag tag={detail.tag} /> {detail.name}
@@ -146,7 +148,7 @@ export function ClansView({
                   )
                 }
               >
-                Join Clan
+                {t("joinClan")}
               </button>
             )}
             {token && myClanId === detail.id && (
@@ -164,7 +166,7 @@ export function ClansView({
                   )
                 }
               >
-                Leave Clan
+                {t("leaveClan")}
               </button>
             )}
             {token && isOwner && (
@@ -183,7 +185,7 @@ export function ClansView({
                   )
                 }
               >
-                Disband Clan
+                {t("disbandClan")}
               </button>
             )}
           </div>
@@ -191,10 +193,10 @@ export function ClansView({
             <table>
               <thead>
                 <tr>
-                  <th>Player</th>
-                  <th>Clan Role</th>
+                  <th>{t("player")}</th>
+                  <th>{t("clanRole")}</th>
                   <th>PP</th>
-                  <th>Status</th>
+                  <th>{t("status")}</th>
                 </tr>
               </thead>
               <tbody>
@@ -216,7 +218,7 @@ export function ClansView({
                     </td>
                     <td>{m.clan_role}</td>
                     <td className="num">{m.pp.toFixed(0)}pp</td>
-                    <td>{m.online ? "Online" : "Offline"}</td>
+                    <td>{m.online ? t("online") : t("offline")}</td>
                   </tr>
                 ))}
               </tbody>
@@ -231,16 +233,16 @@ export function ClansView({
                 <tr>
                   <th>#</th>
                   <th>Clan</th>
-                  <th>Owner</th>
-                  <th>Members</th>
-                  <th>Total PP</th>
+                  <th>{t("owner")}</th>
+                  <th>{t("members")}</th>
+                  <th>{t("totalPp")}</th>
                 </tr>
               </thead>
               <tbody>
                 {clans.length === 0 ? (
                   <tr>
                     <td colSpan={5}>
-                      <div className="empty-state">No clans yet — create the first one!</div>
+                      <div className="empty-state">{t("noClans")}</div>
                     </td>
                   </tr>
                 ) : (

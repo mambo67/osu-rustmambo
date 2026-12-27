@@ -387,7 +387,10 @@ pub async fn replay_data(
                     let p: Vec<&str> = line.split(',').collect();
                     if p.len() >= 5 {
                         let typ = p[3].parse::<i64>().unwrap_or(0);
-                        let kind = if typ & 8 != 0 {
+                        let hit_sound = p[4].parse::<i64>().unwrap_or(0);
+                        let kind = if typ & 128 != 0 {
+                            "hold"
+                        } else if typ & 8 != 0 {
                             "spinner"
                         } else if typ & 2 != 0 {
                             "slider"
@@ -408,25 +411,33 @@ pub async fn replay_data(
                         }
                         if kind == "spinner" && p.len() >= 6 {
                             end = p[5].parse::<i64>().ok();
+                        } else if kind == "hold" && p.len() >= 6 {
+                            end = p[5].split(':').next().and_then(|s| s.parse::<i64>().ok());
                         }
-                        objects.push(serde_json::json!({"x":p[0].parse::<f64>().unwrap_or(0.0),"y":p[1].parse::<f64>().unwrap_or(0.0),"time":p[2].parse::<i64>().unwrap_or(0),"type":kind,"curve":curve,"end_time":end}));
+                        objects.push(serde_json::json!({"x":p[0].parse::<f64>().unwrap_or(0.0),"y":p[1].parse::<f64>().unwrap_or(0.0),"time":p[2].parse::<i64>().unwrap_or(0),"type":kind,"curve":curve,"end_time":end,"hit_sound":hit_sound}));
                     }
                 }
             }
         }
     }
-    let mut cs = diff["cs"].as_f64().unwrap_or(5.0);
+    let raw_cs = diff["cs"].as_f64().unwrap_or(5.0);
+    let key_count = (raw_cs.round() as i64).clamp(1, 18);
+    let mut cs = raw_cs;
     let mut ar = diff["ar"].as_f64().unwrap_or(9.0);
-    if detail.mods & 16 != 0 {
-        cs = (cs * 1.3).min(10.0);
-        ar = (ar * 1.4).min(10.0);
-    } else if detail.mods & 2 != 0 {
-        cs *= 0.5;
-        ar *= 0.5;
+    if detail.mode != 3 {
+        if detail.mods & 16 != 0 {
+            cs = (cs * 1.3).min(10.0);
+            ar = (ar * 1.4).min(10.0);
+        } else if detail.mods & 2 != 0 {
+            cs *= 0.5;
+            ar *= 0.5;
+        }
     }
+    let catch_scale = (1.0_f64 - 0.7_f64 * ((cs - 5.0) / 5.0)).abs();
+    let catcher_width = 106.75 * catch_scale * 0.8;
     Json(serde_json::json!({
         "score":{"id":detail.id,"user_id":detail.user_id,"username":detail.username,"beatmap_md5":detail.beatmap_md5,"mode":detail.mode,"mods":detail.mods,"score":detail.score,"max_combo":detail.max_combo,"accuracy":detail.accuracy,"rank":detail.grade,"count_300":detail.count_300,"count_100":detail.count_100,"count_50":detail.count_50,"count_miss":detail.count_miss,"verification_status":detail.verification_status,"created_at":detail.created_at},
-        "beatmap":{"cs":cs,"ar":ar,"od":diff["od"],"hp":diff["hp"],"circle_radius":54.4-4.48*cs,"approach_time_ms":if ar<5.0{1800.0-120.0*ar}else{1200.0-150.0*(ar-5.0)},"mods":detail.mods,"hit_objects":objects},
+        "beatmap":{"cs":cs,"ar":ar,"od":diff["od"],"hp":diff["hp"],"circle_radius":54.4-4.48*cs,"approach_time_ms":if ar<5.0{1800.0-120.0*ar}else{1200.0-150.0*(ar-5.0)},"key_count":key_count,"catcher_width":catcher_width,"mods":detail.mods,"hit_objects":objects},
         "frames":frames,"truncated":truncated
     })).into_response()
 }

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { fetchMatch, fetchMatches, fetchMultiplayerRooms } from "../api";
+import { useI18n } from "../i18n";
 import type { MatchHistoryDetail, MatchHistoryEntry, MultiplayerRoom } from "../types";
 import { formatMods } from "../utils";
 import { CountryChip } from "./Badges";
@@ -29,6 +30,7 @@ export function MultiplayerView({
   onOpenPlayer,
   onOpenMap,
 }: MultiplayerViewProps) {
+  const { t } = useI18n();
   const [rooms, setRooms] = useState<MultiplayerRoom[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [loaded, setLoaded] = useState(false);
@@ -74,8 +76,8 @@ export function MultiplayerView({
     <section className="card multiplayer-view">
       <div className="section-head" style={{ marginBottom: 12 }}>
         <div>
-          <h2 style={{ margin: 0, fontSize: 18 }}>Multiplayer</h2>
-          <div className="muted">Live rooms from the in-game lobby</div>
+          <h2 style={{ margin: 0, fontSize: 18 }}>{t("multiplayer")}</h2>
+          <div className="muted">{t("multiplayerSub")}</div>
         </div>
         <span className="muted">{rooms.length} room(s)</span>
       </div>
@@ -87,11 +89,7 @@ export function MultiplayerView({
       )}
 
       {loaded && rooms.length === 0 ? (
-        <div className="empty-state">
-          No multiplayer rooms are open right now. Open osu!stable, go to
-          Play &rarr; Multiplayer, and create a room — it will show up here
-          live.
-        </div>
+        <div className="empty-state">{t("noRooms")}</div>
       ) : (
         <div className="mp-room-list">
           {rooms.map((room) => (
@@ -108,7 +106,7 @@ export function MultiplayerView({
                 <span
                   className={`presence-pill ${room.in_progress ? "online" : "offline"}`}
                 >
-                  {room.in_progress ? "In Progress" : "In Lobby"}
+                  {room.in_progress ? t("inProgress") : t("inLobby")}
                 </span>
               </div>
               <div className="muted mp-room-meta">
@@ -179,9 +177,9 @@ export function MultiplayerView({
         </div>
       )}
 
-      <h3 style={{ margin: "20px 0 8px", fontSize: 15 }}>Match History</h3>
+      <h3 style={{ margin: "20px 0 8px", fontSize: 15 }}>{t("matchHistory")}</h3>
       {history.length === 0 ? (
-        <div className="empty-state">No finished matches yet.</div>
+        <div className="empty-state">{t("noMatches")}</div>
       ) : (
         <div className="mp-room-list">
           {history.map((match) => (

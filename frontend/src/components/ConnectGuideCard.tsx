@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { useI18n } from "../i18n";
 
 interface ConnectGuideCardProps {
   command: string;
@@ -13,6 +14,7 @@ export function ConnectGuideCard({
   isOwner,
   expandedDefault = false,
 }: ConnectGuideCardProps) {
+  const { t } = useI18n();
   const [copied, setCopied] = useState(false);
   const [showTrouble, setShowTrouble] = useState(expandedDefault);
 
@@ -46,12 +48,12 @@ export function ConnectGuideCard({
   return (
     <section className="card">
       <div className="section-head" style={{ marginBottom: 8 }}>
-        <h2 style={{ margin: 0, fontSize: 18 }}>Connect osu!stable</h2>
-        <span className="verif-badge verif-verified">Ready</span>
+        <h2 style={{ margin: 0, fontSize: 18 }}>{t("connectTitle")}</h2>
+        <span className="verif-badge verif-verified">{t("ready")}</span>
       </div>
 
       <p className="muted" style={{ marginTop: 0, marginBottom: 10 }}>
-        Launch your osu!stable client with this exact server flag:
+        {t("connectIntro")}
       </p>
 
       <div className="copy-box">
@@ -61,7 +63,7 @@ export function ConnectGuideCard({
           className={`btn btn-sm ${copied ? "btn-copied" : "primary"}`}
           onClick={handleCopy}
         >
-          {copied ? "Copied!" : "Copy"}
+          {copied ? t("copied") : t("copy")}
         </button>
       </div>
 
@@ -81,7 +83,7 @@ export function ConnectGuideCard({
         style={{ fontSize: 13, marginTop: 6 }}
         onClick={() => setShowTrouble((v) => !v)}
       >
-        {showTrouble ? "Hide troubleshooting tips ▲" : "Connection troubleshooting tips ▼"}
+        {showTrouble ? t("hideTroubleshooting") : t("showTroubleshooting")}
       </button>
 
       {showTrouble && (

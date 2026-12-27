@@ -1,3 +1,4 @@
+import { useI18n } from "../i18n";
 import { CountryChip, RoleBadge } from "./Badges";
 import type { OnlinePlayer } from "../types";
 
@@ -14,16 +15,14 @@ export function OnlinePlayersCard({
   avatar,
   onOpenProfile,
 }: OnlinePlayersCardProps) {
+  const { t } = useI18n();
   return (
     <section className="card">
       <div className="section-head" style={{ marginBottom: 10 }}>
-        <h2 style={{ margin: 0, fontSize: 18 }}>Online Players ({online.length})</h2>
+        <h2 style={{ margin: 0, fontSize: 18 }}>{t("onlinePlayers")} ({online.length})</h2>
       </div>
       {online.length === 0 ? (
-        <div className="empty-state">
-          No players are currently connected on Bancho. Server is online and ready for{" "}
-          <code>osu!stable</code> logins.
-        </div>
+        <div className="empty-state">{t("noOnlinePlayers")}</div>
       ) : (
         <ul className="online-list">
           {online.map((p) => (
@@ -46,7 +45,7 @@ export function OnlinePlayersCard({
                 </button>
                 <RoleBadge role={p.role} />
               </div>
-              <span className="muted">{p.info_text || "Idle"}</span>
+              <span className="muted">{p.info_text || t("idle")}</span>
             </li>
           ))}
         </ul>

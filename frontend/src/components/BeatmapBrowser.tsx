@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { searchBeatmaps } from "../api";
+import { useI18n } from "../i18n";
 import type { BeatmapSearchItem, BeatmapSearchSort } from "../types";
 import {
   beatmapCoverUrl,
@@ -78,6 +79,7 @@ function parseStars(value: string): number | undefined {
 }
 
 export function BeatmapBrowser({ onOpenMap, refreshRevision }: Props) {
+  const { t } = useI18n();
   const [initial] = useState(filtersFromUrl);
   const [text, setText] = useState(initial.text);
   const [mode, setMode] = useState(initial.mode);
@@ -216,7 +218,7 @@ export function BeatmapBrowser({ onOpenMap, refreshRevision }: Props) {
   };
   const chips: Array<{ label: string; active: boolean; onClick: () => void }> = [
     {
-      label: "Has Scores",
+      label: t("hasScores"),
       active: hasScores,
       onClick: () => {
         setHasScores((value) => !value);
@@ -260,10 +262,8 @@ export function BeatmapBrowser({ onOpenMap, refreshRevision }: Props) {
     <section className="card beatmap-browser" aria-label="Beatmaps browser">
       <div className="section-head">
         <div>
-          <h2 style={{ margin: 0, fontSize: 18 }}>Beatmaps</h2>
-          <div className="muted">
-            Browse beatmaps cached on this server and open their leaderboards.
-          </div>
+          <h2 style={{ margin: 0, fontSize: 18 }}>{t("beatmaps")}</h2>
+          <div className="muted">{t("beatmapsSub")}</div>
         </div>
         <span className="muted" role="status">
           {loading ? "Searching…" : `${formatScoreNumber(total)} beatmap${total === 1 ? "" : "s"}`}
@@ -284,19 +284,19 @@ export function BeatmapBrowser({ onOpenMap, refreshRevision }: Props) {
         ))}
         {filtersActive && (
           <button type="button" className="quick-chip quick-chip-reset" onClick={resetFilters}>
-            Reset
+            {t("reset")}
           </button>
         )}
       </div>
 
       <div className="beatmap-filters" role="search">
         <label className="beatmap-filter-search">
-          <span className="muted">Search</span>
+          <span className="muted">{t("search")}</span>
           <input
             type="search"
             autoComplete="off"
             aria-label="Search beatmaps"
-            placeholder="Title, artist, difficulty or mapper…"
+            placeholder={t("searchBeatmapsPlaceholder")}
             value={text}
             onChange={e => {
               setText(e.target.value);
@@ -305,7 +305,7 @@ export function BeatmapBrowser({ onOpenMap, refreshRevision }: Props) {
           />
         </label>
         <label>
-          <span className="muted">Mode</span>
+          <span className="muted">{t("mode")}</span>
           <select
             aria-label="Beatmap mode"
             value={mode}
@@ -314,14 +314,14 @@ export function BeatmapBrowser({ onOpenMap, refreshRevision }: Props) {
               resetPage();
             }}
           >
-            <option value="">All modes</option>
+            <option value="">{t("allModes")}</option>
             {MODE_LABELS.map((label, id) => (
               <option key={id} value={id}>{label}</option>
             ))}
           </select>
         </label>
         <label>
-          <span className="muted">Status</span>
+          <span className="muted">{t("status")}</span>
           <select
             aria-label="Beatmap status"
             value={status}
@@ -330,7 +330,7 @@ export function BeatmapBrowser({ onOpenMap, refreshRevision }: Props) {
               resetPage();
             }}
           >
-            <option value="">All statuses</option>
+            <option value="">{t("allStatuses")}</option>
             {Object.entries(STATUS_LABELS).map(([value, label]) => (
               <option key={value} value={value}>{label}</option>
             ))}
@@ -369,7 +369,7 @@ export function BeatmapBrowser({ onOpenMap, refreshRevision }: Props) {
           />
         </label>
         <label>
-          <span className="muted">Sort</span>
+          <span className="muted">{t("sort")}</span>
           <select
             aria-label="Sort beatmaps"
             value={sort}
@@ -378,11 +378,11 @@ export function BeatmapBrowser({ onOpenMap, refreshRevision }: Props) {
               resetPage();
             }}
           >
-            <option value="default">Ranked first</option>
-            <option value="stars_desc">Highest ★</option>
-            <option value="stars_asc">Lowest ★</option>
-            <option value="bpm_desc">Highest BPM</option>
-            <option value="title_asc">Title A–Z</option>
+            <option value="default">{t("sortDefault")}</option>
+            <option value="stars_desc">{t("sortStarsDesc")}</option>
+            <option value="stars_asc">{t("sortStarsAsc")}</option>
+            <option value="bpm_desc">{t("sortBpmDesc")}</option>
+            <option value="title_asc">{t("sortTitleAsc")}</option>
           </select>
         </label>
       </div>
@@ -393,15 +393,13 @@ export function BeatmapBrowser({ onOpenMap, refreshRevision }: Props) {
         <div className="msg err error-banner" role="alert">
           <span>Beatmap search unavailable: {error}</span>
           <button type="button" className="btn btn-sm" onClick={() => setAttempt(n => n + 1)}>
-            Retry
+            {t("retry")}
           </button>
         </div>
       ) : loading && items.length === 0 ? (
-        <p className="muted" role="status">Loading beatmaps…</p>
+        <p className="muted" role="status">{t("loadingBeatmaps")}</p>
       ) : items.length === 0 ? (
-        <div className="empty-state">
-          No cached beatmaps match these filters yet.
-        </div>
+        <div className="empty-state">{t("noBeatmapsMatch")}</div>
       ) : (
         <div className="beatmap-list">
           {items.map(map => {
@@ -464,7 +462,7 @@ export function BeatmapBrowser({ onOpenMap, refreshRevision }: Props) {
           disabled={offset === 0 || loading}
           onClick={() => setOffset(value => Math.max(0, value - PAGE_SIZE))}
         >
-          ← Prev
+          {t("prev")}
         </button>
         <span className="muted" role="status">
           {total === 0 ? "0 of 0" : `${firstShown}–${lastShown} of ${formatScoreNumber(total)}`}
@@ -475,7 +473,7 @@ export function BeatmapBrowser({ onOpenMap, refreshRevision }: Props) {
           disabled={offset + PAGE_SIZE >= total || loading}
           onClick={() => setOffset(value => value + PAGE_SIZE)}
         >
-          Next →
+          {t("next")}
         </button>
       </div>
     </section>
