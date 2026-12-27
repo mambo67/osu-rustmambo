@@ -1,3 +1,4 @@
+import { useI18n } from "../i18n";
 import { ClanTag, CountryChip, RoleBadge } from "./Badges";
 import { ScoreCard } from "./ScoreCard";
 import type { LeaderboardRow, RecentScoreActivity } from "../types";
@@ -44,6 +45,7 @@ export function LeaderboardCard({
   onOpenProfile,
   onOpenMap,
 }: LeaderboardCardProps) {
+  const { t } = useI18n();
   const activeTab = resolveRulesetTab(mode, rx);
 
   return (
@@ -52,12 +54,10 @@ export function LeaderboardCard({
         <div className="section-head" style={{ marginBottom: 12 }}>
           <div>
             <h2 style={{ margin: 0, fontSize: 18 }}>
-              {activeTab.isRelax ? "osu!standard (RX) Leaderboard" : "Global Leaderboard"}
+              {activeTab.isRelax ? t("rxLeaderboardTitle") : t("globalLeaderboard")}
             </h2>
             <div className="muted">
-              {activeTab.isRelax
-                ? "Isolated Relax PP & score ranking from cursor-simulated RX plays"
-                : "Ranked strictly from verified ranking-eligible plays"}
+              {activeTab.isRelax ? t("rxLeaderboardSub") : t("globalLeaderboardSub")}
             </div>
           </div>
         </div>
@@ -109,13 +109,13 @@ export function LeaderboardCard({
 
         <div className="leaderboard-filter">
           <label>
-            <span className="muted">Country</span>
+            <span className="muted">{t("country")}</span>
             <select
               aria-label="Leaderboard country"
               value={leaderboardCountry}
               onChange={(e) => onCountryChange(e.target.value)}
             >
-              <option value="">All Countries</option>
+              <option value="">{t("allCountries")}</option>
               {[
                 ...new Set([
                   ...POPULAR_COUNTRIES,
@@ -140,7 +140,7 @@ export function LeaderboardCard({
               className="btn btn-sm"
               onClick={() => onCountryChange("")}
             >
-              Reset
+              {t("reset")}
             </button>
           )}
         </div>
@@ -157,11 +157,11 @@ export function LeaderboardCard({
               <thead>
                 <tr>
                   <th>#</th>
-                  <th>Player</th>
+                  <th>{t("player")}</th>
                   <th>PP</th>
                   <th>Acc</th>
-                  <th className="hide-mobile">Ranked Score</th>
-                  <th>Plays</th>
+                  <th className="hide-mobile">{t("rankedScore")}</th>
+                  <th>{t("plays")}</th>
                 </tr>
               </thead>
               <tbody>
@@ -249,14 +249,10 @@ export function LeaderboardCard({
         <div className="section-head" style={{ marginBottom: 12 }}>
           <div>
             <h2 style={{ margin: 0, fontSize: 18 }}>
-              {activeTab.isRelax
-                ? "Recent Eligible Relax Scores"
-                : "Recent Eligible Scores"}
+              {activeTab.isRelax ? t("recentEligibleRxScores") : t("recentEligibleScores")}
             </h2>
             <div className="muted">
-              {activeTab.isRelax
-                ? "Latest 5 cursor-simulated osu!standard (RX) plays across the server"
-                : "Latest 5 verified public plays across the server"}
+              {activeTab.isRelax ? t("recentEligibleRxSub") : t("recentEligibleSub")}
             </div>
           </div>
         </div>
@@ -267,15 +263,9 @@ export function LeaderboardCard({
             <div className="skeleton skeleton-row" />
           </div>
         ) : recentUnavailable ? (
-          <div className="empty-state">
-            Recent scores are unavailable on this server version. Leaderboard and player
-            profiles remain available.
-          </div>
+          <div className="empty-state">{t("recentUnavailable")}</div>
         ) : recentActivity.length === 0 ? (
-          <div className="empty-state">
-            No ranking-eligible plays have been submitted yet. Connect osu!stable and set
-            the first verified score!
-          </div>
+          <div className="empty-state">{t("noRecentScores")}</div>
         ) : (
           <div className="score-list">
             {recentActivity.map((item) => (

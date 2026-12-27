@@ -72,7 +72,7 @@ All JSON error responses use the shape `{ "error": "..." }`. Public endpoints ne
 | `GET /api/scores/stream` | Server-Sent Events (SSE) live score feed (keep-alive every 15s, bounded broadcast buffer) |
 | `GET /api/scores/{id}` | Full public score detail: player, beatmap metadata, hit counts (`300/100/50/Miss`), mods, grade, accuracy, PP, `rx`, verification tier, `ranking_eligible`, `has_replay` (never `email`; BanchoBot scores and unknown ids return `404`) |
 | `GET /api/replays/{score_id}` | Download a stored `.osr` replay |
-| `GET /api/replays/{score_id}/data` | Decoded replay viewer JSON payload (metadata, hit objects, frames capped at 60,000 + `truncated`; restricted players require staff auth) |
+| `GET /api/replays/{score_id}/data` | Decoded 4-mode replay viewer JSON payload (metadata, hit objects incl. `hit_sound` and Mania `hold` notes with `end_time`, `key_count`, `catcher_width`, frames capped at 60,000 + `truncated`; restricted players require staff auth) |
 | `GET /metrics` | Prometheus metrics endpoint (requires staff Bearer session or `metrics_token_file` constant-time token) |
 | `GET /api/users/search?q=&limit=` | Case-insensitive player search (public fields only; BanchoBot excluded) |
 | `GET /api/users/{id}?mode=0..3&rx=1` | Public player profile (never `email`), stats, top and recent scores (with `beatmap_set_id`), plus `bio`, `global_rank`, `country_rank` (same eligibility rules, `null` when Unranked), `grade_counts` (`{ssh, ss, sh, s, a}` from best ranking-eligible PBs), `has_banner`, `rank_history` (daily `{day, global_rank, pp, accuracy}` snapshots, last 90 days), `medals` (unlocked achievements) and `clan` (`{id, tag, name}` or `null`) |

@@ -2094,3 +2094,216 @@ async fn e2e_admin_reverify_legacy_scores() {
     assert_eq!(summary2["promoted"], 0, "summary2={summary2}");
     assert_eq!(summary2["affected_maps"], 0, "summary2={summary2}");
 }
+
+#[tokio::test]
+async fn e2e_replay_data_multimode_fields() {
+    let env = spawn_test_server("replay_data_multimode").await;
+    let client = reqwest::Client::new();
+
+    let reg = client
+        .post(format!("{}/api/auth/register", env.base_url))
+        .json(&serde_json::json!({
+            "username": "ViewerQA",
+            "email": "viewerqa@example.com",
+            "password": "password123"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reg.status(), 201);
+    let user_id = reg.json::<Value>().await.unwrap()["user"]["id"]
+        .as_i64()
+        .unwrap();
+
+    let pool = sqlx::SqlitePool::connect(&format!(
+        "sqlite://{}",
+        env.base_dir.join("data/test.db").display()
+    ))
+    .await
+    .unwrap();
+    let replays_dir = env.base_dir.join("data/replays");
+    std::fs::create_dir_all(&replays_dir).unwrap();
+
+    let insert_score = |md5: &str, mode: i64, mods: i64, replay_lzma: &[u8]| {
+        let pool = pool.clone();
+        let replays_dir = replays_dir.clone();
+        let md5 = md5.to_string();
+        let bytes = replay_lzma.to_vec();
+        async move {
+            let hash = osu_aio_core::auth::sha256_hex(&bytes);
+            let id: i64 = sqlx::query_scalar(
+                "INSERT INTO scores (
+                    beatmap_md5, user_id, score, max_combo,
+                    count_300, count_100, count_50, count_geki, count_katu, count_miss,
+                    perfect, mods, grade, accuracy, pp, status, mode, verification_status, replay_hash
+                 ) VALUES (?1, ?2, 100000, 4, 4, 0, 0, 0, 0, 0, 1, ?3, 'X', 100.0, 10.0, 2, ?4, 'simulated_verified', ?5)
+                 RETURNING id",
+            )
+            .bind(md5)
+            .bind(user_id)
+            .bind(mods)
+            .bind(mode)
+            .bind(hash)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            std::fs::write(replays_dir.join(format!("{id}.osr")), bytes).unwrap();
+            id
+        }
+    };
+
+    // 1. Taiko (mode=1) with Don (0), Kat (2), and Big Kat (12).
+    let taiko_osu = "osu file format v14\n\
+        [General]\nMode: 1\n\
+        [Difficulty]\nHPDrainRate:5\nCircleSize:4\nOverallDifficulty:6\nApproachRate:5\n\
+        [HitObjects]\n\
+        256,192,1000,1,0,0:0:0:0:\n\
+        256,192,1250,1,2,0:0:0:0:\n\
+        256,192,1500,1,12,0:0:0:0:\n";
+    let taiko_md5 = md5_hex(taiko_osu.as_bytes());
+    std::fs::write(
+        env.base_dir.join("data/beatmaps/992101.osu"),
+        taiko_osu.as_bytes(),
+    )
+    .unwrap();
+    env.db
+        .upsert_beatmap(&BeatmapRecord {
+            id: 992101,
+            set_id: 992100,
+            md5: taiko_md5.clone(),
+            artist: "QA".to_string(),
+            title: "Taiko Viewer".to_string(),
+            version: "Oni".to_string(),
+            creator: "QA".to_string(),
+            mode: 1,
+            status: 2,
+            stars: 2.0,
+            max_combo: 3,
+            bpm: 120.0,
+        })
+        .await
+        .unwrap();
+    let taiko_lzma =
+        compress_lzma("0|0|0|0,1000|0|0|1,50|0|0|0,200|0|0|2,50|0|0|0,200|0|0|10,-12345|0|0|0");
+    let taiko_id = insert_score(&taiko_md5, 1, 0, &taiko_lzma).await;
+
+    let t_json: Value = client
+        .get(format!("{}/api/replays/{taiko_id}/data", env.base_url))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(t_json["score"]["mode"], 1);
+    let t_sounds: Vec<i64> = t_json["beatmap"]["hit_objects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|o| o["hit_sound"].as_i64().unwrap())
+        .collect();
+    assert_eq!(t_sounds, vec![0, 2, 12]);
+
+    // 2. Catch (mode=2) with CS=4.
+    let catch_osu = "osu file format v14\n\
+        [General]\nMode: 2\n\
+        [Difficulty]\nHPDrainRate:5\nCircleSize:4\nOverallDifficulty:8\nApproachRate:9\n\
+        [HitObjects]\n\
+        120,192,1000,1,0,0:0:0:0:\n\
+        380,192,1400,1,0,0:0:0:0:\n";
+    let catch_md5 = md5_hex(catch_osu.as_bytes());
+    std::fs::write(
+        env.base_dir.join("data/beatmaps/992202.osu"),
+        catch_osu.as_bytes(),
+    )
+    .unwrap();
+    env.db
+        .upsert_beatmap(&BeatmapRecord {
+            id: 992202,
+            set_id: 992200,
+            md5: catch_md5.clone(),
+            artist: "QA".to_string(),
+            title: "Catch Viewer".to_string(),
+            version: "Rain".to_string(),
+            creator: "QA".to_string(),
+            mode: 2,
+            status: 2,
+            stars: 2.0,
+            max_combo: 2,
+            bpm: 120.0,
+        })
+        .await
+        .unwrap();
+    let catch_lzma =
+        compress_lzma("0|256|0|0,500|200|0|0,500|120|0|0,200|250|0|1,200|380|0|1,-12345|0|0|0");
+    let catch_id = insert_score(&catch_md5, 2, 0, &catch_lzma).await;
+
+    let c_json: Value = client
+        .get(format!("{}/api/replays/{catch_id}/data", env.base_url))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(c_json["score"]["mode"], 2);
+    assert!(c_json["beatmap"]["catcher_width"].as_f64().unwrap() > 60.0);
+
+    // 3. Mania 4K (mode=3) with HR mod (16) and a hold note.
+    let mania_osu = "osu file format v14\n\
+        [General]\nMode: 3\n\
+        [Difficulty]\nHPDrainRate:5\nCircleSize:4\nOverallDifficulty:8\nApproachRate:5\n\
+        [HitObjects]\n\
+        64,192,1000,1,0,0:0:0:0:\n\
+        64,192,1500,128,0,2600:0:0:0:0:\n";
+    let mania_md5 = md5_hex(mania_osu.as_bytes());
+    std::fs::write(
+        env.base_dir.join("data/beatmaps/992303.osu"),
+        mania_osu.as_bytes(),
+    )
+    .unwrap();
+    env.db
+        .upsert_beatmap(&BeatmapRecord {
+            id: 992303,
+            set_id: 992300,
+            md5: mania_md5.clone(),
+            artist: "QA".to_string(),
+            title: "Mania Viewer".to_string(),
+            version: "4K".to_string(),
+            creator: "QA".to_string(),
+            mode: 3,
+            status: 2,
+            stars: 2.0,
+            max_combo: 2,
+            bpm: 120.0,
+        })
+        .await
+        .unwrap();
+    let mania_lzma =
+        compress_lzma("0|0|0|0,1000|1|0|0,50|0|0|0,450|1|0|0,500|1|0|0,600|0|0|0,-12345|0|0|0");
+    let mania_id = insert_score(&mania_md5, 3, 16, &mania_lzma).await;
+
+    let m_json: Value = client
+        .get(format!("{}/api/replays/{mania_id}/data", env.base_url))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(m_json["score"]["mode"], 3);
+    assert_eq!(m_json["beatmap"]["key_count"], 4);
+    let hold_obj = m_json["beatmap"]["hit_objects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|o| o["type"] == "hold")
+        .expect("missing mania hold object");
+    assert_eq!(hold_obj["end_time"], 2600);
+}
