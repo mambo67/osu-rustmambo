@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { useI18n } from "../i18n";
 import {
   avatarError,
   bannerError,
@@ -58,6 +59,7 @@ export function ProfileView({
   onProfileUpdated,
   onAccountDeleted,
 }: ProfileViewProps) {
+  const { t } = useI18n();
   const activeTab = resolveRulesetTab(mode, rx);
   // Local banner override after upload/reset, keyed to the viewed profile so
   // navigating to another player never shows the previous player's banner.
@@ -138,10 +140,10 @@ export function ProfileView({
         </div>
         <div style={{ display: "flex", gap: 8 }}>
           <button type="button" className="btn primary" onClick={onRetry}>
-            Retry
+            {t("retry")}
           </button>
           <button type="button" className="btn" onClick={onClose}>
-            Back to Leaderboard
+            {t("backToLeaderboard")}
           </button>
         </div>
       </section>
@@ -211,27 +213,27 @@ export function ProfileView({
                   <span className="mp-team mp-team-red">Restricted</span>
                 )}
                 <span className={`presence-pill ${profile.online ? "online" : "offline"}`}>
-                  {profile.online ? "Online on Bancho" : "Offline"}
+                  {profile.online ? t("onlineOnBancho") : t("offline")}
                 </span>
               </div>
               <div className="muted">
-                Member since {formatUtcTimestamp(profile.user.created_at)}
+                {t("memberSince")} {formatUtcTimestamp(profile.user.created_at)}
               </div>
               {viewerToken && viewerId !== null && viewerId !== profile.user.id && (
                 <div className="friend-actions">
                   {friendState?.friend ? (
                     <>
                       <span className="btn friend-state" aria-label="Friend status">
-                        ✓ Friends
+                        ✓ {t("friends")}
                       </span>
-                      {friendState.mutual && <span className="mutual-pill">Mutual</span>}
+                      {friendState.mutual && <span className="mutual-pill">{t("mutual")}</span>}
                       <button
                         type="button"
                         className="btn"
                         disabled={friendBusy}
                         onClick={() => void toggleFriend()}
                       >
-                        Remove Friend
+                        {t("removeFriend")}
                       </button>
                     </>
                   ) : (
@@ -241,7 +243,7 @@ export function ProfileView({
                       disabled={friendBusy}
                       onClick={() => void toggleFriend()}
                     >
-                      + Add Friend
+                      {t("addFriend")}
                     </button>
                   )}
                 </div>
@@ -263,7 +265,7 @@ export function ProfileView({
           </div>
 
           <button type="button" className="btn" onClick={onClose}>
-            Back to Leaderboard
+            {t("backToLeaderboard")}
           </button>
         </div>
       </div>
@@ -315,35 +317,35 @@ export function ProfileView({
 
       <div className="profile-stats-grid">
         <div className="mini-stat">
-          <span className="muted">Global Rank</span>
+          <span className="muted">{t("globalRank")}</span>
           <strong>{rankDisplay}</strong>
         </div>
         <div className="mini-stat">
-          <span className="muted">Country Rank</span>
+          <span className="muted">{t("countryRank")}</span>
           <strong>{countryRankDisplay}</strong>
         </div>
         <div className="mini-stat">
-          <span className="muted">Performance</span>
+          <span className="muted">{t("performance")}</span>
           <strong>{pp > 0 ? `${pp.toFixed(pp < 10 ? 2 : 0)}pp` : "0pp"}</strong>
         </div>
         <div className="mini-stat">
-          <span className="muted">Accuracy</span>
+          <span className="muted">{t("accuracy")}</span>
           <strong>{accDisplay}</strong>
         </div>
         <div className="mini-stat">
-          <span className="muted">Play Count</span>
+          <span className="muted">{t("playCount")}</span>
           <strong>{formatScoreNumber(playcount)}</strong>
         </div>
         <div className="mini-stat">
-          <span className="muted">Ranked Score</span>
+          <span className="muted">{t("rankedScore")}</span>
           <strong>{formatScoreNumber(rankedScore)}</strong>
         </div>
         <div className="mini-stat">
-          <span className="muted">Total Score</span>
+          <span className="muted">{t("totalScore")}</span>
           <strong>{formatScoreNumber(totalScore)}</strong>
         </div>
         <div className="mini-stat">
-          <span className="muted">First Places (#1)</span>
+          <span className="muted">{t("firstPlaces")}</span>
           <strong>{formatScoreNumber(profile.first_place_count ?? 0)}</strong>
         </div>
       </div>
@@ -368,7 +370,7 @@ export function ProfileView({
       {profile.user.bio && profile.user.bio.trim() !== "" && (
         <div className="profile-section about-me">
           <div className="section-head">
-            <h3>About Me</h3>
+            <h3>{t("aboutMe")}</h3>
           </div>
           <p className="bio-text">{profile.user.bio}</p>
         </div>
@@ -376,11 +378,11 @@ export function ProfileView({
 
       <div className="profile-section medals-section">
         <div className="section-head">
-          <h3>Medals</h3>
+          <h3>{t("medals")}</h3>
           <span className="muted">{(profile.medals ?? []).length} unlocked</span>
         </div>
         {(profile.medals ?? []).length === 0 ? (
-          <div className="empty-state">No medals yet — pass a beatmap to earn your first!</div>
+          <div className="empty-state">{t("noMedals")}</div>
         ) : (
           <ul className="medal-grid">
             {(profile.medals ?? []).map((medal) => (
@@ -413,7 +415,7 @@ export function ProfileView({
             aria-expanded={showSettings}
             onClick={() => setShowSettings((v) => !v)}
           >
-            Account Settings
+            {t("account")}
           </button>
           {showSettings && (
             <AccountSettings
@@ -430,7 +432,7 @@ export function ProfileView({
 
       <div className="profile-section">
         <div className="section-head">
-          <h3>Top Plays (Ranking-Eligible)</h3>
+          <h3>{t("topPlays")}</h3>
           <span className="muted">{profile.top_scores.length} play(s)</span>
         </div>
         {profile.top_scores.length === 0 ? (
@@ -463,8 +465,8 @@ export function ProfileView({
       </div>
 
       <div className="profile-section">
-        <div className="section-head"><h3>First Place (#1) Plays</h3><span className="muted">First Places (#1): {profile.first_place_count ?? 0}</span></div>
-        {!profile.first_places?.length ? <div className="empty-state">No #1 first places yet.</div> :
+        <div className="section-head"><h3>{t("firstPlacePlays")}</h3><span className="muted">{t("firstPlaces")}: {profile.first_place_count ?? 0}</span></div>
+        {!profile.first_places?.length ? <div className="empty-state">{t("noFirstPlaces")}</div> :
           <div className="score-list">{profile.first_places.map((s) => <ScoreCard key={s.id} score={s} onOpenMap={onOpenMap} onOpenPlayer={() => {}} />)}</div>}
       </div>
       <div className="profile-section">

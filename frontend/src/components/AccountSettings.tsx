@@ -92,7 +92,7 @@ export function AccountSettings({
 
   return (
     <div className="account-settings">
-      <h3>Account Settings</h3>
+      <h3>{t("account")}</h3>
       <div className="settings-form">
         <label>
           Bio
@@ -108,7 +108,7 @@ export function AccountSettings({
           {bioLength} / 500
         </div>
         <label>
-          Country
+          {t("country")}
           <input
             aria-label="Country"
             value={country}
@@ -119,7 +119,7 @@ export function AccountSettings({
         </label>
         <div>
           <button type="button" className="btn primary" disabled={profileBusy} onClick={() => void saveProfile()}>
-            Save Profile
+            {t("saveProfile")}
           </button>
           <span className="muted" role="status"> {profileStatus}</span>
           {profileError && (
@@ -128,9 +128,9 @@ export function AccountSettings({
         </div>
       </div>
       <div className="settings-form">
-        <h4>Change Password</h4>
+        <h4>{t("changePassword")}</h4>
         <label>
-          Current Password
+          {t("currentPassword")}
           <input
             aria-label="Current Password"
             type="password"
@@ -140,7 +140,7 @@ export function AccountSettings({
           />
         </label>
         <label>
-          New Password
+          {t("newPassword")}
           <input
             aria-label="New Password"
             type="password"
@@ -150,7 +150,7 @@ export function AccountSettings({
           />
         </label>
         <label>
-          Confirm New Password
+          {t("confirmNewPassword")}
           <input
             aria-label="Confirm New Password"
             type="password"
@@ -161,7 +161,7 @@ export function AccountSettings({
         </label>
         <div>
           <button type="button" className="btn primary" disabled={passwordBusy} onClick={() => void savePassword()}>
-            Change Password
+            {t("changePassword")}
           </button>
           <span className="muted" role="status"> {passwordStatus}</span>
           {passwordError && (
@@ -201,14 +201,14 @@ export function AccountSettings({
         <h4>{t("dangerZone")}</h4>
         <input
           aria-label="Confirm username"
-          placeholder="Type your username"
+          placeholder={t("typeUsername")}
           value={delUser}
           onChange={(e) => setDelUser(e.target.value)}
         />
         <input
           aria-label="Delete password"
           type="password"
-          placeholder="Password"
+          placeholder={t("password")}
           value={delPass}
           onChange={(e) => setDelPass(e.target.value)}
         />

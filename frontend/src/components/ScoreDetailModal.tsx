@@ -64,9 +64,9 @@ export function ScoreDetailModal({ scoreId, onClose, onOpenMap, onOpenPlayer }: 
     >
       <div className="modal-card" role="dialog" aria-modal="true" aria-label="Score details">
         <div className="section-head">
-          <h3>Score Details</h3>
+          <h3>{t("scoreDetails")}</h3>
           <button type="button" className="btn btn-sm" onClick={onClose}>
-            Close
+            {t("close")}
           </button>
         </div>
         {error ? (
@@ -74,7 +74,7 @@ export function ScoreDetailModal({ scoreId, onClose, onOpenMap, onOpenPlayer }: 
             Failed to load score: {error}
           </div>
         ) : !detail ? (
-          <p role="status">Loading score…</p>
+          <p role="status">{t("loadingScore")}</p>
         ) : (
           <>
             {cover && <img className="score-detail-cover" src={cover} alt="" loading="lazy" />}
@@ -99,26 +99,26 @@ export function ScoreDetailModal({ scoreId, onClose, onOpenMap, onOpenPlayer }: 
                 <strong>{detail.pp.toFixed(detail.pp < 10 ? 2 : 0)}pp</strong>
               </div>
               <div className="mini-stat">
-                <span className="muted">Accuracy</span>
+                <span className="muted">{t("accuracy")}</span>
                 <strong>{detail.accuracy.toFixed(2)}%</strong>
               </div>
               <div className="mini-stat">
-                <span className="muted">Combo</span>
+                <span className="muted">{t("combo")}</span>
                 <strong>
                   {detail.max_combo}x
                   {detail.beatmap_max_combo ? ` / ${detail.beatmap_max_combo}x` : ""}
                 </strong>
               </div>
               <div className="mini-stat">
-                <span className="muted">Score</span>
+                <span className="muted">{t("score")}</span>
                 <strong>{formatScoreNumber(detail.score)}</strong>
               </div>
               <div className="mini-stat">
-                <span className="muted">Mods</span>
+                <span className="muted">{t("mods")}</span>
                 <strong>{formatMods(detail.mods)}</strong>
               </div>
               <div className="mini-stat">
-                <span className="muted">Played</span>
+                <span className="muted">{t("played")}</span>
                 <strong>{formatUtcTimestamp(detail.created_at)}</strong>
               </div>
             </div>
@@ -140,7 +140,7 @@ export function ScoreDetailModal({ scoreId, onClose, onOpenMap, onOpenPlayer }: 
             </div>
             <div className="score-detail-meta">
               <VerificationBadge status={detail.verification_status} />
-              {!detail.ranking_eligible && <span className="eligibility-pill">Unranked</span>}
+              {!detail.ranking_eligible && <span className="eligibility-pill">{t("unranked")}</span>}
             </div>
             <div className="modal-actions">
               {onOpenMap && (
@@ -152,7 +152,7 @@ export function ScoreDetailModal({ scoreId, onClose, onOpenMap, onOpenPlayer }: 
                     onOpenMap(detail.beatmap_md5, detail.mode, detail.rx);
                   }}
                 >
-                  Open Beatmap
+                  {t("openBeatmap")}
                 </button>
               )}
               {onOpenPlayer && (
@@ -164,7 +164,7 @@ export function ScoreDetailModal({ scoreId, onClose, onOpenMap, onOpenPlayer }: 
                     onOpenPlayer(detail.user_id);
                   }}
                 >
-                  Open Player
+                  {t("openPlayer")}
                 </button>
               )}
               {detail.has_replay && (
@@ -173,7 +173,7 @@ export function ScoreDetailModal({ scoreId, onClose, onOpenMap, onOpenPlayer }: 
                   href={`/api/replays/${detail.id}`}
                   download={`osu-rustmambo-replay-${detail.id}.osr`}
                 >
-                  Download .osr
+                  {t("downloadOsr")}
                 </a>
               )}
               {detail.has_replay && (

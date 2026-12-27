@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { loadBeatmap } from "../api";
+import { useI18n } from "../i18n";
 import type { BeatmapBoard } from "../types";
 import {
   RULESET_TABS,
@@ -28,6 +29,7 @@ interface Props {
 }
 
 export function BeatmapView({ md5, mode, rx, onMode, onOpenDifficulty, onPlayer, onBack, viewerToken }: Props) {
+  const { t } = useI18n();
   const [data, setData] = useState<BeatmapBoard | null>(null);
   const [error, setError] = useState("");
   const [notCached, setNotCached] = useState(false);
@@ -65,8 +67,8 @@ export function BeatmapView({ md5, mode, rx, onMode, onOpenDifficulty, onPlayer,
     return (
       <section className="card map-board">
         <div className="section-head">
-          <h2>Beatmap Leaderboard</h2>
-          <button className="btn" onClick={onBack}>← Back</button>
+          <h2>{t("beatmapLeaderboard")}</h2>
+          <button className="btn" onClick={onBack}>{t("back")}</button>
         </div>
         <div className="empty-state map-not-cached" role="status">
           <h3>Beatmap Metadata Not Cached / Unsubmitted</h3>
@@ -89,8 +91,8 @@ export function BeatmapView({ md5, mode, rx, onMode, onOpenDifficulty, onPlayer,
   return (
     <section className="card map-board">
       <div className="section-head">
-        <h2>Beatmap Leaderboard</h2>
-        <button className="btn" onClick={onBack}>← Back</button>
+        <h2>{t("beatmapLeaderboard")}</h2>
+        <button className="btn" onClick={onBack}>{t("back")}</button>
       </div>
       {map && (
         <div
@@ -134,12 +136,12 @@ export function BeatmapView({ md5, mode, rx, onMode, onOpenDifficulty, onPlayer,
               {["Pending", "Pending", "Ranked", "Approved", "Qualified", "Loved"][map.status] ?? "Unranked"}
             </span>
             <span className={`star-pill ${starRatingClass(map.stars)}`}>★ {map.stars.toFixed(2)}</span>
-            <span>Mapped by {map.creator}</span>
+            <span>{t("mappedBy")} {map.creator}</span>
             <span>{Math.round(map.bpm)} BPM</span>
             <span>{formatScoreNumber(map.max_combo)}× max combo</span>
             {map.set_id > 0 && (
               <a className="btn btn-sm" href={`/d/${map.set_id}`}>
-                ↓ Download .osz
+                {t("downloadOsz")}
               </a>
             )}
           </div>
@@ -149,7 +151,7 @@ export function BeatmapView({ md5, mode, rx, onMode, onOpenDifficulty, onPlayer,
         <div className="profile-section">
           <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
             {(data?.pending_rank_request || rankSent) ? (
-              <span className="map-status">Rank Request Pending</span>
+              <span className="map-status">{t("rankRequestPending")}</span>
             ) : (
               <>
                 <select
@@ -165,7 +167,7 @@ export function BeatmapView({ md5, mode, rx, onMode, onOpenDifficulty, onPlayer,
                   maxLength={140}
                   value={rankNote}
                   onChange={e => setRankNote(e.target.value)}
-                  placeholder="Note (optional)"
+                  placeholder={t("noteOptional")}
                 />
                 <button
                   type="button"
@@ -188,7 +190,7 @@ export function BeatmapView({ md5, mode, rx, onMode, onOpenDifficulty, onPlayer,
                     }
                   }}
                 >
-                  Request Rank
+                  {t("requestRank")}
                 </button>
               </>
             )}
@@ -204,12 +206,12 @@ export function BeatmapView({ md5, mode, rx, onMode, onOpenDifficulty, onPlayer,
       </div>
       {tab.experimental && <p className="notice-banner">{tab.statusTag} · Structural replay checks only.</p>}
       {map && [4,5].includes(map.status) && <p className="muted">Map scores only. These plays do not count toward global ranking.</p>}
-      {error ? <div role="alert">{error} <button className="btn" onClick={() => setAttempt(n => n+1)}>Retry</button></div>
-        : !data ? <p role="status">Loading beatmap…</p>
+      {error ? <div role="alert">{error} <button className="btn" onClick={() => setAttempt(n => n+1)}>{t("retry")}</button></div>
+        : !data ? <p role="status">{t("loadingBeatmap")}</p>
         : !data.scores.length ? <div className="empty-state">No scores yet for {tab.label}.</div>
         : <div className="map-scroll" tabIndex={0} role="region" aria-label="Beatmap scores">
           <table>
-            <thead><tr>{["Rank","Player","Grade","Score","Accuracy","Combo","Mods","PP","Verification","Replay","Details"].map(h => <th key={h}>{h}</th>)}</tr></thead>
+            <thead><tr>{[t("rank"),t("player"),t("grade"),t("score"),t("accuracy"),t("combo"),t("mods"),"PP",t("verification"),t("replay"),t("details")].map((h, i) => <th key={i}>{h}</th>)}</tr></thead>
             <tbody>{data.scores.map(s => <tr key={s.score_id}>
               <td>#{s.rank}</td>
               <td><CountryChip code={s.country} /> <button className="link-btn" onClick={() => onPlayer(s.user_id)}>{s.username}</button></td>
@@ -218,7 +220,7 @@ export function BeatmapView({ md5, mode, rx, onMode, onOpenDifficulty, onPlayer,
               <td>{s.max_combo}×</td><td>{formatMods(s.mods)}</td><td>{s.pp.toFixed(2)}</td>
               <td><VerificationBadge status={s.verification_status} /></td>
               <td>{s.has_replay ? <a className="btn btn-sm" href={"/api/replays/" + s.score_id} download={s.score_id + ".osr"}>↓ .osr</a> : "—"}</td>
-              <td><button type="button" className="btn btn-sm" onClick={() => setDetailScoreId(s.score_id)}>Details</button></td>
+              <td><button type="button" className="btn btn-sm" onClick={() => setDetailScoreId(s.score_id)}>{t("details")}</button></td>
             </tr>)}</tbody>
           </table>
         </div>}

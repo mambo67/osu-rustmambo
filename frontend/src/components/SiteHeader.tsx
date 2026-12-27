@@ -93,7 +93,7 @@ export function SiteHeader({
                 </span>
               </div>
               <div className="muted brand-subtitle">
-                osu!stable Private Server &bull; Replay Simulation &amp; rosu-pp
+                {t("brandSubtitle")}
               </div>
             </div>
           </div>

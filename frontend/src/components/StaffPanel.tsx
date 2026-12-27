@@ -159,11 +159,9 @@ export function StaffPanel({
       <div className="header" style={{ marginBottom: 12 }}>
         <div>
           <h2 style={{ margin: 0, fontSize: 18 }}>
-            {isOwner ? "Owner Control Panel" : "Staff Admin Panel"}
+            {isOwner ? t("ownerControlPanel") : t("staffAdminPanel")}
           </h2>
-          <div className="muted">
-            Manage player roles, beatmap ranked statuses, and Bancho sync
-          </div>
+          <div className="muted">{t("staffSub")}</div>
         </div>
         <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
           {onReverifyLegacyScores && (
@@ -173,7 +171,7 @@ export function StaffPanel({
               onClick={onReverifyLegacyScores}
               disabled={busy}
             >
-              {adminBusy === "reverify" ? "Re-verifying..." : "Re-verify Legacy Scores"}
+              {adminBusy === "reverify" ? t("reverifying") : t("reverifyLegacyScores")}
             </button>
           )}
           <button
@@ -182,7 +180,7 @@ export function StaffPanel({
             onClick={onSyncAllBeatmaps}
             disabled={busy}
           >
-            {adminBusy === "sync" ? "Syncing..." : "Sync Beatmaps"}
+            {adminBusy === "sync" ? t("syncing") : t("syncBeatmaps")}
           </button>
         </div>
       </div>
@@ -209,7 +207,7 @@ export function StaffPanel({
         </div>
       )}
 
-      <h3 style={{ margin: "12px 0 8px", fontSize: 15 }}>Users &amp; Roles</h3>
+      <h3 style={{ margin: "12px 0 8px", fontSize: 15 }}>{t("usersAndRoles")}</h3>
       <div className="table-wrap">
         <table>
           <thead>
@@ -258,7 +256,7 @@ export function StaffPanel({
                         disabled={busy}
                         onClick={() => onRestrictChange(u.id, !u.restricted)}
                       >
-                        {u.restricted ? "Unrestrict" : "Restrict"}
+                        {u.restricted ? t("unrestrict") : t("restrict")}
                       </button>
                     ) : (
                       <span className="muted">—</span>
@@ -284,7 +282,7 @@ export function StaffPanel({
       </div>
 
       <div className="header" style={{ margin: "18px 0 8px" }}>
-        <h3 style={{ margin: 0, fontSize: 15 }}>Invite Codes</h3>
+        <h3 style={{ margin: 0, fontSize: 15 }}>{t("inviteCodes")}</h3>
         {onCreateInvite && (
           <button
             type="button"
@@ -292,12 +290,12 @@ export function StaffPanel({
             disabled={busy}
             onClick={onCreateInvite}
           >
-            Create Invite
+            {t("createInvite")}
           </button>
         )}
       </div>
       {invites.length === 0 ? (
-        <div className="empty-state">No invite codes created yet.</div>
+        <div className="empty-state">{t("noInvites")}</div>
       ) : (
         <div className="table-wrap">
           <table>
@@ -329,7 +327,7 @@ export function StaffPanel({
                         disabled={busy}
                         onClick={() => onRevokeInvite(inv.code)}
                       >
-                        Revoke
+                        {t("revoke")}
                       </button>
                     ) : (
                       <span className="muted">—</span>
@@ -342,9 +340,9 @@ export function StaffPanel({
         </div>
       )}
 
-      <h3 style={{ margin: "18px 0 8px", fontSize: 15 }}>Cached Beatmaps</h3>
+      <h3 style={{ margin: "18px 0 8px", fontSize: 15 }}>{t("cachedBeatmaps")}</h3>
       {beatmaps.length === 0 ? (
-        <div className="empty-state">No beatmaps cached yet.</div>
+        <div className="empty-state">{t("noCachedBeatmaps")}</div>
       ) : (
         <div className="table-wrap">
           <table>
@@ -385,7 +383,7 @@ export function StaffPanel({
         </div>
       )}
 
-      <h3 style={{ margin: "18px 0 8px", fontSize: 15 }}>Live Announcement Banner</h3>
+      <h3 style={{ margin: "18px 0 8px", fontSize: 15 }}>{t("liveAnnouncementBanner")}</h3>
       <div className="muted" style={{ marginBottom: 8 }}>
         {currentAnnouncement || "No live announcement."}
       </div>
@@ -406,7 +404,7 @@ export function StaffPanel({
             }
           }}
         >
-          Publish Banner
+          {t("publishBanner")}
         </button>
         <button
           type="button"
@@ -418,18 +416,18 @@ export function StaffPanel({
             }
           }}
         >
-          Clear Banner
+          {t("clearBanner")}
         </button>
       </div>
 
-      <h3 style={{ margin: "18px 0 8px", fontSize: 15 }}>Beatmap Rank Requests</h3>
+      <h3 style={{ margin: "18px 0 8px", fontSize: 15 }}>{t("beatmapRankRequests")}</h3>
       {queueError && (
         <div className="msg err" role="alert" style={{ marginBottom: 8 }}>
           {queueError}
         </div>
       )}
       {rankRequests.length === 0 ? (
-        <div className="empty-state">No pending rank requests.</div>
+        <div className="empty-state">{t("noPendingRankRequests")}</div>
       ) : (
         <div className="table-wrap">
           <table>
@@ -462,7 +460,7 @@ export function StaffPanel({
                           resolve(`/api/admin/rank-requests/${r.id}/resolve`, "approve")
                         }
                       >
-                        Approve
+                        {t("approve")}
                       </button>
                       <button
                         type="button"
@@ -472,7 +470,7 @@ export function StaffPanel({
                           resolve(`/api/admin/rank-requests/${r.id}/resolve`, "reject")
                         }
                       >
-                        Reject
+                        {t("reject")}
                       </button>
                     </div>
                   </td>
@@ -483,9 +481,9 @@ export function StaffPanel({
         </div>
       )}
 
-      <h3 style={{ margin: "18px 0 8px", fontSize: 15 }}>Anti-Cheat Review Queue</h3>
+      <h3 style={{ margin: "18px 0 8px", fontSize: 15 }}>{t("antiCheatQueue")}</h3>
       {flags.length === 0 ? (
-        <div className="empty-state">No pending flags.</div>
+        <div className="empty-state">{t("noPendingFlags")}</div>
       ) : (
         <div className="table-wrap">
           <table>
@@ -534,7 +532,7 @@ export function StaffPanel({
                           resolve(`/api/admin/flags/${f.id}/resolve`, "dismiss")
                         }
                       >
-                        Dismiss
+                        {t("dismiss")}
                       </button>
                       {f.user_role !== "owner" && f.user_id !== currentUserId && (
                         <button
@@ -545,7 +543,7 @@ export function StaffPanel({
                             resolve(`/api/admin/flags/${f.id}/resolve`, "restrict")
                           }
                         >
-                          Restrict User
+                          {t("restrictUser")}
                         </button>
                       )}
                     </div>
@@ -556,19 +554,19 @@ export function StaffPanel({
           </table>
         </div>
       )}
-      <h3 style={{ margin: "18px 0 8px", fontSize: 15 }}>Audit Log</h3>
+      <h3 style={{ margin: "18px 0 8px", fontSize: 15 }}>{t("auditLog")}</h3>
       {auditLog.length === 0 ? (
-        <div className="empty-state">No admin actions recorded yet.</div>
+        <div className="empty-state">{t("noAuditLogs")}</div>
       ) : (
         <div className="table-wrap">
           <table>
             <thead>
               <tr>
-                <th>When</th>
-                <th>Actor</th>
-                <th>Action</th>
-                <th>Target</th>
-                <th>Details</th>
+                <th>{t("when")}</th>
+                <th>{t("actor")}</th>
+                <th>{t("action")}</th>
+                <th>{t("target")}</th>
+                <th>{t("details")}</th>
               </tr>
             </thead>
             <tbody>
