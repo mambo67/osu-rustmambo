@@ -1,5 +1,26 @@
 use super::*;
 
+pub(super) async fn live_bancho_user(
+    state: &AppState,
+    token: &str,
+    user_id: i32,
+) -> Option<osu_aio_core::UserRecord> {
+    let user = state
+        .db
+        .get_user_by_id(user_id as i64)
+        .await
+        .ok()
+        .flatten()?;
+    if user.id == 1 {
+        return None;
+    }
+    if let Some(mut s) = state.sessions.get_mut(token) {
+        s.privileges = user.privileges as i32;
+        s.restricted = user.restricted != 0;
+    }
+    Some(user)
+}
+
 pub(super) async fn handle_chat_command(
     state: &AppState,
     token: &str,
@@ -11,16 +32,25 @@ pub(super) async fn handle_chat_command(
     let mut parts = content.split_whitespace();
     let cmd = parts.next().unwrap_or_default().to_ascii_lowercase();
 
-    let (privileges, current_md5) = match state.sessions.get(token) {
-        Some(s) => (s.privileges as i64, s.action.beatmap_md5.clone()),
+    let current_md5 = match state.sessions.get(token) {
+        Some(s) => s.action.beatmap_md5.clone(),
         None => return,
     };
+    // Fail-closed live DB authorization prevents stale cached Bancho sessions from
+    // retaining staff privileges after restriction or demotion.
+    let live_user = live_bancho_user(state, token, user_id).await;
+    let is_active_owner = live_user
+        .as_ref()
+        .is_some_and(|u| crate::api::is_active_staff(u, true));
+    let is_active_admin = live_user
+        .as_ref()
+        .is_some_and(|u| crate::api::is_active_staff(u, false));
 
     let reply = match cmd.as_str() {
         "!help" => {
-            if is_owner(privileges) {
+            if is_active_owner {
                 "Commands: !np [mods] | !rs [user] [rx] | !top [user] [rx] | !stats [user] [rx] | !with <mods> | !roll [max] | !sync | !rank <ranked|approved|qualified|loved|unranked> | !announce <msg|clear> | !setrole <user> <role> (or /np in PM to BanchoBot)".to_string()
-            } else if is_admin_or_owner(privileges) {
+            } else if is_active_admin {
                 "Commands: !np [mods] | !rs [user] [rx] | !top [user] [rx] | !stats [user] [rx] | !with <mods> | !roll [max] | !sync | !rank <ranked|approved|qualified|loved|unranked> | !announce <msg|clear> (or /np in PM to BanchoBot)"
                     .to_string()
             } else {
@@ -46,7 +76,7 @@ pub(super) async fn handle_chat_command(
             format!("{username} rolls {roll} point(s)!")
         }
         "!sync" => {
-            if !is_admin_or_owner(privileges) {
+            if !is_active_admin {
                 "Permission denied: admin or owner required.".to_string()
             } else if current_md5.is_empty() {
                 "Select a beatmap in osu! first, then run !sync.".to_string()
@@ -63,7 +93,7 @@ pub(super) async fn handle_chat_command(
             }
         }
         "!rank" => {
-            if !is_admin_or_owner(privileges) {
+            if !is_active_admin {
                 "Permission denied: admin or owner required.".to_string()
             } else if current_md5.is_empty() {
                 "Select a beatmap in osu! first, then run !rank <status>.".to_string()
@@ -106,7 +136,7 @@ pub(super) async fn handle_chat_command(
             }
         }
         "!announce" => {
-            if !is_admin_or_owner(privileges) {
+            if !is_active_admin {
                 "Permission denied: admin or owner required.".to_string()
             } else {
                 let msg = content
@@ -164,7 +194,7 @@ pub(super) async fn handle_chat_command(
             }
         }
         "!setrole" => {
-            if !is_owner(privileges) {
+            if !is_active_owner {
                 "Permission denied: owner required.".to_string()
             } else {
                 let target_name = parts.next().unwrap_or_default();
@@ -582,12 +612,14 @@ pub(super) async fn handle_mp_command(state: &AppState, token: &str, user_id: i3
     let _ = parts.next(); // !mp
     let cmd = parts.next().unwrap_or("").to_ascii_lowercase();
     let args: Vec<String> = parts.map(str::to_string).collect();
-    let privileges = state
-        .sessions
-        .get(token)
-        .map(|s| s.privileges as i64)
-        .unwrap_or(0);
-    let is_admin = is_admin_or_owner(privileges);
+    let live_user = live_bancho_user(state, token, user_id).await;
+    let is_restricted = live_user.as_ref().is_none_or(|u| u.restricted != 0);
+    if is_restricted && cmd != "help" && cmd != "settings" {
+        return;
+    }
+    let is_admin = live_user
+        .as_ref()
+        .is_some_and(|u| crate::api::is_active_staff(u, false));
     let denied = "Host or admin only (and not while a game is in progress).".to_string();
     let reply = match cmd.as_str() {
         "help" => Some(

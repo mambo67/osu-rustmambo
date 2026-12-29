@@ -99,64 +99,127 @@ pub struct MedalScoreInput {
     pub verification_status: String,
 }
 
+const _: () = assert!(MEDAL_CATALOG.len() <= 32);
+
+/// Returns the bit index (0..32) for a medal id in `MEDAL_CATALOG`.
+pub fn medal_bit(id: &str) -> Option<u32> {
+    MEDAL_CATALOG
+        .iter()
+        .position(|m| m.id == id)
+        .map(|i| i as u32)
+}
+
 const MOD_HD: i64 = 1 << 3;
 const MOD_HR: i64 = 1 << 4;
 const MOD_DT: i64 = 1 << 6;
 const MOD_NC: i64 = 1 << 9;
 const MOD_FL: i64 = 1 << 10;
 
-/// Returns the medal ids this score earns. Failed, unverified and
-/// prohibited-mod scores earn nothing.
-pub fn evaluate_medals(input: &MedalScoreInput) -> Vec<&'static str> {
-    if !input.passed {
-        return Vec::new();
+/// Bit positions matching `MEDAL_CATALOG` order (verified by unit test).
+const BIT_FIRST_PASS: u32 = 1 << 0;
+const BIT_FULL_COMBO: u32 = 1 << 1;
+const BIT_SS_RANK: u32 = 1 << 2;
+const BIT_PP_100: u32 = 1 << 3;
+const BIT_PP_200: u32 = 1 << 4;
+const BIT_PP_300: u32 = 1 << 5;
+const BIT_STAR_4: u32 = 1 << 6;
+const BIT_STAR_5: u32 = 1 << 7;
+const BIT_STAR_6: u32 = 1 << 8;
+const BIT_RX_STARTER: u32 = 1 << 9;
+const BIT_MOD_MASTER: u32 = 1 << 10;
+
+/// Zero-allocation medal evaluator returning a bitmask over `MEDAL_CATALOG`.
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_medals_mask_raw(
+    passed: bool,
+    count_miss: i64,
+    is_ss_grade: bool,
+    pp: f64,
+    stars: Option<f64>,
+    mods: i64,
+    ranking_eligible: bool,
+    verification_status: &str,
+) -> u32 {
+    if !passed {
+        return 0;
     }
-    match input.verification_status.as_str() {
+    match verification_status {
         "simulated_verified" | "cursor_simulated" | "structural_only" => {}
-        _ => return Vec::new(),
+        _ => return 0,
     }
     // Prohibited (autoplay-class) mods never earn medals.
     const PROHIBITED: i64 = (1 << 11) | (1 << 13) | (1 << 22) | (1 << 23) | (1 << 29);
-    if input.mods & PROHIBITED != 0 {
-        return Vec::new();
+    if mods & PROHIBITED != 0 {
+        return 0;
     }
-    let mut earned = vec!["first_pass"];
-    if input.count_miss == 0 {
-        earned.push("full_combo");
+    let mut mask = BIT_FIRST_PASS;
+    if count_miss == 0 {
+        mask |= BIT_FULL_COMBO;
     }
-    let grade = input.grade.trim().to_ascii_uppercase();
-    if grade == "X" || grade == "XH" || grade == "SS" || grade == "SSH" {
-        earned.push("ss_rank");
+    if is_ss_grade {
+        mask |= BIT_SS_RANK;
     }
-    if input.ranking_eligible {
-        if input.pp >= 100.0 {
-            earned.push("pp_100");
+    if ranking_eligible {
+        if pp >= 100.0 {
+            mask |= BIT_PP_100;
         }
-        if input.pp >= 200.0 {
-            earned.push("pp_200");
+        if pp >= 200.0 {
+            mask |= BIT_PP_200;
         }
-        if input.pp >= 300.0 {
-            earned.push("pp_300");
+        if pp >= 300.0 {
+            mask |= BIT_PP_300;
         }
     }
-    if let Some(stars) = input.stars {
+    if let Some(stars) = stars {
         if stars >= 4.0 {
-            earned.push("star_4");
+            mask |= BIT_STAR_4;
         }
         if stars >= 5.0 {
-            earned.push("star_5");
+            mask |= BIT_STAR_5;
         }
         if stars >= 6.0 {
-            earned.push("star_6");
+            mask |= BIT_STAR_6;
         }
     }
-    if input.verification_status == "cursor_simulated" {
-        earned.push("rx_starter");
+    if verification_status == "cursor_simulated" {
+        mask |= BIT_RX_STARTER;
     }
-    if input.mods & (MOD_HD | MOD_HR | MOD_DT | MOD_NC | MOD_FL) != 0 {
-        earned.push("mod_master");
+    if mods & (MOD_HD | MOD_HR | MOD_DT | MOD_NC | MOD_FL) != 0 {
+        mask |= BIT_MOD_MASTER;
     }
-    earned
+    mask
+}
+
+/// Returns whether a grade string represents an SS / SSH rank.
+pub fn is_ss_grade(grade: &str) -> bool {
+    let g = grade.trim();
+    g.eq_ignore_ascii_case("X")
+        || g.eq_ignore_ascii_case("XH")
+        || g.eq_ignore_ascii_case("SS")
+        || g.eq_ignore_ascii_case("SSH")
+}
+
+/// Returns the medal ids this score earns. Failed, unverified and
+/// prohibited-mod scores earn nothing.
+pub fn evaluate_medals(input: &MedalScoreInput) -> Vec<&'static str> {
+    let mask = evaluate_medals_mask_raw(
+        input.passed,
+        input.count_miss,
+        is_ss_grade(&input.grade),
+        input.pp,
+        input.stars,
+        input.mods,
+        input.ranking_eligible,
+        &input.verification_status,
+    );
+    if mask == 0 {
+        return Vec::new();
+    }
+    MEDAL_CATALOG
+        .iter()
+        .enumerate()
+        .filter_map(|(i, def)| (mask & (1u32 << i) != 0).then_some(def.id))
+        .collect()
 }
 
 /// An unlocked medal as shown on a public profile.
@@ -245,5 +308,75 @@ mod tests {
         let mut prohibited = base();
         prohibited.mods = 1 << 11;
         assert!(evaluate_medals(&prohibited).is_empty());
+    }
+
+    #[test]
+    fn medal_bits_match_catalog_and_mask_matches_vec() {
+        let expected = [
+            ("first_pass", BIT_FIRST_PASS),
+            ("full_combo", BIT_FULL_COMBO),
+            ("ss_rank", BIT_SS_RANK),
+            ("pp_100", BIT_PP_100),
+            ("pp_200", BIT_PP_200),
+            ("pp_300", BIT_PP_300),
+            ("star_4", BIT_STAR_4),
+            ("star_5", BIT_STAR_5),
+            ("star_6", BIT_STAR_6),
+            ("rx_starter", BIT_RX_STARTER),
+            ("mod_master", BIT_MOD_MASTER),
+        ];
+        assert_eq!(expected.len(), MEDAL_CATALOG.len());
+        for (id, bit) in expected {
+            assert_eq!(1u32 << medal_bit(id).unwrap(), bit, "{id}");
+        }
+        for passed in [false, true] {
+            for count_miss in [0, 1] {
+                for grade in ["X", "xh", " ss ", "A"] {
+                    for pp in [0.0, 100.0, 250.0, 300.0] {
+                        for stars in [None, Some(3.9), Some(4.0), Some(5.0), Some(6.0)] {
+                            for mods in [0, MOD_HD, MOD_FL, 1 << 11] {
+                                for ranking_eligible in [false, true] {
+                                    for ver in [
+                                        "simulated_verified",
+                                        "cursor_simulated",
+                                        "structural_only",
+                                        "unverified",
+                                    ] {
+                                        let input = MedalScoreInput {
+                                            passed,
+                                            count_miss,
+                                            grade: grade.to_string(),
+                                            pp,
+                                            stars,
+                                            mods,
+                                            ranking_eligible,
+                                            verification_status: ver.to_string(),
+                                        };
+                                        let mask = evaluate_medals_mask_raw(
+                                            passed,
+                                            count_miss,
+                                            is_ss_grade(grade),
+                                            pp,
+                                            stars,
+                                            mods,
+                                            ranking_eligible,
+                                            ver,
+                                        );
+                                        let from_mask: Vec<&str> = MEDAL_CATALOG
+                                            .iter()
+                                            .enumerate()
+                                            .filter_map(|(i, d)| {
+                                                (mask & (1u32 << i) != 0).then_some(d.id)
+                                            })
+                                            .collect();
+                                        assert_eq!(evaluate_medals(&input), from_mask);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }

@@ -22,7 +22,7 @@ CHECK = HERE / "rollback-preflight.py"
 SQL = sorted((HERE.parent / "crates/core/migrations").glob("*.sql"))
 GATE = runpy.run_path(str(CHECK))
 BUILDS = None
-MODERN = None
+MODERN = RETIRED = SANDBOX_MODERN = None
 PIN = "7cfffb65796f616287cb91b2c93e633e6a16eb4e"
 
 
@@ -190,9 +190,23 @@ class Preflight(unittest.TestCase):
         self.db.execute("UPDATE web_sessions SET expires_at='2000-01-01'")
         self.check(legacy, 0)
 
+    def test_retired_modern_is_blocked(self):
+        if not RETIRED:
+            self.skipTest("supply --retired-modern for the original v0.4.5-compat")
+        roles = runpy.run_path(str(HERE / "test-rx-rollback.py"))["RELEASES"]
+        self.assertIn(hashlib.sha256(RETIRED.read_bytes()).hexdigest(),
+                      (roles["modern-compat"], roles["modern-rebuild"]))
+        self.db.execute("UPDATE users SET restricted=1 WHERE id=2")
+        for flags in ((), ("--rehearse",)):
+            with self.subTest(flags=flags):
+                result = self.check(RETIRED, 2, *flags)
+                self.assertIn("unreviewed target digest", result)
+                self.assertNotIn("REHEARSED", result)
+
     def test_modern_fallback_rehearsal(self):
-        if not MODERN:
-            self.skipTest("supply --modern for v0.4.5-compat")
+        artifact = SANDBOX_MODERN or MODERN
+        if not artifact:
+            self.skipTest("supply --sandbox-modern for the test artifact or --modern for an approved build")
         for version in (9, 10):
             with self.subTest(version=version):
                 self.db.close()
@@ -203,16 +217,36 @@ class Preflight(unittest.TestCase):
                 self.db.execute("""INSERT INTO web_sessions(token_hash,user_id,expires_at)
                                 VALUES('privateHash',2,datetime('now','+1 day'))""")
                 before = list(self.db.iterdump())
-                output = self.check(MODERN, 0, "--rehearse")
-                self.assertIn("target=v0.4.5-compat", output)
-                self.assertIn("restricted_users=1", output)
-                self.assertIn("REHEARSED", output)
+                if SANDBOX_MODERN:
+                    # Prove the policy blocks the artifact before running a separate
+                    # migration test on an independently pinned, disposable copy.
+                    output = self.check(artifact, 2, "--rehearse")
+                    self.assertIn("unreviewed target digest", output)
+                    self.assertNotIn("REHEARSED", output)
+                    matrix = runpy.run_path(str(HERE / "test-round-a2.py"))
+                    with tempfile.TemporaryDirectory(dir=self.root) as tmp:
+                        root = Path(tmp)
+                        build = matrix["stage"](artifact, "modern-compat", root)
+                        (root / "data").mkdir()
+                        with contextlib.closing(sqlite3.connect(root / "data/osu_aio.db")) as db:
+                            self.db.backup(db)
+                        expected = GATE["moderation_digest"](self.db, version)
+                        GATE["rehearse"](root, build.path, expected)
+                else:
+                    output = self.check(artifact, 0, "--rehearse")
+                    self.assertIn("target=v0.4.5-compat", output)
+                    self.assertIn("restricted_users=1", output)
+                    self.assertIn("REHEARSED", output)
                 self.assertEqual(before, list(self.db.iterdump()))
         changed = self.root / "altered"
-        shutil.copy(MODERN, changed)
+        shutil.copyfile(artifact, changed)
+        changed.chmod(0o700)
         with changed.open("ab") as file:
             file.write(b"changed")
         self.check(changed, 2, "--rehearse")
+        if SANDBOX_MODERN:
+            with self.assertRaisesRegex(matrix["Failure"], "IDENTITY FAIL"):
+                matrix["stage"](changed, "modern-compat", self.root)
 
     def test_block_never_launches_a_child(self):
         _, fallback = self.real_builds()
@@ -328,8 +362,13 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--candidate", type=Path)
     parser.add_argument("--fallback", type=Path)
-    parser.add_argument("--modern", type=Path)
+    modern = parser.add_mutually_exclusive_group()
+    modern.add_argument("--modern", type=Path)
+    modern.add_argument("--sandbox-modern", type=Path)
+    parser.add_argument("--retired-modern", type=Path)
     args = parser.parse_args()
+    SANDBOX_MODERN = args.sandbox_modern.absolute() if args.sandbox_modern else None
+    RETIRED = args.retired_modern.absolute() if args.retired_modern else None
     MODERN = args.modern.absolute() if args.modern else None
     if bool(args.candidate) != bool(args.fallback):
         parser.error("supply both binary paths")

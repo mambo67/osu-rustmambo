@@ -42,7 +42,7 @@ case "${base:-modern}" in
   current) base="7cfffb65796f616287cb91b2c93e633e6a16eb4e" ;;
   vanilla) base="60c41ff51b9b46b067003f81ae282f5b074ee3b3" ;;
 esac
-git cat-file -e "$base^{commit}"
+base=$(git rev-parse --verify --end-of-options "$base^{commit}")
 # The pinned tag must still point at the pinned commit.
 if [[ "$base" == "$modern" ]]; then
   [[ "$(git rev-parse --verify 'v0.4.5^{commit}')" == "$modern" ]] || {
@@ -68,14 +68,21 @@ export SOURCE_DATE_EPOCH
 work=$(mktemp -d)
 trap 'rm -r -- "$work"' EXIT
 git archive "$base" | tar -x -C "$work"
+# Apply only to the pinned archived tree, including when selected by tag or SHA.
+patch_inputs=()
+if [[ "$base" == "$modern" ]]; then
+  privacy_patch="$PWD/scripts/modern-replay-privacy.patch"
+  git -C "$work" apply --whitespace=error "$privacy_patch"
+  patch_inputs+=("$privacy_patch")
+fi
 # Embed every migration the candidate knows, byte-for-byte.
 mkdir -p "$work/crates/core/migrations"
 cp crates/core/migrations/*.sql "$work/crates/core/migrations/"
 cd "$work"
 # sqlx::migrate! embeds SQL at compile time. A shared target may otherwise
 # reuse a core build with a different migration set (same package version).
-# Fingerprint the whole migration set into a distinct Cargo feature.
-fingerprint="$(cat crates/core/migrations/*.sql | sha256sum | cut -c1-16)"
+# Include the migration set and any backport in the Cargo feature.
+fingerprint="$(cat crates/core/migrations/*.sql "${patch_inputs[@]}" | sha256sum | cut -c1-16)"
 feature="compat-$fingerprint"
 printf '\n[features]\n%s = []\n' "$feature" >> crates/core/Cargo.toml
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$work/target}"

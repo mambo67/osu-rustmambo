@@ -223,10 +223,12 @@ pub struct ScoreSubmissionOutcome {
     pub new_pp: f64,
     pub old_ranked_score: i64,
     pub new_ranked_score: i64,
+    pub old_total_score: i64,
     pub old_accuracy: f64,
     pub new_accuracy: f64,
     pub stats: UserStatsRecord,
     pub duplicate: bool,
+    pub duplicate_repair_eligible: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
