@@ -60,9 +60,7 @@ class Harness(unittest.TestCase):
             H["check_version"](f"osu!RustMambo {tag} ({commit})", commit, role)
             with self.assertRaises(SystemExit):
                 H["check_version"](f"osu!RustMambo 0.4.7 ({commit})", commit, role)
-        rebuilt = gate["TARGETS"][H["RELEASES"]["modern-rebuild"]]
-        self.assertEqual(rebuilt.name, "v0.4.5-compat")
-        self.assertTrue(rebuilt.restrict and rebuilt.sessions)
+        self.assertNotIn(H["RELEASES"]["modern-rebuild"], gate["TARGETS"])
         self.assertEqual(H["expected_commit"]("modern-rebuild"), H["MODERN"] + "-compat")
         self.assertNotEqual(H["RELEASES"]["live"], H["RELEASES"]["previous"])
         self.assertEqual(H["POST_DEPLOY"], ("live", "previous", "modern-rebuild"))
@@ -174,7 +172,9 @@ class Harness(unittest.TestCase):
         gate = runpy.run_path(str(Path(__file__).with_name("rollback-preflight.py")))
         self.assertTrue(gate["TARGETS"][releases["candidate"]][1])
         self.assertFalse(gate["TARGETS"][releases["stable-compat"]][1])
-        self.assertTrue(gate["TARGETS"][releases["modern-compat"]][1])
+        # Old modern builds expose restricted replays even with valid ledger and sessions.
+        for name in ("modern-compat", "modern-rebuild"):
+            self.assertNotIn(releases[name], gate["TARGETS"])
         for role in ("vanilla", "stable", "vanilla-compat", "modern"):
             self.assertNotIn(releases[role], gate["TARGETS"])
         commit = H["expected_commit"]("candidate")

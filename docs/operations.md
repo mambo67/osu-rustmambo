@@ -27,10 +27,17 @@ See [SECURITY.md](../SECURITY.md) for reporting vulnerabilities.
 ### RX migration and rollback safety
 
 The original pre-RX executable cannot open a database upgraded past migration 0002.
-Use the reviewed v0.4.5-compat build for a rollback that requires account
-restrictions and persistent web sessions. Its source is pinned to v0.4.5
-(`3584f82`) with migration 0010 embedded. The original v0.4.5 executable only
-knows through 0009 and is blocked as a rollback target.
+The two original v0.4.5-compat builds have been retired from the development
+preflight allowlist. They can disclose restricted replays. The patched build
+uses v0.4.5 (`3584f82`), migration 0010 and `scripts/modern-replay-privacy.patch`.
+It still reports the original compatibility version and commit. Verify the
+full artifact digest. Operational approval requires a separate review.
+The original v0.4.5 executable knows through 0009 only.
+
+The web download of a restricted replay requires Admin or Owner privileges.
+osu!stable also allows the authenticated player to fetch their own replay.
+The fallback has no JSON replay viewer. It rejects symlinks and mismatched
+stored hashes. Legacy files without a recorded hash lack integrity evidence.
 
 The modern fallback preserves existing rank requests, review flags and replay
 hashes. It lacks the v0.4.6 review workflows and does not generate the new
@@ -104,14 +111,64 @@ manifest. The reviewed sandbox build is not an approval to deploy.
    copy, verify migration history and enforcement, and test restart and reads
    in isolation. Reopen access only after verification and separate approval.
 
-Pass all three paths to run the behavioral suite. Omitting paths skips
+Supply both historical builds and the retired and patched artifacts for the full behavioral suite. Omitting paths skips
 the corresponding artifact checks. The technical compatibility harness
 `scripts/test-rx-rollback.py` is a separate synthetic-data test. It deliberately
 exercises older behavior and does not authorize a rollback.
 
 ```bash
-python3 -B scripts/test-rollback-preflight.py --candidate "$candidate" --fallback "$stable_compat" --modern "$modern_compat"
+python3 -B scripts/test-rollback-preflight.py --candidate "$candidate" --fallback "$stable_compat" --retired-modern "$retired_modern" --sandbox-modern "$patched_modern"
 ```
+
+#### Modern fallback privacy checks
+
+The `modern-privacy` CI job builds the pinned v0.4.5 source with the privacy
+patch. It uses fresh loopback databases and synthetic replays. It requires
+Linux, Python 3.11+, Rust stable, Git history with the v0.4.5 tag and the
+locked v0.4.5 dependencies in Cargo's cache. The workflow fetches that lockfile's
+dependencies before the offline build. To repeat the runtime check locally
+with the cache populated, use an isolated Cargo target directory.
+
+```bash
+CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 \
+  python3 -B scripts/test-round-a2.py --build-modern-privacy
+```
+
+This command accepts no external executable. Its digest is informational.
+Only the separate pinned matrix accepts prebuilt binaries. Both M03 and M11
+retain the shared-payload recovery check and repeat a separate privacy test
+after two fallback restarts. Each restart checks 36 HTTP responses for four
+unique replays, restricted and public accounts, web and osu!stable access,
+expired sessions, exact replay contents, score IDs and cache directives.
+The source job runs this privacy test independently of the historical matrix.
+
+For M01–M18, supply all six reviewed binaries named `baseline-v0414`,
+`candidate`, `v0413`, `gh-v0414`, `modern-compat` and `instrumented` in
+`$bin_dir`. The test inventory in `scripts/test-round-a2.py` pins the exact
+hashes. A rebuild requires separate review if its digest differs.
+Include `scripts/test-round-a11-crash.py` from Round A.1.1 in the checkout
+for M15. Missing it fails the full run before any server starts. Other
+individual cases and the standalone checks can run without that file.
+
+Use the reviewed synthetic fixture export or generate one in the full
+Round A development checkout with the following commands. The export
+contains both `distinct` and `shared` entries for mods 0 and 128.
+
+```bash
+fixtures=$(mktemp)
+cargo test --locked --offline -p osu-aio-server --test replay_http_fixture --no-run
+python3 -B - "$fixtures" <<'PY'
+import json, runpy, sys
+from pathlib import Path
+distinct, shared = runpy.run_path("scripts/test-round-a11-crash.py")["load_fixtures"]()
+Path(sys.argv[1]).write_text(json.dumps(dict(distinct=distinct, shared=shared)))
+PY
+python3 -B scripts/test-round-a2.py --bin-dir "$bin_dir" --fixtures-json "$fixtures"
+```
+
+For a focused check append `--case M03 --case M11`. Exit 2 reports a privacy
+block. Any nonzero exit requires investigation. A passing test grants no
+operational approval.
 
 #### Post-deployment recovery for v0.4.9
 
@@ -132,7 +189,7 @@ against the source file metadata when reviewing provenance. The runtime gate
 always checks the full file SHA256. GitHub release archives have separate
 build identities and are outside these two pins.
 
-For the modern post-deployment artifact, use the pinned v0.4.5 source and
+For the new sandbox fallback, use the pinned v0.4.5 source and
 all ten migrations. Build on the reviewed host toolchain with the same
 profile as the historical matrix. The builder sets `SOURCE_DATE_EPOCH`
 from the base commit for deterministic embedded asset timestamps. Keep the
@@ -140,9 +197,10 @@ original compatibility binary for the historical matrix.
 
 ```bash
 CARGO_BUILD_JOBS=1 CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 \
-  scripts/build-rx-fallback.sh "$modern_compat" --base modern
+  scripts/build-rx-fallback.sh "$patched_modern" --base modern
 ```
 
+The historical commands above use the original artifacts in a private sandbox.
 The post-deploy matrix exercises both downgrade paths, two re-upgrades per path,
 session revocation and expiry, restrictions, audit history, Vanilla/RX stats,
 replay downloads, restore and undo. It holds an SSE client open through
@@ -152,11 +210,10 @@ replay download but lacks the newer viewer and SSE.
 
 The deployment drill verifies the base helper SHA256 before applying
 `deploy/v0.4.9-recovery.patch` to a private copy. It tests standalone mode,
-a failed health check, a denied restore after a failed switch, a wrong commit, a modified binary and both explicit
-rollback routes. A failed forward switch restores the staged v0.4.9 binary.
+a failed health check, a denied restore after a failed switch, a wrong commit, a modified binary and the previous-release
+rollback. The historical modern route must now be blocked before stopping the server. A failed forward switch restores the staged v0.4.9 binary.
 If policy blocks recovery, the service remains stopped for manual recovery.
-An intentional rollback selects `rollback/stable-385abe6` or
-`rollback/modern-compat`. The patch and the matching preflight files must be
+The only remaining rollback target in that drill is `rollback/stable-385abe6`. The patch and the matching preflight files must be
 reviewed together before any installation. The plan requires a running
 v0.4.9 instance and the pinned hashes. It is specific to this release.
 After a successful switch, review a new plan for the new live identity.

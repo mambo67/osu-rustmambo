@@ -2,6 +2,11 @@
 """Sandbox runtime regression: startup recovery must not overwrite existing
 replay without a matching DB score. Usage: test-replay-recovery.py <binary>"""
 import hashlib, os, signal, socket, sqlite3, subprocess, sys, tempfile, time, urllib.request
+if not __debug__:
+    sys.exit(
+        "Refusing optimized Python: this test harness relies on assertions "
+        "(run without -O/-OO/PYTHONOPTIMIZE)"
+    )
 from pathlib import Path
 
 def free_port():

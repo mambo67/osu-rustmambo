@@ -536,7 +536,9 @@ def modern_recovery(root, candidate, fallback, owner, scores, replay=None):
         retained = [row for row in prior_sessions if row[0] not in removed]
 
     policy_check(root, candidate, 0)
-    policy_check(root, fallback, 0)
+    # These archived digests predate replay privacy enforcement.
+    # Only the synthetic historical drill may exercise them.
+    policy_check(root, fallback, 2 if fallback.name in {"modern-compat", "modern-rebuild"} else 0)
     with Runtime(fallback, root) as server:
         server.check_visibility(True)
         check_session(server, owner)

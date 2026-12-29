@@ -89,8 +89,6 @@ pub struct ReplayQuery {
     pub c: Option<i64>,
 }
 
-use crate::replay_availability::MAX_REPLAY_BYTES;
-
 /// `/web/osu-getreplay.php` — serves saved `.osr` replay frames for a verified database score ID.
 pub async fn get_replay(
     State(state): State<AppState>,
@@ -104,57 +102,54 @@ pub async fn get_replay(
             .await
         {
             Ok(user) => user,
-            Err(e) => return (auth_status(&e), "").into_response(),
+            Err(e) => {
+                return crate::api::with_private_no_store((auth_status(&e), "").into_response())
+            }
         }
     } else {
-        return (StatusCode::UNAUTHORIZED, "").into_response();
+        return crate::api::with_private_no_store((StatusCode::UNAUTHORIZED, "").into_response());
     };
 
     let Some(score_id) = q.c.filter(|&id| id > 0) else {
-        return (StatusCode::BAD_REQUEST, "").into_response();
+        return crate::api::with_private_no_store((StatusCode::BAD_REQUEST, "").into_response());
     };
 
     let meta = match state.db.get_score_for_replay_download(score_id).await {
         Ok(Some(m)) => m,
-        Ok(None) => return (StatusCode::NOT_FOUND, "").into_response(),
-        Err(_) => return (StatusCode::INTERNAL_SERVER_ERROR, "").into_response(),
+        Ok(None) => {
+            return crate::api::with_private_no_store((StatusCode::NOT_FOUND, "").into_response())
+        }
+        Err(_) => {
+            return crate::api::with_private_no_store(
+                (StatusCode::INTERNAL_SERVER_ERROR, "").into_response(),
+            )
+        }
     };
     if meta.user_restricted
         && requester.id != meta.user_id
-        && !osu_aio_core::is_admin_or_owner(requester.privileges)
+        && !crate::api::is_active_staff(&requester, false)
     {
-        return (StatusCode::NOT_FOUND, "").into_response();
-    }
-    let expected_hash = meta.replay_hash;
-
-    let replay_path = PathBuf::from(&state.config.data_dir)
-        .join("replays")
-        .join(format!("{score_id}.osr"));
-
-    let Ok(meta) = tokio::fs::symlink_metadata(&replay_path).await else {
-        return (StatusCode::NOT_FOUND, "").into_response();
-    };
-    if !meta.is_file() {
-        return (StatusCode::NOT_FOUND, "").into_response();
-    }
-    if meta.len() > MAX_REPLAY_BYTES {
-        return (StatusCode::PAYLOAD_TOO_LARGE, "").into_response();
+        return crate::api::with_private_no_store((StatusCode::NOT_FOUND, "").into_response());
     }
 
-    match tokio::fs::read(&replay_path).await {
+    match crate::replay_availability::read_verified_replay(
+        state.config.data_dir.clone(),
+        score_id,
+        meta.replay_hash,
+    )
+    .await
+    {
         Ok(bytes) => {
-            if let Some(expected) = &expected_hash {
-                if &osu_aio_core::auth::sha256_hex(&bytes) != expected {
-                    return (StatusCode::NOT_FOUND, "").into_response();
-                }
-            }
             let mut res = (StatusCode::OK, bytes).into_response();
             res.headers_mut().insert(
                 header::CONTENT_TYPE,
                 HeaderValue::from_static("application/octet-stream"),
             );
-            res
+            crate::api::with_private_no_store(res)
         }
-        Err(_) => (StatusCode::NOT_FOUND, "").into_response(),
+        Err(crate::replay_availability::ReplayReadError::TooLarge) => {
+            crate::api::with_private_no_store((StatusCode::PAYLOAD_TOO_LARGE, "").into_response())
+        }
+        Err(_) => crate::api::with_private_no_store((StatusCode::NOT_FOUND, "").into_response()),
     }
 }

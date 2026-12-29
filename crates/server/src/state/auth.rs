@@ -178,6 +178,28 @@ impl AppState {
         let mut e = self.rank_request_limits.entry(user_id).or_default();
         check_sliding_window(&mut e, 5, std::time::Duration::from_secs(60))
     }
+
+    /// Returns a per-score mutex used to serialize replay publication, journal writes,
+    /// and cleanup for one score without blocking submissions for other scores.
+    pub fn acquire_replay_score_lock(&self, score_id: i64) -> Arc<tokio::sync::Mutex<()>> {
+        if let Some(existing) = self
+            .replay_score_locks
+            .get(&score_id)
+            .and_then(|w| w.upgrade())
+        {
+            return existing;
+        }
+        if self.replay_score_locks.len() >= 1024 {
+            self.replay_score_locks.retain(|_, w| w.strong_count() > 0);
+        }
+        let mut entry = self.replay_score_locks.entry(score_id).or_default();
+        if let Some(existing) = entry.upgrade() {
+            return existing;
+        }
+        let lock = Arc::new(tokio::sync::Mutex::new(()));
+        *entry = Arc::downgrade(&lock);
+        lock
+    }
     /// Disconnects sessions idle longer than `timeout` (spectator and
     /// multiplayer cleanup happens inside `disconnect_user`).
     pub fn reap_stale_sessions(&self, timeout: chrono::Duration) -> usize {
@@ -238,6 +260,7 @@ impl AppState {
             now,
             std::time::Duration::from_secs(300),
         );
+        self.replay_score_locks.retain(|_, w| w.strong_count() > 0);
     }
 
     /// Lists all currently online players for the Web API.
