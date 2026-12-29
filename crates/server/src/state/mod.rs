@@ -263,6 +263,8 @@ pub struct AppState {
     pub rank_request_limits: Arc<DashMap<i64, VecDeque<std::time::Instant>>>,
     pub pp_recalc_inflight: Arc<DashSet<String>>,
     pub reverify_inflight: Arc<std::sync::atomic::AtomicBool>,
+    /// Per-score locks serializing replay publish/journal/cleanup without a global lock.
+    pub replay_score_locks: Arc<DashMap<i64, std::sync::Weak<tokio::sync::Mutex<()>>>>,
     pub scores_submitted_total: Arc<AtomicU64>,
     pub scores_rejected_total: Arc<AtomicU64>,
     pub auth_failed_total: Arc<AtomicU64>,
@@ -361,6 +363,7 @@ impl AppState {
             rank_request_limits: Arc::new(DashMap::new()),
             pp_recalc_inflight: Arc::new(DashSet::new()),
             reverify_inflight: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            replay_score_locks: Arc::new(DashMap::new()),
             scores_submitted_total: Arc::new(AtomicU64::new(0)),
             scores_rejected_total: Arc::new(AtomicU64::new(0)),
             auth_failed_total: Arc::new(AtomicU64::new(0)),

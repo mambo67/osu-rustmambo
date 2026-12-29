@@ -12,8 +12,10 @@ mod users;
 use std::path::Path;
 use std::str::FromStr;
 
-use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
-use sqlx::SqlitePool;
+use sqlx::sqlite::{
+    SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteTransactionManager,
+};
+use sqlx::{Connection, SqlitePool, TransactionManager};
 
 use crate::models::{ChannelRecord, ServerOverviewStats};
 use crate::CoreError;
@@ -94,9 +96,52 @@ pub struct Database {
     pool: SqlitePool,
 }
 
+fn build_sqlite_pool_options(max_connections: u32) -> SqlitePoolOptions {
+    SqlitePoolOptions::new()
+        .max_connections(max_connections.max(1))
+        .after_release(|conn, _meta| {
+            Box::pin(async move {
+                // Synchronize with the FIFO SQLite worker thread so any queued
+                // Transaction::drop rollback completes before inspecting depth.
+                conn.ping().await?;
+                let depth = SqliteTransactionManager::get_transaction_depth(conn);
+                if depth != 0 {
+                    tracing::warn!(
+                        transaction_depth = depth,
+                        "discarding SQLite connection with stale transaction state on release"
+                    );
+                    return Ok(false);
+                }
+                Ok(true)
+            })
+        })
+        .before_acquire(|conn, _meta| {
+            Box::pin(async move {
+                conn.ping().await?;
+                let depth = SqliteTransactionManager::get_transaction_depth(conn);
+                if depth != 0 {
+                    tracing::warn!(
+                        transaction_depth = depth,
+                        "discarding SQLite connection with stale transaction state before acquire"
+                    );
+                    return Ok(false);
+                }
+                Ok(true)
+            })
+        })
+}
+
 impl Database {
     /// Connects to SQLite, creates the database file if missing, enables WAL, and runs migrations.
     pub async fn connect(database_url: &str) -> Result<Self, CoreError> {
+        Self::connect_with_max_connections(database_url, 8).await
+    }
+
+    /// Connects to SQLite with an explicit pool size and transaction-state hygiene hooks.
+    pub async fn connect_with_max_connections(
+        database_url: &str,
+        max_connections: u32,
+    ) -> Result<Self, CoreError> {
         if let Some(file_path) = database_url.strip_prefix("sqlite://") {
             if let Some(parent) = Path::new(file_path).parent() {
                 if !parent.as_os_str().is_empty() {
@@ -111,8 +156,7 @@ impl Database {
             .busy_timeout(std::time::Duration::from_secs(5))
             .foreign_keys(true);
 
-        let pool = SqlitePoolOptions::new()
-            .max_connections(8)
+        let pool = build_sqlite_pool_options(max_connections)
             .connect_with(options)
             .await?;
 

@@ -54,7 +54,7 @@ pub async fn get_user(
     let viewer = require_auth_user(&state, &headers).await.ok();
     let can_view_restricted = viewer
         .as_ref()
-        .is_some_and(|v| v.id == user.id || is_admin_or_owner(v.privileges));
+        .is_some_and(|v| v.id == user.id || super::is_active_staff(v, false));
     if user.restricted != 0 && !can_view_restricted {
         return json_error(StatusCode::NOT_FOUND, "user not found");
     }

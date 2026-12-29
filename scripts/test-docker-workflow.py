@@ -22,6 +22,11 @@ import shutil
 import socket
 import subprocess
 import sys
+if not __debug__:
+    sys.exit(
+        "Refusing optimized Python: this test harness relies on assertions "
+        "(run without -O/-OO/PYTHONOPTIMIZE)"
+    )
 import tempfile
 import time
 import unittest
@@ -619,7 +624,8 @@ class Sandbox:
     def build_image(self):
         r = self.docker("build", "--build-arg", "OSU_GIT_COMMIT=" + COMMIT,
                         "-t", IMAGE_TAG, ".")
-        assert r.returncode == 0, r.stderr
+        if r.returncode != 0:
+            raise AssertionError(r.stderr)
         return self.state()["images"][IMAGE_TAG]
 
     def close(self):

@@ -83,6 +83,15 @@ def exercise(source, root, current, fallback, *, fail_health=False, block_restor
         check(run("show-mode") == "standalone", "unexpected systemd access")
         check(run("show-pids") == str(server.proc.pid), "unexpected sandbox PID")
         run("rollback-vanilla", False)
+        if modern:
+            # The historical plan pins a retired v0.4.5-compat artifact.
+            for action in (probe, command):
+                output = run(action, False)
+                check("BLOCKED: unreviewed target digest" in output, "wrong rejection reason")
+                check(server.proc.poll() is None, "rejected rollback stopped server")
+                check(live.read_bytes() == current.path.read_bytes(), "rejected rollback changed live")
+            print("PASS retired modern rollback blocked before switch")
+            return
         run(probe)
         candidate = dict(NEW_BIN=str(fallback.path), EXPECTED_NEW_COMMIT=fallback.commit,
                          EXPECTED_NEW_SHA=H["RELEASES"][fallback.name])

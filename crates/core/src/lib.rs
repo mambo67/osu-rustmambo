@@ -3,6 +3,8 @@
 pub mod auth;
 pub mod config;
 pub mod db;
+#[cfg(osu_test_failpoints)]
+pub mod failpoints;
 pub mod medals;
 pub mod models;
 pub mod pp;
