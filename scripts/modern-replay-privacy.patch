@@ -1,0 +1,414 @@
+--- a/crates/core/src/db.rs
++++ b/crates/core/src/db.rs
+@@ -2044,6 +2044,9 @@
+         let row = sqlx::query_as::<_, ReplayScoreMetadata>(
+             "SELECT
+                 s.id,
++                s.user_id,
++                (u.restricted != 0) AS user_restricted,
++                s.replay_hash,
+                 s.mode,
+                 s.beatmap_md5,
+                 u.username,
+--- a/crates/core/src/models.rs
++++ b/crates/core/src/models.rs
+@@ -376,6 +376,9 @@
+ #[derive(Debug, Clone, FromRow)]
+ pub struct ReplayScoreMetadata {
+     pub id: i64,
++    pub user_id: i64,
++    pub user_restricted: bool,
++    pub replay_hash: Option<String>,
+     pub mode: i64,
+     pub beatmap_md5: String,
+     pub username: String,
+--- a/crates/server/src/api.rs
++++ b/crates/server/src/api.rs
+@@ -174,18 +174,40 @@
+     }
+ }
+ 
++/// Ensures sensitive or replay responses are never stored in shared or public caches.
++pub(crate) fn with_private_no_store(mut res: Response) -> Response {
++    res.headers_mut().insert(
++        header::CACHE_CONTROL,
++        HeaderValue::from_static("private, no-store"),
++    );
++    res
++}
++
++/// Returns `true` only when `user` is non-bot, NOT restricted, and holds the required staff privilege.
++pub(crate) fn is_active_staff(user: &UserRecord, owner_only: bool) -> bool {
++    if user.id == 1 || user.restricted != 0 {
++        return false;
++    }
++    if owner_only {
++        is_owner(user.privileges)
++    } else {
++        is_admin_or_owner(user.privileges)
++    }
++}
++
+ async fn require_staff(
+     state: &AppState,
+     headers: &HeaderMap,
+     owner_only: bool,
+ ) -> Result<UserRecord, Response> {
+     let user = require_auth_user(state, headers).await?;
+-    let allowed = if owner_only {
+-        is_owner(user.privileges)
+-    } else {
+-        is_admin_or_owner(user.privileges)
+-    };
+-    if !allowed {
++    if user.restricted != 0 {
++        return Err(json_error(
++            StatusCode::FORBIDDEN,
++            "restricted accounts cannot perform staff actions",
++        ));
++    }
++    if !is_active_staff(&user, owner_only) {
+         return Err(json_error(
+             StatusCode::FORBIDDEN,
+             if owner_only {
+@@ -332,30 +354,71 @@
+ 
+ const MAX_PUBLIC_REPLAY_BYTES: u64 = 10 * 1024 * 1024;
+ 
++/// Both download routes authorize before reading. Older scores have no stored hash.
++pub(crate) async fn read_replay(
++    state: &AppState,
++    score_id: i64,
++    expected: Option<&str>,
++) -> Result<Vec<u8>, StatusCode> {
++    use tokio::io::AsyncReadExt;
++
++    let path = PathBuf::from(&state.config.data_dir)
++        .join("replays")
++        .join(format!("{score_id}.osr"));
++    let metadata = tokio::fs::symlink_metadata(&path)
++        .await
++        .map_err(|_| StatusCode::NOT_FOUND)?;
++    if !metadata.is_file() {
++        return Err(StatusCode::NOT_FOUND);
++    }
++    if metadata.len() > MAX_PUBLIC_REPLAY_BYTES {
++        return Err(StatusCode::PAYLOAD_TOO_LARGE);
++    }
++    let file = tokio::fs::File::open(path)
++        .await
++        .map_err(|_| StatusCode::NOT_FOUND)?;
++    #[cfg(unix)]
++    {
++        use std::os::unix::fs::MetadataExt;
++        let opened = file.metadata().await.map_err(|_| StatusCode::NOT_FOUND)?;
++        if (opened.dev(), opened.ino()) != (metadata.dev(), metadata.ino()) {
++            return Err(StatusCode::NOT_FOUND);
++        }
++    }
++    let mut bytes = Vec::new();
++    file.take(MAX_PUBLIC_REPLAY_BYTES + 1)
++        .read_to_end(&mut bytes)
++        .await
++        .map_err(|_| StatusCode::NOT_FOUND)?;
++    if bytes.len() as u64 > MAX_PUBLIC_REPLAY_BYTES {
++        return Err(StatusCode::PAYLOAD_TOO_LARGE);
++    }
++    if expected.is_some_and(|hash| osu_aio_core::auth::sha256_hex(&bytes) != hash) {
++        return Err(StatusCode::NOT_FOUND);
++    }
++    Ok(bytes)
++}
++
+ /// `GET /api/replays/{score_id}` — serves a playable `.osr` file for any score with a saved replay.
+-pub async fn download_replay(State(state): State<AppState>, Path(score_id): Path<i64>) -> Response {
++pub async fn download_replay(
++    State(state): State<AppState>,
++    headers: HeaderMap,
++    Path(score_id): Path<i64>,
++) -> Response {
+     if score_id <= 0 {
+-        return json_error(StatusCode::BAD_REQUEST, "invalid score id");
++        return with_private_no_store(json_error(StatusCode::BAD_REQUEST, "invalid score id"));
+     }
+ 
+     let meta = match state.db.get_score_for_replay_download(score_id).await {
+         Ok(Some(m)) => m,
+-        Ok(None) => return json_error(StatusCode::NOT_FOUND, "score not found"),
+-        Err(e) => return internal_error("request failed", e),
++        Ok(None) => return with_private_no_store(json_error(StatusCode::NOT_FOUND, "score not found")),
++        Err(e) => return with_private_no_store(internal_error("request failed", e)),
+     };
+ 
+-    let replay_path = PathBuf::from(&state.config.data_dir)
+-        .join("replays")
+-        .join(format!("{score_id}.osr"));
+-
+-    let Ok(file_meta) = tokio::fs::metadata(&replay_path).await else {
+-        return json_error(StatusCode::NOT_FOUND, "replay file not available");
+-    };
+-    if file_meta.len() > MAX_PUBLIC_REPLAY_BYTES {
+-        return json_error(StatusCode::PAYLOAD_TOO_LARGE, "replay file too large");
++    if meta.user_restricted && require_staff(&state, &headers, false).await.is_err() {
++        return with_private_no_store(json_error(StatusCode::NOT_FOUND, "replay not found"));
+     }
+-
+-    match tokio::fs::read(&replay_path).await {
++    match read_replay(&state, score_id, meta.replay_hash.as_deref()).await {
+         Ok(bytes) => {
+             let osr = encode_osr_file(&meta, &bytes);
+             let mut res = (StatusCode::OK, osr).into_response();
+@@ -368,9 +431,9 @@
+             )) {
+                 res.headers_mut().insert(header::CONTENT_DISPOSITION, cd);
+             }
+-            res
++            with_private_no_store(res)
+         }
+-        Err(_) => json_error(StatusCode::NOT_FOUND, "replay file not available"),
++        Err(status) => with_private_no_store(json_error(status, "replay file not available")),
+     }
+ }
+ 
+@@ -479,7 +542,7 @@
+     let viewer = require_auth_user(&state, &headers).await.ok();
+     let can_view_restricted = viewer
+         .as_ref()
+-        .is_some_and(|v| v.id == user.id || is_admin_or_owner(v.privileges));
++        .is_some_and(|v| v.id == user.id || is_active_staff(v, false));
+     if user.restricted != 0 && !can_view_restricted {
+         return json_error(StatusCode::NOT_FOUND, "user not found");
+     }
+--- a/crates/server/src/web_osu.rs
++++ b/crates/server/src/web_osu.rs
+@@ -1051,8 +1051,6 @@
+     pub c: Option<i64>,
+ }
+ 
+-const MAX_REPLAY_BYTES: u64 = 10 * 1024 * 1024; // 10 MiB
+-
+ /// `/web/osu-getreplay.php` — serves saved `.osr` replay frames for a verified database score ID.
+ pub async fn get_replay(
+     State(state): State<AppState>,
+@@ -1060,48 +1058,48 @@
+     headers: HeaderMap,
+     Query(q): Query<ReplayQuery>,
+ ) -> Response {
+-    if let (Some(u), Some(h)) = (q.u.as_deref(), q.h.as_deref()) {
+-        if let Err(e) = state
++    let requester = if let (Some(u), Some(h)) = (q.u.as_deref(), q.h.as_deref()) {
++        match state
+             .authenticate_bancho(&client_ip(&state, peer_addr, &headers), u, h)
+             .await
+         {
+-            return (auth_status(&e), "").into_response();
++            Ok(user) => user,
++            Err(e) => return crate::api::with_private_no_store((auth_status(&e), "").into_response()),
+         }
+     } else {
+-        return (StatusCode::UNAUTHORIZED, "").into_response();
+-    }
++        return crate::api::with_private_no_store((StatusCode::UNAUTHORIZED, "").into_response());
++    };
+ 
+     let Some(score_id) = q.c.filter(|&id| id > 0) else {
+-        return (StatusCode::BAD_REQUEST, "").into_response();
++        return crate::api::with_private_no_store((StatusCode::BAD_REQUEST, "").into_response());
+     };
+ 
+-    match state.db.score_exists(score_id).await {
+-        Ok(true) => {}
+-        Ok(false) => return (StatusCode::NOT_FOUND, "").into_response(),
+-        Err(_) => return (StatusCode::INTERNAL_SERVER_ERROR, "").into_response(),
+-    }
+-
+-    let replay_path = PathBuf::from(&state.config.data_dir)
+-        .join("replays")
+-        .join(format!("{score_id}.osr"));
+-
+-    let Ok(meta) = tokio::fs::metadata(&replay_path).await else {
+-        return (StatusCode::NOT_FOUND, "").into_response();
++    let meta = match state.db.get_score_for_replay_download(score_id).await {
++        Ok(Some(m)) => m,
++        Ok(None) => return crate::api::with_private_no_store((StatusCode::NOT_FOUND, "").into_response()),
++        Err(_) => {
++            return crate::api::with_private_no_store(
++                (StatusCode::INTERNAL_SERVER_ERROR, "").into_response(),
++            )
++        }
+     };
+-    if meta.len() > MAX_REPLAY_BYTES {
+-        return (StatusCode::PAYLOAD_TOO_LARGE, "").into_response();
++    if meta.user_restricted
++        && requester.id != meta.user_id
++        && !crate::api::is_active_staff(&requester, false)
++    {
++        return crate::api::with_private_no_store((StatusCode::NOT_FOUND, "").into_response());
+     }
+ 
+-    match tokio::fs::read(&replay_path).await {
++    match crate::api::read_replay(&state, score_id, meta.replay_hash.as_deref()).await {
+         Ok(bytes) => {
+             let mut res = (StatusCode::OK, bytes).into_response();
+             res.headers_mut().insert(
+                 header::CONTENT_TYPE,
+                 HeaderValue::from_static("application/octet-stream"),
+             );
+-            res
++            crate::api::with_private_no_store(res)
+         }
+-        Err(_) => (StatusCode::NOT_FOUND, "").into_response(),
++        Err(status) => crate::api::with_private_no_store((status, "").into_response()),
+     }
+ }
+ 
+--- a/crates/server/src/bancho.rs
++++ b/crates/server/src/bancho.rs
+@@ -11,8 +11,8 @@
+ };
+ use chrono::Utc;
+ use osu_aio_core::{
+-    calculate_pp_breakdown, format_mods, is_admin_or_owner, is_owner, is_relax_mod, parse_mods_str,
+-    privileges_for_role, role_from_privileges, CoreError,
++    calculate_pp_breakdown, format_mods, is_relax_mod, parse_mods_str, privileges_for_role,
++    role_from_privileges, CoreError,
+ };
+ use tracing::{debug, info, warn};
+ use uuid::Uuid;
+@@ -331,7 +331,10 @@
+             ClientPacket::LobbyJoin => state.mp_lobby_join(user_id),
+             ClientPacket::LobbyPart => state.mp_lobby_part(user_id),
+             ClientPacket::MatchCreate(data) => {
+-                if state.sessions.get(token).is_some_and(|s| s.restricted) {
++                let restricted = live_bancho_user(&state, token, user_id)
++                    .await
++                    .is_none_or(|u| u.restricted != 0);
++                if restricted {
+                     let mut w = PacketWriter::new();
+                     w.write_match_join_fail();
+                     w.write_notification("Restricted accounts cannot create multiplayer rooms.");
+@@ -341,7 +344,10 @@
+                 }
+             }
+             ClientPacket::MatchJoin { match_id, password } => {
+-                if state.sessions.get(token).is_some_and(|s| s.restricted) {
++                let restricted = live_bancho_user(&state, token, user_id)
++                    .await
++                    .is_none_or(|u| u.restricted != 0);
++                if restricted {
+                     let mut w = PacketWriter::new();
+                     w.write_match_join_fail();
+                     w.write_notification("Restricted accounts cannot join multiplayer rooms.");
+@@ -451,6 +457,27 @@
+     bancho_ok_response(token, outgoing)
+ }
+ 
++async fn live_bancho_user(
++    state: &AppState,
++    token: &str,
++    user_id: i32,
++) -> Option<osu_aio_core::UserRecord> {
++    let user = state
++        .db
++        .get_user_by_id(user_id as i64)
++        .await
++        .ok()
++        .flatten()?;
++    if user.id == 1 {
++        return None;
++    }
++    if let Some(mut s) = state.sessions.get_mut(token) {
++        s.privileges = user.privileges as i32;
++        s.restricted = user.restricted != 0;
++    }
++    Some(user)
++}
++
+ async fn handle_chat_command(
+     state: &AppState,
+     token: &str,
+@@ -462,16 +489,23 @@
+     let mut parts = content.split_whitespace();
+     let cmd = parts.next().unwrap_or_default().to_ascii_lowercase();
+ 
+-    let (privileges, current_md5) = match state.sessions.get(token) {
+-        Some(s) => (s.privileges as i64, s.action.beatmap_md5.clone()),
++    let current_md5 = match state.sessions.get(token) {
++        Some(s) => s.action.beatmap_md5.clone(),
+         None => return,
+     };
++    let live_user = live_bancho_user(state, token, user_id).await;
++    let is_active_owner = live_user
++        .as_ref()
++        .is_some_and(|u| crate::api::is_active_staff(u, true));
++    let is_active_admin = live_user
++        .as_ref()
++        .is_some_and(|u| crate::api::is_active_staff(u, false));
+ 
+     let reply = match cmd.as_str() {
+         "!help" => {
+-            if is_owner(privileges) {
++            if is_active_owner {
+                 "Commands: !np [mods] | !rs [user] [rx] | !top [user] [rx] | !stats [user] [rx] | !with <mods> | !roll [max] | !sync | !rank <ranked|approved|qualified|loved|unranked> | !announce <msg|clear> | !setrole <user> <role> (or /np in PM to BanchoBot)".to_string()
+-            } else if is_admin_or_owner(privileges) {
++            } else if is_active_admin {
+                 "Commands: !np [mods] | !rs [user] [rx] | !top [user] [rx] | !stats [user] [rx] | !with <mods> | !roll [max] | !sync | !rank <ranked|approved|qualified|loved|unranked> | !announce <msg|clear> (or /np in PM to BanchoBot)"
+                     .to_string()
+             } else {
+@@ -497,7 +531,7 @@
+             format!("{username} rolls {roll} point(s)!")
+         }
+         "!sync" => {
+-            if !is_admin_or_owner(privileges) {
++            if !is_active_admin {
+                 "Permission denied: admin or owner required.".to_string()
+             } else if current_md5.is_empty() {
+                 "Select a beatmap in osu! first, then run !sync.".to_string()
+@@ -514,7 +548,7 @@
+             }
+         }
+         "!rank" => {
+-            if !is_admin_or_owner(privileges) {
++            if !is_active_admin {
+                 "Permission denied: admin or owner required.".to_string()
+             } else if current_md5.is_empty() {
+                 "Select a beatmap in osu! first, then run !rank <status>.".to_string()
+@@ -557,7 +591,7 @@
+             }
+         }
+         "!announce" => {
+-            if !is_admin_or_owner(privileges) {
++            if !is_active_admin {
+                 "Permission denied: admin or owner required.".to_string()
+             } else {
+                 let msg = content
+@@ -615,7 +649,7 @@
+             }
+         }
+         "!setrole" => {
+-            if !is_owner(privileges) {
++            if !is_active_owner {
+                 "Permission denied: owner required.".to_string()
+             } else {
+                 let target_name = parts.next().unwrap_or_default();
+@@ -1124,12 +1158,14 @@
+     let _ = parts.next(); // !mp
+     let cmd = parts.next().unwrap_or("").to_ascii_lowercase();
+     let args: Vec<String> = parts.map(str::to_string).collect();
+-    let privileges = state
+-        .sessions
+-        .get(token)
+-        .map(|s| s.privileges as i64)
+-        .unwrap_or(0);
+-    let is_admin = is_admin_or_owner(privileges);
++    let live_user = live_bancho_user(state, token, user_id).await;
++    let is_restricted = live_user.as_ref().is_none_or(|u| u.restricted != 0);
++    if is_restricted && cmd != "help" && cmd != "settings" {
++        return;
++    }
++    let is_admin = live_user
++        .as_ref()
++        .is_some_and(|u| crate::api::is_active_staff(u, false));
+     let denied = "Host or admin only (and not while a game is in progress).".to_string();
+     let reply = match cmd.as_str() {
+         "help" => Some(

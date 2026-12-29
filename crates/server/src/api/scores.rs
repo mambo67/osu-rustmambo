@@ -86,8 +86,6 @@ pub async fn recent_scores(
     }
 }
 
-use crate::replay_availability::MAX_REPLAY_BYTES;
-
 /// `GET /api/replays/{score_id}` — serves a playable `.osr` file for any score with a saved replay.
 pub async fn download_replay(
     State(state): State<AppState>,
@@ -95,39 +93,34 @@ pub async fn download_replay(
     Path(score_id): Path<i64>,
 ) -> Response {
     if score_id <= 0 {
-        return json_error(StatusCode::BAD_REQUEST, "invalid score id");
+        return super::with_private_no_store(json_error(
+            StatusCode::BAD_REQUEST,
+            "invalid score id",
+        ));
     }
 
     let meta = match state.db.get_score_for_replay_download(score_id).await {
         Ok(Some(m)) => m,
-        Ok(None) => return json_error(StatusCode::NOT_FOUND, "score not found"),
-        Err(e) => return internal_error("request failed", e),
+        Ok(None) => {
+            return super::with_private_no_store(json_error(
+                StatusCode::NOT_FOUND,
+                "score not found",
+            ))
+        }
+        Err(e) => return super::with_private_no_store(internal_error("request failed", e)),
     };
     if meta.user_restricted && require_staff(&state, &headers, false).await.is_err() {
-        return json_error(StatusCode::NOT_FOUND, "replay not found");
+        return super::with_private_no_store(json_error(StatusCode::NOT_FOUND, "replay not found"));
     }
 
-    let replay_path = PathBuf::from(&state.config.data_dir)
-        .join("replays")
-        .join(format!("{score_id}.osr"));
-
-    let Ok(file_meta) = tokio::fs::symlink_metadata(&replay_path).await else {
-        return json_error(StatusCode::NOT_FOUND, "replay file not available");
-    };
-    if !file_meta.is_file() {
-        return json_error(StatusCode::NOT_FOUND, "replay file not available");
-    }
-    if file_meta.len() > MAX_REPLAY_BYTES {
-        return json_error(StatusCode::PAYLOAD_TOO_LARGE, "replay file too large");
-    }
-
-    match tokio::fs::read(&replay_path).await {
+    match crate::replay_availability::read_verified_replay(
+        state.config.data_dir.clone(),
+        score_id,
+        meta.replay_hash.clone(),
+    )
+    .await
+    {
         Ok(bytes) => {
-            if let Some(expected) = &meta.replay_hash {
-                if &osu_aio_core::auth::sha256_hex(&bytes) != expected {
-                    return json_error(StatusCode::NOT_FOUND, "replay unavailable");
-                }
-            }
             let osr = encode_osr_file(&meta, &bytes);
             let mut res = (StatusCode::OK, osr).into_response();
             res.headers_mut().insert(
@@ -139,9 +132,18 @@ pub async fn download_replay(
             )) {
                 res.headers_mut().insert(header::CONTENT_DISPOSITION, cd);
             }
-            res
+            super::with_private_no_store(res)
         }
-        Err(_) => json_error(StatusCode::NOT_FOUND, "replay file not available"),
+        Err(crate::replay_availability::ReplayReadError::TooLarge) => super::with_private_no_store(
+            json_error(StatusCode::PAYLOAD_TOO_LARGE, "replay file too large"),
+        ),
+        Err(crate::replay_availability::ReplayReadError::HashMismatch) => {
+            super::with_private_no_store(json_error(StatusCode::NOT_FOUND, "replay unavailable"))
+        }
+        Err(_) => super::with_private_no_store(json_error(
+            StatusCode::NOT_FOUND,
+            "replay file not available",
+        )),
     }
 }
 
@@ -278,41 +280,59 @@ pub async fn replay_data(
     Path(score_id): Path<i64>,
 ) -> Response {
     if score_id <= 0 {
-        return json_error(StatusCode::BAD_REQUEST, "invalid score id");
+        return super::with_private_no_store(json_error(
+            StatusCode::BAD_REQUEST,
+            "invalid score id",
+        ));
     }
     let detail = match state.db.get_score_detail(score_id).await {
         Ok(Some(d)) => d,
-        _ => return json_error(StatusCode::NOT_FOUND, "score not found"),
+        _ => {
+            return super::with_private_no_store(json_error(
+                StatusCode::NOT_FOUND,
+                "score not found",
+            ))
+        }
     };
-    let owner = state.db.get_user_by_id(detail.user_id).await.ok().flatten();
-    let restricted = owner.as_ref().map(|u| u.restricted != 0).unwrap_or(true);
-    if restricted && require_staff(&state, &headers, false).await.is_err() {
-        return json_error(StatusCode::NOT_FOUND, "replay not found");
-    }
     let meta = match state.db.get_score_for_replay_download(score_id).await {
         Ok(Some(m)) => m,
-        _ => return json_error(StatusCode::NOT_FOUND, "replay not found"),
-    };
-    let path = PathBuf::from(&state.config.data_dir)
-        .join("replays")
-        .join(format!("{score_id}.osr"));
-    let Ok(file_meta) = tokio::fs::symlink_metadata(&path).await else {
-        return json_error(StatusCode::NOT_FOUND, "replay file not available");
-    };
-    if !file_meta.is_file() {
-        return json_error(StatusCode::NOT_FOUND, "replay file not available");
-    }
-    if file_meta.len() > MAX_REPLAY_BYTES {
-        return json_error(StatusCode::PAYLOAD_TOO_LARGE, "replay file too large");
-    }
-    let Ok(bytes) = tokio::fs::read(&path).await else {
-        return json_error(StatusCode::NOT_FOUND, "replay file not available");
-    };
-    if let Some(expected) = &meta.replay_hash {
-        if &osu_aio_core::auth::sha256_hex(&bytes) != expected {
-            return json_error(StatusCode::NOT_FOUND, "replay unavailable");
+        _ => {
+            return super::with_private_no_store(json_error(
+                StatusCode::NOT_FOUND,
+                "replay not found",
+            ))
         }
+    };
+    if meta.user_restricted && require_staff(&state, &headers, false).await.is_err() {
+        return super::with_private_no_store(json_error(StatusCode::NOT_FOUND, "replay not found"));
     }
+    let bytes = match crate::replay_availability::read_verified_replay(
+        state.config.data_dir.clone(),
+        score_id,
+        meta.replay_hash.clone(),
+    )
+    .await
+    {
+        Ok(b) => b,
+        Err(crate::replay_availability::ReplayReadError::TooLarge) => {
+            return super::with_private_no_store(json_error(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "replay file too large",
+            ))
+        }
+        Err(crate::replay_availability::ReplayReadError::HashMismatch) => {
+            return super::with_private_no_store(json_error(
+                StatusCode::NOT_FOUND,
+                "replay unavailable",
+            ))
+        }
+        Err(_) => {
+            return super::with_private_no_store(json_error(
+                StatusCode::NOT_FOUND,
+                "replay file not available",
+            ))
+        }
+    };
     let expected_md5 = meta.beatmap_md5.clone();
     let expected_user = meta.username.clone();
     let verified = {
@@ -339,7 +359,12 @@ pub async fn replay_data(
     };
     let verified = match verified {
         Ok(Ok(v)) => v,
-        _ => return json_error(StatusCode::NOT_FOUND, "replay unavailable"),
+        _ => {
+            return super::with_private_no_store(json_error(
+                StatusCode::NOT_FOUND,
+                "replay unavailable",
+            ))
+        }
     };
     let truncated = verified.frames.len() > 60_000;
     let frames: Vec<_> = verified
@@ -435,11 +460,11 @@ pub async fn replay_data(
     }
     let catch_scale = (1.0_f64 - 0.7_f64 * ((cs - 5.0) / 5.0)).abs();
     let catcher_width = 106.75 * catch_scale * 0.8;
-    Json(serde_json::json!({
+    super::with_private_no_store(Json(serde_json::json!({
         "score":{"id":detail.id,"user_id":detail.user_id,"username":detail.username,"beatmap_md5":detail.beatmap_md5,"mode":detail.mode,"mods":detail.mods,"score":detail.score,"max_combo":detail.max_combo,"accuracy":detail.accuracy,"rank":detail.grade,"count_300":detail.count_300,"count_100":detail.count_100,"count_50":detail.count_50,"count_miss":detail.count_miss,"verification_status":detail.verification_status,"created_at":detail.created_at},
         "beatmap":{"cs":cs,"ar":ar,"od":diff["od"],"hp":diff["hp"],"circle_radius":54.4-4.48*cs,"approach_time_ms":if ar<5.0{1800.0-120.0*ar}else{1200.0-150.0*(ar-5.0)},"key_count":key_count,"catcher_width":catcher_width,"mods":detail.mods,"hit_objects":objects},
         "frames":frames,"truncated":truncated
-    })).into_response()
+    })).into_response())
 }
 struct SseGuard(std::sync::Arc<std::sync::atomic::AtomicU64>);
 impl Drop for SseGuard {
@@ -506,7 +531,7 @@ pub async fn metrics(State(state): State<AppState>, headers: HeaderMap) -> Respo
         .unwrap_or(false);
     if !file_ok {
         match require_auth_user(&state, &headers).await {
-            Ok(u) if is_admin_or_owner(u.privileges) => {}
+            Ok(u) if super::is_active_staff(&u, false) => {}
             Ok(_) => return json_error(StatusCode::FORBIDDEN, "staff required"),
             Err(_) => return json_error(StatusCode::UNAUTHORIZED, "unauthorized"),
         }

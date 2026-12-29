@@ -17,7 +17,7 @@ use std::net::IpAddr;
 
 use axum::{
     extract::State,
-    http::{header, HeaderMap, StatusCode},
+    http::{header, HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
     Json,
 };
@@ -34,6 +34,27 @@ struct ApiError {
 
 fn json_error(status: StatusCode, msg: impl Into<String>) -> Response {
     (status, Json(ApiError { error: msg.into() })).into_response()
+}
+
+/// Ensures sensitive or replay responses are never stored in shared or public caches.
+pub(crate) fn with_private_no_store(mut res: Response) -> Response {
+    res.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, no-store"),
+    );
+    res
+}
+
+/// Returns `true` only when `user` is non-bot, NOT restricted, and holds the required staff privilege.
+pub(crate) fn is_active_staff(user: &UserRecord, owner_only: bool) -> bool {
+    if user.id == 1 || user.restricted != 0 {
+        return false;
+    }
+    if owner_only {
+        is_owner(user.privileges)
+    } else {
+        is_admin_or_owner(user.privileges)
+    }
 }
 
 /// Public user projection (never exposes `email`).
@@ -197,12 +218,13 @@ async fn require_staff(
     owner_only: bool,
 ) -> Result<UserRecord, Response> {
     let user = require_auth_user(state, headers).await?;
-    let allowed = if owner_only {
-        is_owner(user.privileges)
-    } else {
-        is_admin_or_owner(user.privileges)
-    };
-    if !allowed {
+    if user.restricted != 0 {
+        return Err(json_error(
+            StatusCode::FORBIDDEN,
+            "restricted accounts cannot perform staff actions",
+        ));
+    }
+    if !is_active_staff(&user, owner_only) {
         return Err(json_error(
             StatusCode::FORBIDDEN,
             if owner_only {

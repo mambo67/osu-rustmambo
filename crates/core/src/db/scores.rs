@@ -20,6 +20,50 @@ use super::{
     LOCAL_PB, LOCAL_RX_PB, RELAX_SQL, VANILLA_SQL,
 };
 
+#[allow(clippy::too_many_arguments)]
+fn medal_input_from_persisted(
+    mode: i64,
+    status: i64,
+    mods: i64,
+    count_miss: i64,
+    grade: String,
+    pp: f64,
+    verification_status: String,
+    beatmap_stars: Option<f64>,
+    beatmap_status: Option<i64>,
+) -> MedalScoreInput {
+    let passed = status > 0;
+    let is_std_rx = mode == 0 && is_relax_mod(mods);
+    let map_ranked = matches!(beatmap_status, Some(2) | Some(3));
+    let ranking_eligible = passed
+        && map_ranked
+        && if is_std_rx {
+            is_score_rx_ranking_eligible(mode, 2, mods, &verification_status)
+        } else {
+            is_score_ranking_eligible(mode, 2, mods, &verification_status)
+        };
+    MedalScoreInput {
+        passed,
+        count_miss,
+        grade,
+        pp,
+        stars: beatmap_stars,
+        mods,
+        ranking_eligible,
+        verification_status,
+    }
+}
+
+/// Execution counters for startup medal reconciliation.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MedalReconcileStats {
+    pub inserted: usize,
+    pub score_batches: usize,
+    pub scores_scanned: usize,
+    pub medal_lookup_queries: usize,
+    pub medal_rows_fetched: usize,
+}
+
 impl Database {
     /// Full public detail for one score; BanchoBot scores are hidden.
     pub async fn get_score_detail(&self, score_id: i64) -> Result<Option<ScoreDetail>, CoreError> {
@@ -273,7 +317,37 @@ impl Database {
         &self,
         input: &NewScoreInput,
     ) -> Result<ScoreSubmissionOutcome, CoreError> {
+        self.save_score_and_update_stats_with_medals(input, None)
+            .await
+    }
+
+    /// Persists a submitted score and (when provided) evaluates/inserts earned medals inside
+    /// the same `BEGIN IMMEDIATE` transaction using persisted score state and authoritative
+    /// beatmap metadata. Duplicate passed retries ignore incoming medal metadata and only
+    /// idempotently heal medals justified by the original persisted score while preserving
+    /// existing `unlocked_at` timestamps.
+    pub async fn save_score_and_update_stats_with_medals(
+        &self,
+        input: &NewScoreInput,
+        medals: Option<&MedalScoreInput>,
+    ) -> Result<ScoreSubmissionOutcome, CoreError> {
+        let flag = std::sync::atomic::AtomicBool::new(false);
+        self.save_score_and_update_stats_with_medals_and_commit_flag(input, medals, &flag)
+            .await
+    }
+
+    /// Same as [`Self::save_score_and_update_stats_with_medals`], but sets `commit_attempted`
+    /// with `Release` ordering immediately before calling `tx.commit()` for a non-duplicate
+    /// score so callers can safely decide whether to preserve staged replay evidence on cancel.
+    pub async fn save_score_and_update_stats_with_medals_and_commit_flag(
+        &self,
+        input: &NewScoreInput,
+        medals: Option<&MedalScoreInput>,
+        commit_attempted: &std::sync::atomic::AtomicBool,
+    ) -> Result<ScoreSubmissionOutcome, CoreError> {
         let is_std_rx = input.mode == 0 && is_relax_mod(input.mods);
+        #[cfg(test)]
+        test_hooks::notify_entering_begin_immediate();
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         // Compute old_rank inside the BEGIN IMMEDIATE transaction so rank delta matches the committed snapshot.
         let old_rank = Self::compute_global_rank_for_ruleset_on_conn(
@@ -285,25 +359,120 @@ impl Database {
         .await?
         .unwrap_or(0);
 
+        #[derive(sqlx::FromRow)]
+        struct DupScoreRow {
+            id: i64,
+            status: i64,
+            replay_hash: Option<String>,
+            mode: i64,
+            mods: i64,
+            count_miss: i64,
+            grade: String,
+            pp: f64,
+            verification_status: String,
+            beatmap_stars: Option<f64>,
+            beatmap_status: Option<i64>,
+        }
+
         let result: Result<ScoreSubmissionOutcome, CoreError> = async {
-            // Atomic duplicate check inside BEGIN IMMEDIATE: replay_hash identifies
-            // the exact play; without it fall back to recent score/combo/mods.
-            let dup_id: Option<i64> = if let Some(hash) = &input.replay_hash {
-                sqlx::query_scalar("SELECT id FROM scores WHERE user_id=?1 AND beatmap_md5=?2 AND mode=?3 AND replay_hash=?4 AND (mods & 128) = (?5 & 128) AND created_at >= datetime('now','-60 seconds') LIMIT 1")
-                    .bind(input.user_id).bind(&input.beatmap_md5).bind(input.mode).bind(hash).bind(input.mods)
-                    .fetch_optional(&mut *tx).await?
+            // Atomic duplicate check inside BEGIN IMMEDIATE: separate failed/quit (status=0)
+            // from passed (status>0) and match exact mods so a prior quit or different mod set
+            // never hides a valid passed submission.
+            let status_filter = if input.passed {
+                "s.status > 0"
             } else {
-                sqlx::query_scalar("SELECT id FROM scores WHERE user_id=?1 AND beatmap_md5=?2 AND mode=?3 AND score=?4 AND max_combo=?5 AND mods=?6 AND created_at >= datetime('now','-60 seconds') LIMIT 1")
-                    .bind(input.user_id).bind(&input.beatmap_md5).bind(input.mode).bind(input.score).bind(input.max_combo).bind(input.mods)
-                    .fetch_optional(&mut *tx).await?
+                "s.status = 0"
             };
-            if let Some(existing_id) = dup_id {
+            let dup_row: Option<DupScoreRow> = if let Some(hash) = &input.replay_hash {
+                let sql = format!(
+                    "SELECT s.id, s.status, s.replay_hash, s.mode, s.mods, s.count_miss,
+                            s.grade, s.pp, s.verification_status,
+                            b.stars AS beatmap_stars, b.status AS beatmap_status
+                     FROM scores s
+                     LEFT JOIN beatmaps b ON b.md5 = s.beatmap_md5
+                     WHERE s.user_id=?1 AND s.beatmap_md5=?2 AND s.mode=?3 AND s.replay_hash=?4
+                       AND s.mods=?5 AND {status_filter}
+                       AND s.created_at >= datetime('now','-60 seconds')
+                     ORDER BY s.id DESC LIMIT 1"
+                );
+                sqlx::query_as(&sql)
+                    .bind(input.user_id)
+                    .bind(&input.beatmap_md5)
+                    .bind(input.mode)
+                    .bind(hash)
+                    .bind(input.mods)
+                    .fetch_optional(&mut *tx)
+                    .await?
+            } else {
+                let sql = format!(
+                    "SELECT s.id, s.status, s.replay_hash, s.mode, s.mods, s.count_miss,
+                            s.grade, s.pp, s.verification_status,
+                            b.stars AS beatmap_stars, b.status AS beatmap_status
+                     FROM scores s
+                     LEFT JOIN beatmaps b ON b.md5 = s.beatmap_md5
+                     WHERE s.user_id=?1 AND s.beatmap_md5=?2 AND s.mode=?3
+                       AND s.score=?4 AND s.max_combo=?5 AND s.mods=?6 AND {status_filter}
+                       AND s.created_at >= datetime('now','-60 seconds')
+                     ORDER BY s.id DESC LIMIT 1"
+                );
+                sqlx::query_as(&sql)
+                    .bind(input.user_id)
+                    .bind(&input.beatmap_md5)
+                    .bind(input.mode)
+                    .bind(input.score)
+                    .bind(input.max_combo)
+                    .bind(input.mods)
+                    .fetch_optional(&mut *tx)
+                    .await?
+            };
+            if let Some(existing) = dup_row {
+                if medals.is_some() && input.passed && existing.status > 0 && input.user_id != 1 {
+                    let persisted_medal_input = medal_input_from_persisted(
+                        existing.mode,
+                        existing.status,
+                        existing.mods,
+                        existing.count_miss,
+                        existing.grade,
+                        existing.pp,
+                        existing.verification_status,
+                        existing.beatmap_stars,
+                        existing.beatmap_status,
+                    );
+                    for medal_id in evaluate_medals(&persisted_medal_input) {
+                        sqlx::query(
+                            "INSERT OR IGNORE INTO user_medals (user_id, medal_id) VALUES (?1, ?2)",
+                        )
+                        .bind(input.user_id)
+                        .bind(medal_id)
+                        .execute(&mut *tx)
+                        .await?;
+                    }
+                }
+                let duplicate_repair_eligible = input.passed
+                    && existing.status > 0
+                    && input.replay_hash.is_some()
+                    && existing.replay_hash.as_deref() == input.replay_hash.as_deref();
                 let stats = if is_std_rx {
                     sqlx::query_as::<_, UserStatsRecord>("SELECT user_id, 0 AS mode, total_score, ranked_score, playcount, accuracy, pp FROM user_stats_rx WHERE user_id=?1").bind(input.user_id).fetch_optional(&mut *tx).await?
                 } else {
                     sqlx::query_as::<_, UserStatsRecord>("SELECT user_id, mode, total_score, ranked_score, playcount, accuracy, pp FROM user_stats WHERE user_id=?1 AND mode=?2").bind(input.user_id).bind(input.mode).fetch_optional(&mut *tx).await?
                 }.unwrap_or(UserStatsRecord{user_id:input.user_id,mode:input.mode,total_score:0,ranked_score:0,playcount:0,accuracy:100.0,pp:0.0});
-                return Ok(ScoreSubmissionOutcome{score_id:existing_id,is_new_best:false,old_rank,new_rank:old_rank,old_pp:stats.pp,new_pp:stats.pp,old_ranked_score:stats.ranked_score,new_ranked_score:stats.ranked_score,old_accuracy:stats.accuracy,new_accuracy:stats.accuracy,stats,duplicate:true});
+                return Ok(ScoreSubmissionOutcome {
+                    score_id: existing.id,
+                    is_new_best: false,
+                    old_rank,
+                    new_rank: old_rank,
+                    old_pp: stats.pp,
+                    new_pp: stats.pp,
+                    old_ranked_score: stats.ranked_score,
+                    new_ranked_score: stats.ranked_score,
+                    old_total_score: stats.total_score,
+                    old_accuracy: stats.accuracy,
+                    new_accuracy: stats.accuracy,
+                    stats,
+                    duplicate: true,
+                    duplicate_repair_eligible,
+                });
             }
 
             let old_stats = if is_std_rx {
@@ -485,6 +654,36 @@ impl Database {
                 pp: weighted_pp,
             };
 
+            if medals.is_some() && input.user_id != 1 {
+                let stored_pp = if new_eligible { input.pp } else { 0.0 };
+                let beatmap_meta: Option<(f64, i64)> =
+                    sqlx::query_as("SELECT stars, status FROM beatmaps WHERE md5 = ?1")
+                        .bind(&input.beatmap_md5)
+                        .fetch_optional(&mut *tx)
+                        .await?;
+                let mut persisted_medal_input = medal_input_from_persisted(
+                    input.mode,
+                    score_status,
+                    input.mods,
+                    input.count_miss,
+                    input.grade.clone(),
+                    stored_pp,
+                    input.verification_status.clone(),
+                    beatmap_meta.map(|(stars, _)| stars),
+                    beatmap_meta.map(|(_, status)| status),
+                );
+                persisted_medal_input.ranking_eligible &= new_eligible;
+                for medal_id in evaluate_medals(&persisted_medal_input) {
+                    sqlx::query(
+                        "INSERT OR IGNORE INTO user_medals (user_id, medal_id) VALUES (?1, ?2)",
+                    )
+                    .bind(input.user_id)
+                    .bind(medal_id)
+                    .execute(&mut *tx)
+                    .await?;
+                }
+            }
+
             Ok(ScoreSubmissionOutcome {
                 score_id,
                 is_new_best,
@@ -494,10 +693,12 @@ impl Database {
                 new_pp: weighted_pp,
                 old_ranked_score: old_stats.ranked_score,
                 new_ranked_score: ranked_score_sum,
+                old_total_score: old_stats.total_score,
                 old_accuracy: old_stats.accuracy,
                 new_accuracy,
                 stats: updated_stats,
                 duplicate: false,
+                duplicate_repair_eligible: false,
             })
         }
         .await;
@@ -522,6 +723,11 @@ impl Database {
                         outcome.new_accuracy,
                     )
                     .await?;
+                    #[cfg(test)]
+                    test_hooks::hit_before_commit().await;
+                    #[cfg(osu_test_failpoints)]
+                    crate::failpoints::hit("during_db_tx_before_commit");
+                    commit_attempted.store(true, std::sync::atomic::Ordering::Release);
                 }
                 tx.commit().await?;
                 Ok(outcome)
@@ -767,6 +973,255 @@ impl Database {
         Ok(earned)
     }
 
+    /// Default keyset batch size for startup medal reconciliation.
+    pub const MEDAL_RECONCILE_BATCH_SIZE: usize = 2_000;
+
+    /// Bounded in-memory cache of already-known user medal bitmasks.
+    pub const MEDAL_RECONCILE_MAX_CACHED_USERS: usize = 16_384;
+
+    /// Idempotently reconciles any missing medals for passed verified scores
+    /// (e.g. from historical post-commit medal failures), preserving existing
+    /// `unlocked_at` timestamps and performing zero writes when nothing is missing.
+    ///
+    /// Uses bounded keyset pagination (`s.id > ? ORDER BY s.id ASC LIMIT ?`),
+    /// zero-allocation bitmask evaluation, and a bounded per-user medal cache so
+    /// repeated users across batches are never re-queried redundantly while peak
+    /// memory stays strictly bounded regardless of table size.
+    pub async fn reconcile_missing_medals(&self) -> Result<usize, CoreError> {
+        Ok(self
+            .reconcile_missing_medals_with_stats(
+                Self::MEDAL_RECONCILE_BATCH_SIZE,
+                Self::MEDAL_RECONCILE_MAX_CACHED_USERS,
+            )
+            .await?
+            .inserted)
+    }
+
+    /// Keyset-paginated startup medal reconciliation with configurable batch size.
+    pub async fn reconcile_missing_medals_with_batch_size(
+        &self,
+        batch_size: usize,
+    ) -> Result<usize, CoreError> {
+        Ok(self
+            .reconcile_missing_medals_with_stats(batch_size, Self::MEDAL_RECONCILE_MAX_CACHED_USERS)
+            .await?
+            .inserted)
+    }
+
+    /// Keyset-paginated startup medal reconciliation returning detailed execution stats.
+    pub async fn reconcile_missing_medals_with_stats(
+        &self,
+        batch_size: usize,
+        max_cached_users: usize,
+    ) -> Result<MedalReconcileStats, CoreError> {
+        use std::collections::HashMap;
+
+        const USER_MEDALS_IN_CHUNK: usize = 200;
+
+        #[derive(sqlx::FromRow)]
+        struct Row {
+            id: i64,
+            user_id: i64,
+            mode: i64,
+            status: i64,
+            mods: i64,
+            count_miss: i64,
+            grade_fast: i64,
+            grade_raw: Option<String>,
+            pp: f64,
+            ver_code: i64,
+            beatmap_stars: Option<f64>,
+            beatmap_status: Option<i64>,
+        }
+
+        let batch_limit = batch_size.clamp(1, 5_000) as i64;
+        let cache_cap = max_cached_users.max(1);
+        let mut last_id = i64::MIN;
+        let mut known_medals: HashMap<i64, u32> = HashMap::new();
+        let mut stats = MedalReconcileStats::default();
+
+        loop {
+            let rows: Vec<Row> = sqlx::query_as(
+                "SELECT s.id, s.user_id, s.mode, s.status, s.mods, s.count_miss,
+                        CASE
+                            WHEN s.grade IN ('S', 'SH', 'A', 'B', 'C', 'D', 'F') THEN 0
+                            WHEN s.grade IN ('X', 'XH', 'SS', 'SSH') THEN 1
+                            ELSE 2
+                        END AS grade_fast,
+                        CASE
+                            WHEN s.grade IN ('S', 'SH', 'A', 'B', 'C', 'D', 'F', 'X', 'XH', 'SS', 'SSH') THEN NULL
+                            ELSE s.grade
+                        END AS grade_raw,
+                        s.pp,
+                        CASE s.verification_status
+                            WHEN 'simulated_verified' THEN 1
+                            WHEN 'cursor_simulated' THEN 2
+                            WHEN 'structural_only' THEN 3
+                            ELSE 0
+                        END AS ver_code,
+                        b.stars AS beatmap_stars, b.status AS beatmap_status
+                 FROM scores s
+                 LEFT JOIN beatmaps b ON b.md5 = s.beatmap_md5
+                 WHERE s.id > ?1
+                   AND s.user_id != 1
+                   AND s.status IN (1, 2)
+                   AND s.verification_status IN ('simulated_verified', 'cursor_simulated', 'structural_only')
+                 ORDER BY s.id ASC
+                 LIMIT ?2",
+            )
+            .bind(last_id)
+            .bind(batch_limit)
+            .fetch_all(&self.pool)
+            .await?;
+
+            if rows.is_empty() {
+                break;
+            }
+            stats.score_batches += 1;
+            stats.scores_scanned += rows.len();
+            last_id = rows.last().expect("non-empty batch").id;
+
+            let mut batch_candidates: HashMap<i64, u32> = HashMap::new();
+            for s in rows {
+                let ver = match s.ver_code {
+                    1 => "simulated_verified",
+                    2 => "cursor_simulated",
+                    3 => "structural_only",
+                    _ => continue,
+                };
+                let passed = s.status > 0;
+                let is_ss_grade = match s.grade_fast {
+                    0 => false,
+                    1 => true,
+                    _ => s
+                        .grade_raw
+                        .as_deref()
+                        .is_some_and(crate::medals::is_ss_grade),
+                };
+                let is_std_rx = s.mode == 0 && is_relax_mod(s.mods);
+                let map_ranked = matches!(s.beatmap_status, Some(2) | Some(3));
+                let ranking_eligible = passed
+                    && map_ranked
+                    && if is_std_rx {
+                        is_score_rx_ranking_eligible(s.mode, 2, s.mods, ver)
+                    } else {
+                        is_score_ranking_eligible(s.mode, 2, s.mods, ver)
+                    };
+                let earned_mask = crate::medals::evaluate_medals_mask_raw(
+                    passed,
+                    s.count_miss,
+                    is_ss_grade,
+                    s.pp,
+                    s.beatmap_stars,
+                    s.mods,
+                    ranking_eligible,
+                    ver,
+                );
+                if earned_mask == 0 {
+                    continue;
+                }
+                if let Some(&known) = known_medals.get(&s.user_id) {
+                    if earned_mask & !known == 0 {
+                        continue;
+                    }
+                }
+                *batch_candidates.entry(s.user_id).or_insert(0) |= earned_mask;
+            }
+
+            if batch_candidates.is_empty() {
+                continue;
+            }
+
+            // Snapshot already-cached users in this batch BEFORE any cache eviction so
+            // existing masks are never lost mid-batch (preserving the zero-write invariant).
+            let mut batch_known: HashMap<i64, u32> = HashMap::with_capacity(batch_candidates.len());
+            let mut uncached_users: Vec<i64> = Vec::new();
+            for &uid in batch_candidates.keys() {
+                if let Some(&mask) = known_medals.get(&uid) {
+                    batch_known.insert(uid, mask);
+                } else {
+                    uncached_users.push(uid);
+                }
+            }
+            if !uncached_users.is_empty() {
+                uncached_users.sort_unstable();
+                if known_medals.len().saturating_add(uncached_users.len()) > cache_cap {
+                    known_medals.clear();
+                }
+                let can_cache = uncached_users.len() <= cache_cap;
+                let mut fetched_batch: HashMap<i64, u32> = HashMap::new();
+                for chunk in uncached_users.chunks(USER_MEDALS_IN_CHUNK) {
+                    let placeholders = std::iter::repeat_n("?", chunk.len())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let sql = format!(
+                        "SELECT user_id, medal_id FROM user_medals WHERE user_id IN ({placeholders})"
+                    );
+                    let mut q = sqlx::query_as::<_, (i64, String)>(&sql);
+                    for &uid in chunk {
+                        q = q.bind(uid);
+                    }
+                    let found = q.fetch_all(&self.pool).await?;
+                    stats.medal_lookup_queries += 1;
+                    stats.medal_rows_fetched += found.len();
+                    for (uid, mid) in found {
+                        if let Some(bit) = crate::medals::medal_bit(&mid) {
+                            *fetched_batch.entry(uid).or_insert(0) |= 1u32 << bit;
+                        }
+                    }
+                }
+                for uid in uncached_users {
+                    let mask = fetched_batch.remove(&uid).unwrap_or(0);
+                    batch_known.insert(uid, mask);
+                    if can_cache {
+                        known_medals.insert(uid, mask);
+                    }
+                }
+            }
+
+            let mut sorted_users: Vec<i64> = batch_candidates.keys().copied().collect();
+            sorted_users.sort_unstable();
+            let mut missing: Vec<(i64, &'static str)> = Vec::new();
+            let mut newly_earned: Vec<(i64, u32)> = Vec::new();
+            for uid in sorted_users {
+                let need = batch_candidates[&uid];
+                let have = batch_known.get(&uid).copied().unwrap_or(0);
+                let diff = need & !have;
+                if diff != 0 {
+                    for (i, def) in crate::medals::MEDAL_CATALOG.iter().enumerate() {
+                        if diff & (1u32 << i) != 0 {
+                            missing.push((uid, def.id));
+                        }
+                    }
+                    newly_earned.push((uid, diff));
+                }
+            }
+            if missing.is_empty() {
+                continue;
+            }
+
+            let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+            for (user_id, medal_id) in missing {
+                let res = sqlx::query(
+                    "INSERT OR IGNORE INTO user_medals (user_id, medal_id) VALUES (?1, ?2)",
+                )
+                .bind(user_id)
+                .bind(medal_id)
+                .execute(&mut *tx)
+                .await?;
+                stats.inserted += res.rows_affected() as usize;
+            }
+            tx.commit().await?;
+            for (uid, diff) in newly_earned {
+                if let Some(entry) = known_medals.get_mut(&uid) {
+                    *entry |= diff;
+                }
+            }
+        }
+
+        Ok(stats)
+    }
+
     /// Unlocked medals for a profile, in catalog order.
     pub async fn list_user_medals(&self, user_id: i64) -> Result<Vec<MedalEntry>, CoreError> {
         let rows: Vec<(String, String)> =
@@ -936,6 +1391,17 @@ impl Database {
                 .fetch_optional(&self.pool)
                 .await?,
         )
+    }
+    pub async fn score_status_and_replay_hash(
+        &self,
+        score_id: i64,
+    ) -> Result<Option<(i64, Option<String>)>, CoreError> {
+        Ok(sqlx::query_as::<_, (i64, Option<String>)>(
+            "SELECT status, replay_hash FROM scores WHERE id=?1",
+        )
+        .bind(score_id)
+        .fetch_optional(&self.pool)
+        .await?)
     }
     pub async fn score_ids_by_replay_hash(&self, hash: &str) -> Result<Vec<i64>, CoreError> {
         Ok(sqlx::query_scalar(
@@ -1164,6 +1630,74 @@ impl Database {
                 Ok(counts)
             }
             Err(e) => Err(e),
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod test_hooks {
+    use std::sync::{Mutex, OnceLock};
+    use tokio::sync::oneshot;
+
+    type HookFn = Box<dyn FnOnce() -> (oneshot::Sender<()>, oneshot::Receiver<()>) + Send>;
+
+    struct State {
+        before_commit: Option<HookFn>,
+        entering_begin_immediate: Option<oneshot::Sender<()>>,
+    }
+
+    fn state() -> &'static Mutex<State> {
+        static S: OnceLock<Mutex<State>> = OnceLock::new();
+        S.get_or_init(|| {
+            Mutex::new(State {
+                before_commit: None,
+                entering_begin_immediate: None,
+            })
+        })
+    }
+
+    /// Installs a one-shot async pause right before `tx.commit()` on a non-duplicate score insert.
+    /// Returns `(arrived_rx, release_tx)`.
+    pub(crate) fn arm_before_commit() -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (arrived_tx, arrived_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        let mut s = state().lock().unwrap_or_else(|e| e.into_inner());
+        s.before_commit = Some(Box::new(move || (arrived_tx, release_rx)));
+        (arrived_rx, release_tx)
+    }
+
+    pub(crate) fn arm_entering_begin_immediate() -> oneshot::Receiver<()> {
+        let (tx, rx) = oneshot::channel();
+        let mut s = state().lock().unwrap_or_else(|e| e.into_inner());
+        s.entering_begin_immediate = Some(tx);
+        rx
+    }
+
+    pub(crate) fn notify_entering_begin_immediate() {
+        let tx = {
+            let mut s = state().lock().unwrap_or_else(|e| e.into_inner());
+            s.entering_begin_immediate.take()
+        };
+        if let Some(tx) = tx {
+            let _ = tx.send(());
+        }
+    }
+
+    pub(crate) fn clear() {
+        let mut s = state().lock().unwrap_or_else(|e| e.into_inner());
+        s.before_commit = None;
+        s.entering_begin_immediate = None;
+    }
+
+    pub(crate) async fn hit_before_commit() {
+        let hook = {
+            let mut s = state().lock().unwrap_or_else(|e| e.into_inner());
+            s.before_commit.take()
+        };
+        if let Some(f) = hook {
+            let (arrived_tx, release_rx) = f();
+            let _ = arrived_tx.send(());
+            let _ = release_rx.await;
         }
     }
 }

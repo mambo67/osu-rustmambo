@@ -15,8 +15,8 @@ use bancho_protocol::{
 };
 use chrono::Utc;
 use osu_aio_core::{
-    calculate_pp_breakdown, format_mods, is_admin_or_owner, is_owner, is_relax_mod, parse_mods_str,
-    privileges_for_role, role_from_privileges, CoreError,
+    calculate_pp_breakdown, format_mods, is_relax_mod, parse_mods_str, privileges_for_role,
+    role_from_privileges, CoreError,
 };
 use tracing::{debug, info, warn};
 use uuid::Uuid;
@@ -384,7 +384,10 @@ async fn handle_packets(state: AppState, token: &str, body: &[u8]) -> Response {
             ClientPacket::LobbyJoin => state.mp_lobby_join(user_id),
             ClientPacket::LobbyPart => state.mp_lobby_part(user_id),
             ClientPacket::MatchCreate(data) => {
-                if state.sessions.get(token).is_some_and(|s| s.restricted) {
+                let restricted = live_bancho_user(&state, token, user_id)
+                    .await
+                    .is_none_or(|u| u.restricted != 0);
+                if restricted {
                     let mut w = PacketWriter::new();
                     w.write_match_join_fail();
                     w.write_notification("Restricted accounts cannot create multiplayer rooms.");
@@ -394,7 +397,10 @@ async fn handle_packets(state: AppState, token: &str, body: &[u8]) -> Response {
                 }
             }
             ClientPacket::MatchJoin { match_id, password } => {
-                if state.sessions.get(token).is_some_and(|s| s.restricted) {
+                let restricted = live_bancho_user(&state, token, user_id)
+                    .await
+                    .is_none_or(|u| u.restricted != 0);
+                if restricted {
                     let mut w = PacketWriter::new();
                     w.write_match_join_fail();
                     w.write_notification("Restricted accounts cannot join multiplayer rooms.");
@@ -504,7 +510,7 @@ async fn handle_packets(state: AppState, token: &str, body: &[u8]) -> Response {
     bancho_ok_response(token, outgoing)
 }
 
-use commands::{handle_bot_pm, handle_chat_command, handle_mp_command};
+use commands::{handle_bot_pm, handle_chat_command, handle_mp_command, live_bancho_user};
 /// Bancho `FriendAdd` / `FriendRemove` packets: persist, then echo the fresh
 /// friends list back to the client.
 async fn handle_friend_change(state: &AppState, user_id: i32, target_id: i32, add: bool) {

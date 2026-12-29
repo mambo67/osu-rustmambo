@@ -26,6 +26,7 @@ jobs:
       - uses: actions/checkout@v7
       - name: Check reviewed migrations and offline controls without release artifacts
         run: |
+          python3 -B scripts/test-python-assert-guards.py
           python3 -B scripts/test-rollback-harness.py
           python3 -B scripts/test-rollback-preflight.py
       - name: Exercise encrypted off-site backups with a local rclone alias
@@ -33,6 +34,36 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends age rclone
           python3 -B scripts/test-offsite.py
+
+  modern-privacy:
+    name: Modern fallback replay privacy
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      CARGO_BUILD_JOBS: "2"
+      CARGO_PROFILE_RELEASE_LTO: "false"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Verify recovery inputs and pinned privacy patch
+        run: |
+          set -euo pipefail
+          test -s scripts/test-round-a11-crash.py
+          test -s scripts/test-round-b1-auth.py
+          python3 -B scripts/test-round-a2.py --controls-only
+          base=3584f82ce27c75a38d81ac0caab4c49b225124fd
+          test "$(git rev-parse --verify 'v0.4.5^{commit}')" = "$base"
+          src=$(mktemp -d)
+          trap 'rm -rf -- "$src"' EXIT
+          git archive "$base" | tar -x -C "$src"
+          git -C "$src" apply --check --whitespace=error "$PWD/scripts/modern-replay-privacy.patch"
+          cargo fetch --locked --target x86_64-unknown-linux-gnu --manifest-path "$src/Cargo.toml"
+      - name: Build modern fallback offline and check replay privacy across restarts
+        run: python3 -B scripts/test-round-a2.py --build-modern-privacy
 
   frontend:
     name: Frontend tests, typecheck, and build
