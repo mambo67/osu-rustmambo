@@ -4,22 +4,58 @@ Back to [README](../README.md).
 
 ## In-Game Commands
 
-Send commands in `#osu` (public channels) or via PM to **BanchoBot**:
+Send commands in `#osu` (public channels), `#multiplayer`, `#spectator`, or via PM to **BanchoBot** (Akatsuki `bancho.py` command parity, zero DB migration):
 
-| Command | Role | Description |
-|---|---|---|
-| `/np` *(PM to BanchoBot)* | All | Show Star Rating and FC PP (`100% / 99% / 98% / 95%`) for the current beatmap & mods |
-| `!np [+mods]` / `!pp [+mods]` | All | Calculate Star Rating and PP for the selected beatmap (e.g., `!np +HDHR`) |
-| `!rs [user] [rx]` / `!last [user] [rx]` | All | Most recent score (add `rx` for the latest Relax play) |
-| `!top [user] [rx]` | All | Top 3 ranking-eligible plays (Vanilla, or Relax with `rx`) |
-| `!stats [user] [rx]` | All | Global/country rank, PP, accuracy and playcount (never email) |
-| `!with <mods>` | All | Star Rating + FC PP (`100% / 99% / 98% / 95%`) for the last `/np` or selected map with other mods (e.g. `!with HDDT`, `!with NM`) |
-| `!roll [max]` | All | Roll a random number between `1` and `max` (default `100`) |
-| `!help` | All | List available commands for your role |
-| `!sync` | Admin / Owner | Re-sync the selected beatmap's metadata and status from Bancho mirrors |
-| `!rank <status>` | Admin / Owner | Set beatmap status (`ranked`, `approved`, `qualified`, `loved`, `unranked`) |
-| `!announce <msg\|clear>` | Admin / Owner | Broadcast a live Bancho notification and pin/clear the homepage announcement banner |
-| `!setrole <user> <role>` | Owner | Assign a user's role (`owner`, `admin`, `mod`, `bat`, `supporter`, `player`) |
+### User Commands
+
+| Command | Aliases | Role | Description |
+| --- | --- | --- | --- |
+| `!help` | `!`, `!h` | All | Show categorized commands available for your live privileges (hidden) |
+| `/np` *(PM to BanchoBot)* | — | All | Show Star Rating and FC PP (`100% / 99% / 98% / 95%`) and record map for `!with`/`!request`/`!map` |
+| `!np [+mods]` | `!pp` | All | Calculate Star Rating and PP breakdown for the selected beatmap |
+| `!with <acc/nmiss/combo/mods ...>` | `!w` | All | Custom PP calculation for `/np` (e.g. `!with 98.5% 1m 450x HDDT`, or `!with HDDT` for FC breakdown) |
+| `!recent [user] [rx]` | `!rs`, `!last`, `!r` | All | Most recent score (add `rx` for latest Relax play; hides restricted non-self players) |
+| `!top <mode> [user]` / `!top [user] [rx]` | — | All | Top 10 plays by Akatsuki mode (`vn!std`, `vn!taiko`, `vn!catch`, `vn!mania`, `rx!std`) or legacy top 3 |
+| `!stats [user] [rx]` | — | All | Global/country rank, PP, accuracy, and playcount (never email) |
+| `!maplink` | `!bloodcat`, `!beatconnect`, `!chimu`, `!q` | All | Download link for current map (priority: multiplayer → spectator → last `/np`) |
+| `!request` | `!req` | All | Submit a beatmap rank request for the last `/np` pending map |
+| `!roll [max]` | — | All | Roll a random number between `1` and `max` (default `100`, max `32767`; `0` returns `Roll what?`) |
+| `!block <user>` / `!unblock <user>` | — | All | Block or unblock private messages from a player for the current session (hidden) |
+| `!reconnect [user]` | — | All (Admin for others) | Send `Restart(0)` and reconnect cleanly |
+| `!changename <new_name>` | — | Supporter+ | Change username atomically (Akatsuki validation, audit log, reconnect; hidden) |
+| `!server` | — | All | Server version, uptime, online count, total users, beatmaps, and scores |
+
+### Staff Commands (live DB fail-closed auth; hidden except `!map`/`!sync`/`!rank`)
+
+| Command | Aliases | Role | Description |
+| --- | --- | --- | --- |
+| `!requests` | `!reqs` | Nominator (BAT)+ | List pending beatmap rank requests |
+| `!map <rank\|approved\|qualified\|love\|unrank> <map\|set>` | — | Nominator (BAT)+ | Update a single beatmap or whole beatmapset status, resolve pending requests, and trigger PP recalc |
+| `!sync` | — | Admin / Owner | Re-sync the selected beatmap's metadata and status from Bancho mirrors |
+| `!rank <status>` | — | Admin / Owner | Set selected beatmap status (`ranked`, `approved`, `qualified`, `loved`, `unranked`) |
+| `!user [name]` | `!u` | Admin / Owner | Inspect player summary (privileges, clan, channels, match, spectating, last `/np`; never email) |
+| `!restrict <name> <reason>` / `!unrestrict <name> <reason>` | — | Admin / Owner | Restrict/unrestrict with Akatsuki shorthand reasons (`aa`, `cc`, `3p`, `rx`, `tw`, `au`), audited + session reset |
+| `!alert <msg>` | — | Admin / Owner | Broadcast a live Bancho notification to all online players (audited) |
+| `!alertuser <name> <msg>` | `!alertu` | Admin / Owner | Send a live Bancho notification to one online player (audited) |
+| `!announce <msg\|clear>` | — | Admin / Owner | Broadcast a live Bancho notification and pin/clear the homepage announcement banner |
+| `!recalc [all]` | — | Owner | Recalculate PP for the last `/np` ranked map or queue server-wide bulk recalculation (`!recalc all`) |
+| `!addpriv <name> <priv...>` / `!rmpriv <name> <priv...>` | — | Owner | Add or remove privilege bits (`player`, `supporter`, `bat`/`nominator`, `mod`, `developer`, `admin`, `owner`) atomically |
+| `!setrole <user> <role>` | — | Owner | Assign a user's role (`owner`, `admin`, `mod`, `bat`, `supporter`, `player`) |
+| `!stealth` | — | Owner | Toggle owner stealth visibility against non-staff players |
+| `!debug` | — | Owner | Toggle debug flag and display safe server counters |
+
+### Clan Commands (`!clan`)
+
+| Command | Aliases | Role | Description |
+| --- | --- | --- | --- |
+| `!clan help` | `h` | All | Show clan command help |
+| `!clan create <tag> <name>` | `c` | All | Create a clan (`tag` 2–6 ASCII alphanumeric, `name` 3–24 chars) |
+| `!clan disband [tag]` | `delete`, `d` | Owner / Staff | Disband your own clan (or any clan by tag as Admin/Owner) |
+| `!clan transfer <username>` | `t` | Clan Owner | Transfer clan ownership to another member |
+| `!clan info <tag>` | `i` | All | Show clan details and members (restricted non-self members hidden from non-staff) |
+| `!clan join <tag>` | — | All | Join an existing clan |
+| `!clan leave` | — | All | Leave your current clan (owners with members must transfer or disband first) |
+| `!clan list [page]` | `l` | All | List clans paginated (25 per page) |
 
 ### Spectator Mode
 
@@ -27,7 +63,7 @@ Spectator mode uses the standard Bancho packets (`StartSpectating`/`StopSpectati
 
 ### Multiplayer Lobby
 
-Full osu!stable multiplayer (Bancho v19) runs in memory on the server: lobby listing with masked room passwords (`""` = open, `" "` = protected; the real password is only sent to room members), create/join/part, slot move/lock (locking an occupied slot kicks), ready/not-ready/no-map, team switching, host settings/password changes (resetting Ready), freemods with speed mods on the match, host transfer, invites via `osump://` PM links, and the full gameplay lifecycle (start → load complete → all loaded → skip → score frames with the slot byte forced to the sender's real slot → failed → complete → back to lobby). `#multiplayer` chat is isolated per room and supports the full referee command set (host/admin): `!mp help`, `!mp settings`, `!mp map <beatmap_id>`, `!mp mods <mods|freemod>`, `!mp freemod <on|off>`, `!mp kick <username>`, `!mp start [seconds]` (cancellable countdown), `!mp timer <seconds>`, `!mp aborttimer`, `!mp abort`, `!mp host <username>` and `!mp hostrotate <on|off>` (auto-rotate host after each finished game). Finished games are persisted as **Match History** (`GET /api/matches`, `GET /api/matches/{id}` — scores per game, never room passwords or emails) and shown under the live rooms on the web **Multiplayer** tab.
+Full osu!stable multiplayer (Bancho v19) runs in memory on the server: lobby listing with masked room passwords (`""` = open, `" "` = protected; the real password is only sent to room members), create/join/part, slot move/lock (locking an occupied slot kicks), ready/not-ready/no-map, team switching, host settings/password changes (resetting Ready), freemods with speed mods on the match, host transfer, invites via `osump://` PM links, and the full gameplay lifecycle (start → load complete → all loaded → skip → score frames with the slot byte forced to the sender's real slot → failed → complete → back to lobby). `#multiplayer` chat is isolated per room and supports the full Akatsuki `!mp` referee command set (host, room referee, or active Admin/Owner): `!mp help` (`h`), `!mp settings`, `!mp map <beatmap_id>`, `!mp mods <mods|freemod>`, `!mp freemods <on|off>` (`freemod`, `fm`, `fmods`), `!mp start [seconds|force|cancel]` (`st`, `f`, `c`), `!mp abort` (`a`, sends `MatchAbort`), `!mp timer <seconds>`, `!mp aborttimer`, `!mp host <username>`, `!mp kick <username>`, `!mp hostrotate <on|off>`, `!mp randpw`, `!mp invite <username>` (`inv`), `!mp addref <username>`, `!mp rmref <username>`, `!mp listref`, `!mp lock`, `!mp unlock`, `!mp teams <ffa|tag|teams|tag-teams>`, `!mp condition <score|acc|combo|scorev2|pp>` (`cond`), `!mp scrim <bo#>` (`autoref`), `!mp endscrim` (`end`), `!mp rematch` (`rm`), and Admin/Owner-only `!mp force <username>` (`f`, hidden). Finished games are persisted as **Match History** (`GET /api/matches`, `GET /api/matches/{id}` — scores per game, never room passwords or emails) and shown under the live rooms on the web **Multiplayer** tab.
 
 ## Ranking Policy, Anti-Cheat & osu!standard (RX)
 

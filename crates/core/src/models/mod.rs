@@ -124,6 +124,22 @@ pub fn is_owner(privileges: i64) -> bool {
     (privileges & PRIV_OWNER) != 0
 }
 
+/// Returns true if the user has Supporter or any higher privilege bit.
+pub fn is_supporter_or_higher(privileges: i64) -> bool {
+    (privileges & (PRIV_SUPPORTER | PRIV_BAT | PRIV_MOD | PRIV_DEVELOPER | PRIV_ADMIN | PRIV_OWNER))
+        != 0
+}
+
+/// Returns true if the user has Nominator (BAT) or any staff privilege bit.
+pub fn is_nominator_or_staff(privileges: i64) -> bool {
+    (privileges & (PRIV_BAT | PRIV_MOD | PRIV_DEVELOPER | PRIV_ADMIN | PRIV_OWNER)) != 0
+}
+
+/// Returns true if the user holds any staff privilege bit (BAT/Mod/Developer/Admin/Owner).
+pub fn is_any_staff(privileges: i64) -> bool {
+    (privileges & (PRIV_BAT | PRIV_MOD | PRIV_DEVELOPER | PRIV_ADMIN | PRIV_OWNER)) != 0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

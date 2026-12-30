@@ -149,3 +149,74 @@ async fn b5_bancho_commands_recheck_live_db_and_sync_stale_session() {
     let _ = std::fs::remove_file(format!("{}-wal", tmp_db.display()));
     let _ = std::fs::remove_file(format!("{}-shm", tmp_db.display()));
 }
+
+#[test]
+fn parses_akatsuki_with_args_in_any_order() {
+    let parsed = parse_with_args(&[
+        "98.5%".to_string(),
+        "2m".to_string(),
+        "450x".to_string(),
+        "+HDDT".to_string(),
+    ])
+    .unwrap();
+    assert_eq!(parsed.acc, Some(98.5));
+    assert_eq!(parsed.misses, Some(2));
+    assert_eq!(parsed.combo, Some(450));
+    assert_eq!(parsed.mods, Some(8 | 64));
+    assert!(!parsed.mods_explicit_nm);
+
+    let nm = parse_with_args(&["NM".to_string()]).unwrap();
+    assert_eq!(nm.mods, Some(0));
+    assert!(nm.mods_explicit_nm);
+
+    assert!(parse_with_args(&[]).is_err());
+    assert!(parse_with_args(&["105%".to_string()]).is_err());
+    assert!(parse_with_args(&["ZZ".to_string()]).is_err());
+    assert!(parse_with_args(&[
+        "100%".to_string(),
+        "1m".to_string(),
+        "10x".to_string(),
+        "HD".to_string(),
+        "extra".to_string(),
+    ])
+    .is_err());
+}
+
+#[test]
+fn parses_akatsuki_top_modes_and_hidden_commands() {
+    assert_eq!(
+        parse_top_mode("vn!std"),
+        Some(TopModeChoice::Ranked {
+            mode: 0,
+            rx: false,
+            label: "vn!std"
+        })
+    );
+    assert_eq!(
+        parse_top_mode("rx!std"),
+        Some(TopModeChoice::Ranked {
+            mode: 0,
+            rx: true,
+            label: "rx!std"
+        })
+    );
+    assert_eq!(parse_top_mode("rx!mania"), Some(TopModeChoice::Impossible));
+    assert_eq!(parse_top_mode("ap!taiko"), Some(TopModeChoice::Impossible));
+    assert_eq!(
+        parse_top_mode("ap!std"),
+        Some(TopModeChoice::Unranked("ap!std"))
+    );
+    assert_eq!(parse_top_mode("invalid!mode"), None);
+
+    assert!(is_hidden_command("!help"));
+    assert!(is_hidden_command("!"));
+    assert!(is_hidden_command("!restrict Bob rx"));
+    assert!(is_hidden_command("!mp force Bob"));
+    assert!(is_hidden_command("!mp f Bob"));
+    assert!(!is_hidden_command("!top vn!std"));
+    assert!(!is_hidden_command("!roll 50"));
+    assert!(!is_hidden_command("!mp settings"));
+    assert!(is_mp_command_prefix("!mp"));
+    assert!(is_mp_command_prefix("!MP mods HD"));
+    assert!(!is_mp_command_prefix("!mpx"));
+}
