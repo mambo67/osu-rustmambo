@@ -31,7 +31,7 @@ export function RankHistoryChart({ points }: { points: RankHistoryPoint[] }) {
       ? PAD.top + ratio * innerH
       : PAD.top + (1 - ratio) * innerH;
   };
-  const coords = usable.map((p, i) => [x(i), y(values[i])] as const);
+  const coords = values.map((value, i) => [x(i), y(value)] as const);
   const line = coords.map(([cx, cy]) => `${cx},${cy}`).join(" ");
   const area =
     coords.length > 1

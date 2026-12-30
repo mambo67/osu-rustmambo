@@ -3,7 +3,6 @@ export const messages = {
   leaderboard: "Leaderboard",
   liveFeed: "Live Score Feed",
   waitingForScores: "Waiting for scores…",
-  staff: "Staff Panel",
   account: "Account Settings",
   overview: "Overview",
   beatmaps: "Beatmaps",
@@ -16,7 +15,6 @@ export const messages = {
   online: "Online",
   offline: "Offline",
   checking: "Checking...",
-  brandSubtitle: "osu!stable Private Server • Replay Simulation & rosu-pp",
 
   // Player search
   searchPlayersPlaceholder: "Search players…",
@@ -156,7 +154,6 @@ export const messages = {
   topPlays: "Top Plays (Ranking-Eligible)",
   firstPlacePlays: "First Place (#1) Plays",
   noFirstPlaces: "No #1 first places yet.",
-  recentPlayHistory: "Recent Play History",
   saveProfile: "Save Profile",
   changePassword: "Change Password",
   currentPassword: "Current Password",
