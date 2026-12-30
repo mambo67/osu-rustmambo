@@ -1,4 +1,4 @@
-import { useI18n } from "../i18n";
+import { t } from "../i18n";
 import { CountryChip, RoleBadge } from "./Badges";
 import type { OnlinePlayer } from "../types";
 
@@ -15,7 +15,6 @@ export function OnlinePlayersCard({
   avatar,
   onOpenProfile,
 }: OnlinePlayersCardProps) {
-  const { t } = useI18n();
   return (
     <section className="card">
       <div className="section-head" style={{ marginBottom: 10 }}>

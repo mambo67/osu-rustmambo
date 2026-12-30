@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { searchBeatmaps } from "../api";
-import { useI18n } from "../i18n";
+import { t } from "../i18n";
 import type { BeatmapSearchItem, BeatmapSearchSort } from "../types";
 import {
   beatmapCoverUrl,
@@ -79,7 +79,6 @@ function parseStars(value: string): number | undefined {
 }
 
 export function BeatmapBrowser({ onOpenMap, refreshRevision }: Props) {
-  const { t } = useI18n();
   const [initial] = useState(filtersFromUrl);
   const [text, setText] = useState(initial.text);
   const [mode, setMode] = useState(initial.mode);

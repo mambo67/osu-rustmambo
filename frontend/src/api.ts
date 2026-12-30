@@ -10,6 +10,7 @@ import type {
 
 export type ApiFailureKind =
   | "aborted"
+  | "timeout"
   | "network"
   | "http"
   | "invalid-json"
@@ -98,7 +99,8 @@ export async function fetchApiJson<T>(
   url: string,
   options: ApiRequestOptions = {},
 ): Promise<ApiResult<T>> {
-  const { fetcher = fetch, signal, init } = options;
+  const { fetcher = fetch, init } = options;
+  const signal = options.signal ?? init?.signal;
   const headers = new Headers(init?.headers);
   if (!headers.has("Accept")) {
     headers.set("Accept", "application/json");
@@ -200,6 +202,7 @@ export interface DashboardLoadOptions {
   baseUrl?: string;
   fetcher?: Fetcher;
   signal?: AbortSignal;
+  timeoutMs?: number;
   rx?: boolean;
   country?: string;
 }
@@ -221,15 +224,38 @@ function expectArray<T>(result: ApiResult<T[]>): ApiResult<T[]> {
   return result;
 }
 
+// Keep the deadline active through response body parsing, not just headers.
+export async function fetchDashboardJson<T>(
+  url: string,
+  { fetcher, signal, timeoutMs = 10_000 }: DashboardLoadOptions = {},
+): Promise<ApiResult<T>> {
+  if (signal?.aborted) return apiFailure("aborted", "Request was cancelled");
+  const controller = new AbortController();
+  const cancel = () => controller.abort();
+  signal?.addEventListener("abort", cancel, { once: true });
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    cancel();
+  }, timeoutMs);
+  try {
+    const result = await fetchApiJson<T>(url, { fetcher, signal: controller.signal });
+    return timedOut ? apiFailure("timeout", "Request timed out") : result;
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener("abort", cancel);
+  }
+}
+
 export async function loadDashboardResults(
   mode: number,
   options: DashboardLoadOptions = {},
 ): Promise<DashboardResults> {
-  const { baseUrl = "", fetcher, signal, rx = false, country } = options;
+  const { baseUrl = "", rx = false, country } = options;
   const rxParam = rx && mode === 0 ? "&rx=1" : "";
   const countryParam = country ? `&country=${encodeURIComponent(country)}` : "";
   const request = <T>(path: string) =>
-    fetchApiJson<T>(`${baseUrl}${path}`, { fetcher, signal });
+    fetchDashboardJson<T>(`${baseUrl}${path}`, options);
 
   const [health, stats, leaderboard, online, recentScores] =
     await Promise.allSettled([
@@ -261,6 +287,8 @@ export function describeApiFailure(failure: ApiFailure): string {
       return "endpoint returned HTML instead of JSON (likely SPA fallback)";
     case "invalid-json":
       return "endpoint returned an invalid JSON response";
+    case "timeout":
+      return "request timed out";
     case "network":
       return "network error";
     case "aborted":
@@ -270,10 +298,11 @@ export function describeApiFailure(failure: ApiFailure): string {
 
 export function dashboardViewFromResults(
   results: DashboardResults,
+  includeStatsWarning = true,
 ): DashboardView {
   const warnings: string[] = [];
 
-  if (!results.stats.ok) {
+  if (includeStatsWarning && !results.stats.ok) {
     warnings.push(
       `Server statistics unavailable: ${describeApiFailure(results.stats.error)}`,
     );

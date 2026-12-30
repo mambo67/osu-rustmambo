@@ -9,7 +9,7 @@ import {
 } from "../utils";
 import { CountryChip, GradeBadge, VerificationBadge } from "./Badges";
 import { ReplayViewerModal } from "./ReplayViewerModal";
-import { useI18n } from "../i18n";
+import { t } from "../i18n";
 
 interface Props {
   scoreId: number;
@@ -26,7 +26,6 @@ const HIT_ROWS = [
 ] as const;
 
 export function ScoreDetailModal({ scoreId, onClose, onOpenMap, onOpenPlayer }: Props) {
-  const { t } = useI18n();
   const [detail, setDetail] = useState<ScoreDetail | null>(null);
   const [error, setError] = useState("");
   const [watching, setWatching] = useState(false);

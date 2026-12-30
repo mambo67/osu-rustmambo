@@ -41,7 +41,7 @@ class Availability(Sandbox):
         self.final = self.rep / '1.osr'
         maps = self.data / 'beatmaps'
         maps.mkdir(exist_ok=True)
-        (maps / '990001.osu').write_text(f['map'])
+        (maps / '990001.osu').write_bytes(f['map'].encode('utf-8'))
         self.auth = 'u=TestGamer&h=' + hashlib.md5(b'password123').hexdigest()
         for user, uid in [('OwnerQa', 2), ('TestGamer', 3)]:
             status, raw = self.request('/api/auth/register', json.dumps(dict(

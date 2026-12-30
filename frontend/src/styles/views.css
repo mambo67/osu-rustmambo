@@ -1,6 +1,6 @@
 /* osu! Profile Hero */
 .profile-hero {
-  background: linear-gradient(120deg, #2b232a 0%, #22262b 55%, #1d2228 100%);
+  background: linear-gradient(120deg, #643247 0%, var(--panel) 55%, #241d2c 100%);
   border: 1px solid var(--border);
   border-radius: 6px;
   padding: 16px;
@@ -574,7 +574,7 @@ code {
 }
 
 .map-status.status-loved {
-  background: #ff66aa;
+  background: var(--accent);
   color: #240b17;
 }
 
@@ -987,7 +987,7 @@ code {
 }
 
 .score-cover-fallback {
-  background: linear-gradient(120deg, #2b232a 0%, #22262b 100%);
+  background: linear-gradient(120deg, #643247 0%, var(--panel) 100%);
 }
 
 .profile-hero.has-banner {

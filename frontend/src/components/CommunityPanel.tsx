@@ -1,4 +1,4 @@
-import { useI18n } from "../i18n";
+import { t } from "../i18n";
 import type { ServerStats } from "../types";
 
 interface CommunityPanelProps {
@@ -6,7 +6,6 @@ interface CommunityPanelProps {
 }
 
 export function CommunityPanel({ stats }: CommunityPanelProps) {
-  const { t } = useI18n();
   const announcements = stats?.announcements?.filter((a) => a.trim().length > 0) ?? [];
   const discordUrl = stats?.discord_url?.trim() || null;
 

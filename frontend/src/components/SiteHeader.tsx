@@ -1,9 +1,10 @@
+import mascot from "../assets/mambo-chibi.webp";
 import type { ReactNode } from "react";
 import { RoleBadge } from "./Badges";
 import { PlayerSearch } from "./PlayerSearch";
 import type { AuthUser, ServerStats } from "../types";
 import { formatScoreNumber } from "../utils";
-import { useI18n } from "../i18n";
+import { t } from "../i18n";
 
 export type ViewTab =
   | "beatmap"
@@ -59,7 +60,6 @@ export function SiteHeader({
   onDismissAnnouncement,
   children,
 }: SiteHeaderProps) {
-  const { lang, setLang, t } = useI18n();
   const liveAnnouncement = stats?.live_announcement?.trim() ?? "";
 
   return (
@@ -73,11 +73,11 @@ export function SiteHeader({
               onClick={onCloseProfile}
               title="Go to homepage"
             >
-              osu!
+              <img src={mascot} alt="RustMambo home" width="1200" height="1200" />
             </button>
             <div>
               <div className="brand-title-row">
-                <h1 className="brand-title">{stats?.server_name ?? "osu!RustMambo"}</h1>
+                <h1 className="brand-title">{stats?.server_name ?? "RustMambo"}</h1>
                 <span
                   className={`health-pill ${
                     serverOnline === null ? "pending" : serverOnline ? "online" : "offline"
@@ -92,9 +92,7 @@ export function SiteHeader({
                       : t("offline")}
                 </span>
               </div>
-              <div className="muted brand-subtitle">
-                {t("brandSubtitle")}
-              </div>
+
             </div>
           </div>
 
@@ -161,24 +159,6 @@ export function SiteHeader({
                 {t("logout")}
               </button>
             )}
-            <span className="lang-toggle" style={{ display: "inline-flex", gap: 4 }}>
-              <button
-                type="button"
-                className={`btn btn-sm ${lang === "en" ? "active" : ""}`}
-                onClick={() => setLang("en")}
-                aria-pressed={lang === "en"}
-              >
-                EN
-              </button>
-              <button
-                type="button"
-                className={`btn btn-sm ${lang === "th" ? "active" : ""}`}
-                onClick={() => setLang("th")}
-                aria-pressed={lang === "th"}
-              >
-                ไทย
-              </button>
-            </span>
           </nav>
         </div>
       </header>
@@ -197,40 +177,59 @@ export function SiteHeader({
             </button>
           </div>
         )}
+        {activeView === "overview" && (
+          <section className="mambo-hero" aria-label="Matikanetannhauser">
+            <div className="mambo-copy">
+              <div className="race-label"><span aria-hidden="true">✦</span> Matikanetannhauser</div>
+              <h2>Ei, ei, <em>mun!</em></h2>
+              <p>Pick your beatmap and chase a new personal best.</p>
+              <div className="hero-buttons">
+                <button className="btn start-playing" onClick={() => onNavigate("connect")}>
+                  <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><path fill="currentColor" d="M3 2Q3 0 5 1L15 8 5 15Q3 16 3 14Z"/></svg>
+                  Start playing
+                </button>
+                <button className="btn browse-maps" onClick={() => onNavigate("beatmaps")}>
+                  Browse beatmaps <span aria-hidden="true">→</span>
+                </button>
+              </div>
+            </div>
+          </section>
+        )}
         <section className="status-section" aria-label="Server status overview">
           <div className="server-strip">
             <div className="strip-item">
+              <svg className="stat-icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M2 12h5l3-8 4 16 3-8h5"/></svg>
               <span className="strip-label">Server</span>
               <strong
                 className={`status-indicator ${
                   serverOnline === null ? "pending" : serverOnline ? "online" : "offline"
                 }`}
               >
-                {serverOnline === null ? "..." : serverOnline ? "Online" : "Offline"}
+                {serverOnline === null ? "..." : serverOnline ? t("online") : t("offline")}
               </strong>
               <span className="strip-sub muted">
-                {lastUpdated ? `Updated ${lastUpdated}` : "30s poll"}
+                {lastUpdated ? `Updated ${lastUpdated}` : t("checking")}
               </span>
             </div>
             <div className="strip-item">
-              <span className="strip-label">Online</span>
+              <svg className="stat-icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M8 8a6 6 0 0 0 0 8m8-8a6 6 0 0 1 0 8M5 5a10 10 0 0 0 0 14M19 5a10 10 0 0 1 0 14M10 12a2 2 0 1 0 4 0 2 2 0 1 0-4 0"/></svg>
+              <span className="strip-label">Online now</span>
               <strong className="num">{stats ? formatScoreNumber(stats.online_users) : "--"}</strong>
-              <span className="strip-sub muted">Bancho</span>
             </div>
             <div className="strip-item">
+              <svg className="stat-icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M6 8a4 4 0 1 0 8 0 4 4 0 1 0-8 0M2 20v-1a6 5 0 0 1 6-5h4a6 5 0 0 1 6 5v1M17 5a4 4 0 0 1 0 7m2 3q3 1 3 5"/></svg>
               <span className="strip-label">Players</span>
               <strong className="num">{stats ? formatScoreNumber(stats.registered_users) : "--"}</strong>
-              <span className="strip-sub muted">Registered</span>
             </div>
             <div className="strip-item">
+              <svg className="stat-icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M7 3h10v6a5 5 0 0 1-10 0ZM7 5H3q0 7 5 7m9-7h4q0 7-5 7m-4 2v6m-5 1h10"/></svg>
               <span className="strip-label">Scores</span>
               <strong className="num">{stats ? formatScoreNumber(stats.total_scores) : "--"}</strong>
-              <span className="strip-sub muted">Submitted</span>
             </div>
             <div className="strip-item">
+              <svg className="stat-icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M9 17V5l12-2v12M9 9l12-2M9 17a3.5 3 0 1 1-7 0 3.5 3 0 1 1 7 0M21 15a3.5 3 0 1 1-7 0 3.5 3 0 1 1 7 0"/></svg>
               <span className="strip-label">Beatmaps</span>
               <strong className="num">{stats ? formatScoreNumber(stats.total_beatmaps) : "--"}</strong>
-              <span className="strip-sub muted">Cached</span>
             </div>
           </div>
 

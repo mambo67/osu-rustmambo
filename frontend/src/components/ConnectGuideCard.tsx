@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { useI18n } from "../i18n";
+import { t } from "../i18n";
 
 interface ConnectGuideCardProps {
   command: string;
@@ -14,7 +14,6 @@ export function ConnectGuideCard({
   isOwner,
   expandedDefault = false,
 }: ConnectGuideCardProps) {
-  const { t } = useI18n();
   const [copied, setCopied] = useState(false);
   const [showTrouble, setShowTrouble] = useState(expandedDefault);
 

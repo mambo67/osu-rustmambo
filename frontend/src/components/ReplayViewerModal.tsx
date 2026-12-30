@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { useI18n } from "../i18n";
+import { t } from "../i18n";
 import { renderReplayFrame, type ReplayViewerData } from "../replayCanvas";
 import { formatMods } from "../utils";
 
@@ -19,7 +19,6 @@ export function ReplayViewerModal({
   token?: string;
   onClose: () => void;
 }) {
-  const { t } = useI18n();
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const [data, setData] = useState<ReplayViewerData | null>(null);
   const [error, setError] = useState("");

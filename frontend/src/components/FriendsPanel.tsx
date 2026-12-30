@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { fetchFriends } from "../api";
-import { useI18n } from "../i18n";
+import { t } from "../i18n";
 import type { FriendEntry } from "../types";
 import { CountryChip, RoleBadge } from "./Badges";
 
@@ -12,7 +12,6 @@ interface Props {
 }
 
 export function FriendsPanel({ token, avatar, onOpenPlayer, refreshRevision = 0 }: Props) {
-  const { t } = useI18n();
   const [friends, setFriends] = useState<FriendEntry[] | null>(null);
   const [error, setError] = useState("");
 
