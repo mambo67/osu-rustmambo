@@ -40,10 +40,13 @@ pub fn role_from_privileges(privileges: i64) -> &'static str {
 /// Relax mod bitflag (`1 << 7 = 128`).
 pub const MOD_RELAX: i64 = 1 << 7;
 
+/// Autopilot mod bitflag (`1 << 13 = 8192`).
+pub const MOD_AUTOPILOT: i64 = 1 << 13;
+
 /// Bitmask of osu! mods disqualified from competitive Vanilla PP and Vanilla ranked leaderboards:
 /// Relax (1<<7) | Autoplay (1<<11) | Autopilot (1<<13) | Cinema (1<<22) | Target (1<<23) | ScoreV2 (1<<29).
 pub const UNRANKED_MODS_MASK: i64 =
-    MOD_RELAX | (1 << 11) | (1 << 13) | (1 << 22) | (1 << 23) | (1 << 29);
+    MOD_RELAX | (1 << 11) | MOD_AUTOPILOT | (1 << 22) | (1 << 23) | (1 << 29);
 
 /// Bitmask of osu! mods disqualified even from the separate Relax (RX) leaderboard:
 /// Autoplay | Autopilot | Cinema | Target | ScoreV2.

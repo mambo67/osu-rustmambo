@@ -10,7 +10,8 @@ use crate::models::{
     LegacyReverifyCandidate, MatchGameEntry, MatchHistoryEntry, MatchScoreEntry, NewMatchScore,
     NewScoreInput, PpRecalcScoreRow, RankHistoryPoint, RankRequestEntry, RecentScoreActivity,
     ReplayScoreMetadata, ScoreDetail, ScoreFlagEntry, ScoreSubmissionOutcome, ServerOverviewStats,
-    UserRecord, UserScoreEntry, UserStatsRecord, PRIV_FULL_OWNER, PRIV_PLAYER, UNRANKED_MODS_MASK,
+    UserRecord, UserScoreEntry, UserStatsRecord, MOD_RELAX, PRIV_FULL_OWNER, PRIV_PLAYER,
+    UNRANKED_MODS_MASK, UNRANKED_RX_MODS_MASK,
 };
 use crate::CoreError;
 
@@ -1420,20 +1421,55 @@ impl Database {
         Ok(sqlx::query_as("SELECT id,user_id FROM scores WHERE beatmap_md5=?1 AND replay_hash=?2 AND user_id!=?3 ORDER BY id ASC LIMIT 1").bind(md5).bind(hash).bind(user_id).fetch_optional(&self.pool).await?)
     }
     /// Scores on one beatmap that may need PP recomputed after ranking:
-    /// Loads scores eligible for PP recalculation with exact hit counts.
+    /// Loads ranking-eligible (or RX-eligible) scores with exact hit counts
+    /// and total score, excluding unranked mods (Autopilot, Autoplay, Cinema,
+    /// Target, ScoreV2, and non-standard Relax).
     pub async fn scores_for_pp_recalc(
         &self,
         beatmap_md5: &str,
     ) -> Result<Vec<PpRecalcScoreRow>, CoreError> {
         let rows = sqlx::query_as::<_, PpRecalcScoreRow>(
-            "SELECT id, user_id, mode, mods, max_combo,
+            "SELECT id, user_id, mode, mods, score, max_combo,
                     count_300, count_100, count_50, count_geki, count_katu, count_miss
              FROM scores
              WHERE beatmap_md5 = ?1 AND status IN (1, 2)
                AND verification_status IN ('simulated_verified', 'cursor_simulated', 'structural_only')
+               AND (
+                   (mode = 0 AND (mods & ?2) != 0 AND (mods & ?3) = 0)
+                   OR (mods & ?4) = 0
+               )
              ORDER BY id ASC",
         )
         .bind(beatmap_md5)
+        .bind(MOD_RELAX)
+        .bind(UNRANKED_RX_MODS_MASK)
+        .bind(UNRANKED_MODS_MASK)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows)
+    }
+
+    /// Lists distinct Ranked/Approved beatmaps `(beatmap_id, md5)` that have at
+    /// least one score eligible for PP recalculation.
+    pub async fn list_ranked_beatmaps_for_pp_recalc(
+        &self,
+    ) -> Result<Vec<(i64, String)>, CoreError> {
+        let rows = sqlx::query_as::<_, (i64, String)>(
+            "SELECT DISTINCT b.id, b.md5
+             FROM beatmaps b
+             JOIN scores s ON s.beatmap_md5 = b.md5
+             WHERE b.status IN (2, 3)
+               AND s.status IN (1, 2)
+               AND s.verification_status IN ('simulated_verified', 'cursor_simulated', 'structural_only')
+               AND (
+                   (s.mode = 0 AND (s.mods & ?1) != 0 AND (s.mods & ?2) = 0)
+                   OR (s.mods & ?3) = 0
+               )
+             ORDER BY b.id ASC",
+        )
+        .bind(MOD_RELAX)
+        .bind(UNRANKED_RX_MODS_MASK)
+        .bind(UNRANKED_MODS_MASK)
         .fetch_all(&self.pool)
         .await?;
         Ok(rows)

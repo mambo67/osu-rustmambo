@@ -15,8 +15,7 @@ use bancho_protocol::{
 };
 use chrono::Utc;
 use osu_aio_core::{
-    calculate_pp_breakdown, format_mods, is_relax_mod, parse_mods_str, privileges_for_role,
-    role_from_privileges, CoreError,
+    format_mods, is_relax_mod, parse_mods_str, privileges_for_role, role_from_privileges, CoreError,
 };
 use tracing::{debug, info, warn};
 use uuid::Uuid;
