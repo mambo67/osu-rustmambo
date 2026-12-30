@@ -554,10 +554,12 @@ pub async fn submit_score(
                 n_geki: count_geki as u32,
                 n_katu: count_katu as u32,
                 misses: count_miss as u32,
+                legacy_total_score: Some(score),
             };
             tokio::task::spawn_blocking(move || {
-                osu_aio_core::calculate_pp_from_file_with_hits(
+                osu_aio_core::calculate_pp_for_mode_with_hits(
                     &pp_path,
+                    mode as u8,
                     mods as u32,
                     max_combo as u32,
                     hits,

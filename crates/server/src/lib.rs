@@ -7,6 +7,7 @@ pub mod replay_availability;
 pub mod state;
 mod web_osu;
 
+pub use api::{recalculate_all_ranked_pp_offline, BulkPpRecalcSummary};
 use axum::{
     extract::State,
     http::{header, HeaderMap, HeaderValue, Method, Uri},
@@ -181,6 +182,10 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/admin/scores/reverify",
             post(api::admin_reverify_legacy_scores),
+        )
+        .route(
+            "/admin/recalculate-all-pp",
+            post(api::admin_recalculate_all_pp),
         )
         .fallback(api::not_found);
 

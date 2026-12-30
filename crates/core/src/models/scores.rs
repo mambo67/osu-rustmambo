@@ -290,6 +290,7 @@ pub struct PpRecalcScoreRow {
     pub user_id: i64,
     pub mode: i64,
     pub mods: i64,
+    pub score: i64,
     pub max_combo: i64,
     pub count_300: i64,
     pub count_100: i64,

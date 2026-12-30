@@ -510,7 +510,7 @@ async fn build_np_reply(
     beatmap_id: Option<i64>,
     mods_override: Option<u32>,
 ) -> String {
-    let (session_md5, session_id, session_mods) = state
+    let (session_md5, session_id, session_mods, session_mode) = state
         .sessions
         .get(token)
         .map(|s| {
@@ -518,6 +518,7 @@ async fn build_np_reply(
                 s.action.beatmap_md5.clone(),
                 s.action.beatmap_id,
                 s.action.mods,
+                s.action.mode,
             )
         })
         .unwrap_or_default();
@@ -551,10 +552,17 @@ async fn build_np_reply(
         );
     };
 
+    let effective_mode = if bm.mode == 0 && session_mode <= 3 {
+        session_mode
+    } else {
+        bm.mode.clamp(0, 3) as u8
+    };
     let _cpu = state.acquire_cpu_permit().await;
-    let pp_result = tokio::task::spawn_blocking(move || calculate_pp_breakdown(&path, mods))
-        .await
-        .unwrap_or_else(|e| Err(CoreError::Pp(e.to_string())));
+    let pp_result = tokio::task::spawn_blocking(move || {
+        osu_aio_core::calculate_pp_breakdown_for_mode(&path, effective_mode, mods)
+    })
+    .await
+    .unwrap_or_else(|e| Err(CoreError::Pp(e.to_string())));
     match pp_result {
         Ok(pp) => format!(
             "[https://osu.ppy.sh/b/{} {} - {} [{}]] {} ({:.2}★) | 100%: {:.0}pp | 99%: {:.0}pp | 98%: {:.0}pp | 95%: {:.0}pp",

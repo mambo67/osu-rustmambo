@@ -22,13 +22,15 @@ pub use models::{
     LegacyReverifyCandidate, MatchGameEntry, MatchHistoryEntry, MatchScoreEntry, NewMatchScore,
     NewScoreInput, PpRecalcScoreRow, RankHistoryPoint, RankRequestEntry, RecentScoreActivity,
     ReplayScoreMetadata, ScoreDetail, ScoreFlagEntry, ScoreSubmissionOutcome, ServerOverviewStats,
-    UserRecord, UserScoreEntry, UserStatsRecord, MOD_RELAX, PRIV_ADMIN, PRIV_BAT, PRIV_DEVELOPER,
-    PRIV_FULL_OWNER, PRIV_MOD, PRIV_OWNER, PRIV_PLAYER, PRIV_SUPPORTER, UNRANKED_MODS_MASK,
-    UNRANKED_RX_MODS_MASK,
+    UserRecord, UserScoreEntry, UserStatsRecord, MOD_AUTOPILOT, MOD_RELAX, PRIV_ADMIN, PRIV_BAT,
+    PRIV_DEVELOPER, PRIV_FULL_OWNER, PRIV_MOD, PRIV_OWNER, PRIV_PLAYER, PRIV_SUPPORTER,
+    UNRANKED_MODS_MASK, UNRANKED_RX_MODS_MASK,
 };
 pub use pp::{
-    calculate_pp_breakdown, calculate_pp_from_file, calculate_pp_from_file_with_hits, format_mods,
-    parse_mods_str, PpBreakdown, PpHitResults, PpSummary,
+    calculate_pp_breakdown, calculate_pp_breakdown_for_mode, calculate_pp_for_mode,
+    calculate_pp_for_mode_with_hits, calculate_pp_from_file, calculate_pp_from_file_with_hits,
+    format_mods, parse_mods_str, select_pp_calculator, PpBreakdown, PpCalculatorKind, PpHitResults,
+    PpSummary,
 };
 pub use replay::{
     encode_osr_file, evaluate_replay_heuristics, simulate_replay_against_beatmap,
