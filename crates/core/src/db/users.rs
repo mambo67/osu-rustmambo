@@ -449,6 +449,101 @@ impl Database {
         }
     }
 
+    /// Validates a requested username change using Akatsuki rules.
+    pub fn validate_new_username(raw: &str) -> Result<String, &'static str> {
+        let name = raw.trim();
+        let len = name.chars().count();
+        if !(2..=15).contains(&len) {
+            return Err("Must be 2-15 characters in length.");
+        }
+        if !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b' ' | b'_' | b'-' | b'[' | b']'))
+        {
+            return Err("Username may only contain ASCII letters, digits, spaces, _, -, [, ].");
+        }
+        if name.contains("  ") {
+            return Err("Username may not contain consecutive spaces.");
+        }
+        if name.contains('_') && name.contains(' ') {
+            return Err("May contain \"_\" and \" \", but not both.");
+        }
+        if matches!(
+            name.to_ascii_lowercase().as_str(),
+            "banchobot" | "peppy" | "admin" | "moderator" | "system" | "root" | "staff" | "owner"
+        ) {
+            return Err("Disallowed username; pick another.");
+        }
+        if to_safe_name(name).is_empty() {
+            return Err("Invalid username.");
+        }
+        Ok(name.to_string())
+    }
+
+    /// Atomically changes a user's username, checking uniqueness and recording an audit entry.
+    pub async fn change_username_atomic(
+        &self,
+        user_id: i64,
+        new_username: &str,
+    ) -> Result<UserRecord, CoreError> {
+        if user_id == 1 {
+            return Err(CoreError::Validation(
+                "Cannot rename BanchoBot.".to_string(),
+            ));
+        }
+        let validated = Self::validate_new_username(new_username)
+            .map_err(|msg| CoreError::Validation(msg.to_string()))?;
+        let new_safe = to_safe_name(&validated);
+
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let current: Option<UserRecord> = sqlx::query_as("SELECT * FROM users WHERE id = ?1")
+            .bind(user_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+        let Some(current) = current else {
+            return Err(CoreError::Validation("User not found.".to_string()));
+        };
+        if current.restricted != 0 {
+            return Err(CoreError::Validation(
+                "Restricted accounts cannot change username.".to_string(),
+            ));
+        }
+        let taken: Option<(i64,)> = sqlx::query_as(
+            "SELECT id FROM users WHERE (username = ?1 OR safe_name = ?2) AND id != ?3 LIMIT 1",
+        )
+        .bind(&validated)
+        .bind(&new_safe)
+        .bind(user_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if taken.is_some() {
+            return Err(CoreError::Validation(
+                "Username already taken by another player.".to_string(),
+            ));
+        }
+        sqlx::query("UPDATE users SET username = ?1, safe_name = ?2 WHERE id = ?3")
+            .bind(&validated)
+            .bind(&new_safe)
+            .bind(user_id)
+            .execute(&mut *tx)
+            .await?;
+        Self::insert_audit_log_on_conn(
+            &mut tx,
+            user_id,
+            "change_username",
+            "user",
+            &user_id.to_string(),
+            &format!("{} -> {}", current.username, validated),
+        )
+        .await?;
+        let updated: UserRecord = sqlx::query_as("SELECT * FROM users WHERE id = ?1")
+            .bind(user_id)
+            .fetch_one(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(updated)
+    }
+
     pub async fn delete_user_account(&self, user_id: i64) -> Result<Vec<i64>, CoreError> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let score_ids: Vec<i64> = sqlx::query_scalar("SELECT id FROM scores WHERE user_id=?1")

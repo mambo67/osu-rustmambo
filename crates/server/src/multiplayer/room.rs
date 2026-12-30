@@ -250,6 +250,7 @@ impl AppState {
                 room.skipped[slot] = false;
                 room.failed[slot] = false;
             }
+            room.referees.remove(&user_id);
             db_match_id = room.db_match_id;
             room_generation = room.generation;
             let members = room.members();
@@ -807,6 +808,7 @@ impl AppState {
                 room.data.in_progress = false;
                 // Capture history before resetting slot statuses.
                 let history = Self::history_snapshot(&room);
+                let scrim_announcement = Self::record_scrim_round(self, &mut room);
                 for status in &mut room.data.slots_status {
                     if matches!(*status, SLOT_COMPLETE | SLOT_PLAYING) {
                         *status = SLOT_NOT_READY;
@@ -816,18 +818,21 @@ impl AppState {
                 room.skipped = [false; 16];
                 room.failed = [false; 16];
                 let rotated = Self::rotate_host(&mut room);
-                Some((room.data.clone(), history, rotated))
+                Some((room.data.clone(), history, rotated, scrim_announcement))
             } else {
                 None
             }
         })();
-        if let Some((data, history, rotated)) = finished {
+        if let Some((data, history, rotated, scrim_announcement)) = finished {
             let members = members_of(&data);
             let mut w = PacketWriter::new();
             w.write_match_complete();
             let bytes = w.finish();
             for member in members {
                 self.enqueue_for_user(member, &bytes);
+            }
+            if let Some(msg) = scrim_announcement {
+                self.mp_announce(match_id, &msg);
             }
             if let Some(host) = rotated {
                 self.mp_send(host, |w| w.write_match_transfer_host());

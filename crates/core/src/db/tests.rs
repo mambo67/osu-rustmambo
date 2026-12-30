@@ -4109,3 +4109,148 @@ async fn b1_5_medal_reconciliation_dedups_user_lookups_and_bounds_cache() {
     let _ = std::fs::remove_file(format!("{}-wal", tmp_db.display()));
     let _ = std::fs::remove_file(format!("{}-shm", tmp_db.display()));
 }
+
+#[tokio::test]
+async fn akatsuki_command_db_helpers_work_atomically() {
+    let tmp_db = std::env::temp_dir().join(format!(
+        "osu_rustmambo_akatsuki_helpers_{}.db",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let url = format!("sqlite://{}", tmp_db.display());
+    let db = Database::connect(&url).await.unwrap();
+    let owner = db
+        .create_user("ClanOwn", "clanown@example.com", "password123", "TH", false)
+        .await
+        .unwrap();
+    let member = db
+        .create_user("ClanMem", "clanmem@example.com", "password123", "TH", false)
+        .await
+        .unwrap();
+    let outsider = db
+        .create_user(
+            "Outsider",
+            "outsider@example.com",
+            "password123",
+            "TH",
+            false,
+        )
+        .await
+        .unwrap();
+    let staff = db
+        .create_user("StaffX", "staffx@example.com", "password123", "TH", false)
+        .await
+        .unwrap();
+
+    // Username validation & atomic change
+    assert!(Database::validate_new_username("a").is_err());
+    assert!(Database::validate_new_username("foo_ bar").is_err());
+    assert!(Database::validate_new_username("BanchoBot").is_err());
+    assert!(db
+        .change_username_atomic(member.id, "ClanOwn")
+        .await
+        .is_err());
+    let renamed = db
+        .change_username_atomic(member.id, "NewMem")
+        .await
+        .unwrap();
+    assert_eq!(renamed.username, "NewMem");
+    assert_eq!(renamed.safe_name, "newmem");
+
+    // Clan tag lookup, visibility filtering, ownership transfer, and staff disband
+    let clan = db
+        .create_clan(owner.id, "Mambo Clan", "MBO", "desc")
+        .await
+        .unwrap();
+    assert!(db.get_clan_by_tag("mbo").await.unwrap().is_some());
+    assert!(db.join_clan(renamed.id, clan.id).await.unwrap());
+    db.set_user_restricted(renamed.id, true).await.unwrap();
+
+    let public_view = db
+        .list_clan_members_visible(clan.id, false, outsider.id)
+        .await
+        .unwrap();
+    assert_eq!(public_view.len(), 1);
+    assert_eq!(public_view[0].user_id, owner.id);
+    let self_view = db
+        .list_clan_members_visible(clan.id, false, renamed.id)
+        .await
+        .unwrap();
+    assert_eq!(self_view.len(), 2);
+    let staff_view = db
+        .list_clan_members_visible(clan.id, true, staff.id)
+        .await
+        .unwrap();
+    assert_eq!(staff_view.len(), 2);
+
+    // Ownership transfer validates membership
+    assert!(db
+        .transfer_clan_ownership(owner.id, "Outsider")
+        .await
+        .is_err());
+    let (transferred, new_owner) = db
+        .transfer_clan_ownership(owner.id, "NewMem")
+        .await
+        .unwrap();
+    assert_eq!(transferred.owner_id, renamed.id);
+    assert_eq!(new_owner.id, renamed.id);
+
+    // Staff disband writes audit log
+    let disbanded = db
+        .disband_clan_by_staff(staff.id, clan.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(disbanded.id, clan.id);
+    assert!(db.get_clan(clan.id).await.unwrap().is_none());
+    let audits = db.list_audit_logs(10).await.unwrap();
+    assert!(audits.iter().any(|a| a.action == "disband_clan"));
+    assert!(audits.iter().any(|a| a.action == "change_username"));
+
+    // Beatmapset bulk status update + rank request resolution
+    let bm1 = BeatmapRecord {
+        id: 7001,
+        set_id: 700,
+        md5: "11111111111111111111111111111111".to_string(),
+        title: "Set Song".to_string(),
+        artist: "Artist".to_string(),
+        version: "Easy".to_string(),
+        creator: "Mapper".to_string(),
+        mode: 0,
+        status: 0,
+        stars: 2.0,
+        bpm: 120.0,
+        max_combo: 100,
+    };
+    let bm2 = BeatmapRecord {
+        id: 7002,
+        md5: "22222222222222222222222222222222".to_string(),
+        version: "Hard".to_string(),
+        stars: 4.0,
+        ..bm1.clone()
+    };
+    db.upsert_beatmap(&bm1).await.unwrap();
+    db.upsert_beatmap(&bm2).await.unwrap();
+    db.create_rank_request(&bm1.md5, owner.id, 2, "please")
+        .await
+        .unwrap();
+    let updated = db
+        .update_beatmapset_status_with_audit(700, 5, Some(staff.id))
+        .await
+        .unwrap();
+    assert_eq!(updated.len(), 2);
+    assert!(updated.iter().all(|b| b.status == 5));
+    let resolved = db
+        .resolve_pending_rank_requests_for_md5s(&[bm1.md5.clone(), bm2.md5.clone()], staff.id, true)
+        .await
+        .unwrap();
+    assert_eq!(resolved, 1);
+    assert!(db.list_rank_requests(false, 10).await.unwrap().is_empty());
+
+    drop(db);
+    let _ = std::fs::remove_file(&tmp_db);
+    let _ = std::fs::remove_file(format!("{}-wal", tmp_db.display()));
+    let _ = std::fs::remove_file(format!("{}-shm", tmp_db.display()));
+}
