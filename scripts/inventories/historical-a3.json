@@ -1,0 +1,37 @@
+{
+  "schema_version": "test-inventory-v2",
+  "inventory": "historical-a3",
+  "modern_compat_revision": "a3",
+  "artifacts": {
+    "baseline-v0414": {
+      "sha256": "7d920f637ef04730e9c33ed31ef71290837a5df36c22394b53644af38207760a",
+      "version": "0.4.14",
+      "commit": "999bb4273670e97168f9fd924d65a6edd97f05b6"
+    },
+    "gh-v0414": {
+      "sha256": "758764416727dd6c5fca4b714f3339d2580202f8664b1ee9cf100e3449b659ec",
+      "version": "0.4.14",
+      "commit": "999bb4273670e97168f9fd924d65a6edd97f05b6"
+    },
+    "v0413": {
+      "sha256": "fc991a1ed8e56f4e73ee92a4fcbe47c19012ba6314373a08423054c9e89e9fc2",
+      "version": "0.4.13",
+      "commit": "8b5b5b44634836565902c6146f0619012b340619"
+    },
+    "candidate": {
+      "sha256": "2d795719ddc2d625ebd885c75081c399e2fb6099757c29273e64f7ca9ce28eb6",
+      "version": "0.4.14",
+      "commit": "999bb4273670e97168f9fd924d65a6edd97f05b6"
+    },
+    "instrumented": {
+      "sha256": "60c227e2d6c6e92b1dd20ff8cbd5f5d442f29edc2af549a52ca59c7174fa29b1",
+      "version": "0.4.14",
+      "commit": "999bb4273670e97168f9fd924d65a6edd97f05b6"
+    },
+    "modern-compat": {
+      "sha256": "746a9c4499ffa15b5c4f90a96024f99f58c0e7e6e0c4bf9ce5d1b5d90ee026e4",
+      "version": "0.4.5",
+      "commit": "3584f82ce27c75a38d81ac0caab4c49b225124fd-compat"
+    }
+  }
+}

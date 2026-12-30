@@ -29,6 +29,11 @@ jobs:
           python3 -B scripts/test-python-assert-guards.py
           python3 -B scripts/test-rollback-harness.py
           python3 -B scripts/test-rollback-preflight.py
+          python3 -B scripts/test-round-c.py
+          python3 -B scripts/test-round-c2-identity.py
+          python3 -B scripts/test-round-c21-identity.py
+      - name: Rehearse recovery with synthetic artifacts and simulated failures
+        run: python3 -B scripts/test-round-c-faults.py
       - name: Exercise encrypted off-site backups with a local rclone alias
         run: |
           sudo apt-get update -qq
