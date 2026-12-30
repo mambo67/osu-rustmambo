@@ -2,9 +2,8 @@
 """Prepare an offline recovery bundle from an archived site policy directory.
 
 Use only archived inputs. Refuse outputs inside the source directory or
-existing output directories. Newly generated deploy-plan.sh pins
-leave CANDIDATE_SHA and MODERN_SHA empty so forward deploy and modern
-fallback remain blocked until artifacts are separately reviewed and pinned.
+existing output directories. Default bundles retain the archived rehearsal routes.
+Use --release v0.4.16 for the reviewed Linux pair. Modern remains disabled.
 """
 import argparse
 import hashlib
@@ -28,13 +27,23 @@ REVOKED_DIGESTS = (
     "552f78f355c01dd67cc705d016833babf8e64c6bed0aa1da416b62266756ca40",
 )
 
-ROUTES = '''# Every change of direction stages the verified running build for recovery.
+BASE_PINS = '''# Every change of direction stages the verified running build for recovery.
 BASE_SHA=7d920f637ef04730e9c33ed31ef71290837a5df36c22394b53644af38207760a
 BASE_COMMIT=999bb4273670e97168f9fd924d65a6edd97f05b6
 PREVIOUS_SHA=fc991a1ed8e56f4e73ee92a4fcbe47c19012ba6314373a08423054c9e89e9fc2
 PREVIOUS_COMMIT=8b5b5b44634836565902c6146f0619012b340619
-CANDIDATE_SHA=""
+'''
+ARCHIVED_PINS = '''CANDIDATE_SHA=""
 CANDIDATE_COMMIT=41c61c3ba9c012376bf3896e23e1cbc2cee2d5b1
+STABLE_SHA=""
+STABLE_COMMIT=""
+'''
+RELEASE_PINS = '''CANDIDATE_SHA=2e70086fa7b2d5068b8981105e281bf661751f0bf4a96628686c0f20999ccae9
+CANDIDATE_COMMIT=7587336ae91587564c4ccf6a2a307afbd25daa4d
+STABLE_SHA=be6e780f98b68c1ad84dfa3756e69449604bc8b505f3c73a2398fbcbb61aa2bb
+STABLE_COMMIT=3a5186889397531c66db0e506ef34f2fa0310890
+'''
+SELECT_ROUTE = '''
 MODERN_SHA=""
 MODERN_COMMIT=3584f82ce27c75a38d81ac0caab4c49b225124fd-compat
 
@@ -46,7 +55,10 @@ select_route() {
   EXPECTED_OLD_SHA=${EXPECTED_OLD_SHA%% *}
   case "$EXPECTED_OLD_SHA" in
     "$BASE_SHA") EXPECTED_OLD_COMMIT=$BASE_COMMIT ;;
-    "$PREVIOUS_SHA") EXPECTED_OLD_COMMIT=$PREVIOUS_COMMIT ;;
+    "$PREVIOUS_SHA")
+      [[ -z "$STABLE_SHA" ]] || block "unexpected source version"
+      EXPECTED_OLD_COMMIT=$PREVIOUS_COMMIT ;;
+    "$STABLE_SHA") EXPECTED_OLD_COMMIT=$STABLE_COMMIT ;;
     "$CANDIDATE_SHA") EXPECTED_OLD_COMMIT=$CANDIDATE_COMMIT ;;
     "$MODERN_SHA") EXPECTED_OLD_COMMIT=$MODERN_COMMIT ;;
     *) block "unknown live binary" ;;
@@ -54,6 +66,14 @@ select_route() {
   ROLLBACK_BIN=$LIVE_BIN
   EXPECTED_ROLLBACK_SHA=$EXPECTED_OLD_SHA
   EXPECTED_ROLLBACK_COMMIT=$EXPECTED_OLD_COMMIT
+  if [[ -n "$STABLE_SHA" ]]; then
+    STABLE_BIN="$APP_DIR/rollback/stable-3a51868"
+    [[ -f "$STABLE_BIN" && -x "$STABLE_BIN" && ! -L "$STABLE_BIN" ]] ||
+      block "missing or unsafe stable-3a51868"
+    local digest
+    digest=$(sha256sum < "$STABLE_BIN")
+    [[ "${digest%% *}" == "$STABLE_SHA" ]] || block "wrong stable-3a51868 digest"
+  fi
   case "$1" in
     deploy|check)
       [[ "$CANDIDATE_SHA" =~ ^[0-9a-f]{64}$ && "${EXPECTED_NEW_SHA:-}" == "$CANDIDATE_SHA" ]] ||
@@ -65,7 +85,13 @@ select_route() {
       EXPECTED_NEW_SHA=$MODERN_SHA
       EXPECTED_NEW_COMMIT=$MODERN_COMMIT ;;
     rollback|check-current)
-      if [[ "$EXPECTED_OLD_SHA" == "$BASE_SHA" ]]; then
+      if [[ -n "$STABLE_SHA" ]]; then
+        [[ "$EXPECTED_OLD_SHA" != "$STABLE_SHA" ]] || block "already installed"
+        [[ "$EXPECTED_OLD_SHA" == "$CANDIDATE_SHA" ]] || block "rollback requires v0.4.16"
+        NEW_BIN=$STABLE_BIN
+        EXPECTED_NEW_SHA=$STABLE_SHA
+        EXPECTED_NEW_COMMIT=$STABLE_COMMIT
+      elif [[ "$EXPECTED_OLD_SHA" == "$BASE_SHA" ]]; then
         NEW_BIN="$APP_DIR/rollback/stable-8b5b5b4"
         EXPECTED_NEW_SHA=$PREVIOUS_SHA
         EXPECTED_NEW_COMMIT=$PREVIOUS_COMMIT
@@ -80,6 +106,13 @@ select_route() {
   [[ "${NEW_BIN:-}" == /* && -f "$NEW_BIN" && ! -L "$NEW_BIN" ]] || block "unsafe target"
 }
 '''
+
+
+ROUTES = BASE_PINS + ARCHIVED_PINS + SELECT_ROUTE
+
+
+def release_routes() -> str:
+    return BASE_PINS + RELEASE_PINS + SELECT_ROUTE
 
 
 CLEANUP = r'''# Once stopping begins, retain both the stage and an independent original
@@ -136,7 +169,7 @@ def replace_once(text: str, target: str, replacement: str, label: str) -> str:
     return text.replace(target, replacement, 1)
 
 
-def transform_deploy_plan(raw: bytes) -> bytes:
+def transform_deploy_plan(raw: bytes, *, release=None) -> bytes:
     try:
         text = raw.decode("utf-8")
     except UnicodeDecodeError:
@@ -149,7 +182,14 @@ def transform_deploy_plan(raw: bytes) -> bytes:
             raise PrepareError(f"unexpected plan section: {start}")
         text = text[:text.index(start)] + replacement + text[text.index(end):]
 
-    section("# A failed forward deploy", '[[ "$APP_DIR" = /*', ROUTES)
+    if release not in (None, "v0.4.16"):
+        raise PrepareError("unsupported release")
+    routes = release_routes() if release else ROUTES
+    section("# A failed forward deploy", '[[ "$APP_DIR" = /*', routes)
+    if release:
+        text = replace_once(text, '  review_target "$ROLLBACK_BIN"',
+                            '  review_target "$STABLE_BIN"\n  review_target "$ROLLBACK_BIN"',
+                            "review stable fallback")
     section("check_recovery() {", "preflight() {", "")
     section(" check) preflight;", " *) echo \"Usage:", """ check|check-current|check-modern)
    select_route "$cmd"
@@ -173,8 +213,8 @@ def transform_deploy_plan(raw: bytes) -> bytes:
     for digest in REVOKED_DIGESTS:
         if digest in text:
             raise PrepareError(f"revoked digest remains in deploy-plan.sh: {digest}")
-    if 'CANDIDATE_SHA=""' not in text or 'MODERN_SHA=""' not in text:
-        raise PrepareError("transformed deploy-plan.sh missing empty pin placeholders")
+    if routes not in text or 'MODERN_SHA=""' not in text:
+        raise PrepareError("transformed deploy-plan.sh missing reviewed routes")
     result = text.encode("utf-8")
     check = subprocess.run(
         ["bash", "-n"],
@@ -188,7 +228,7 @@ def transform_deploy_plan(raw: bytes) -> bytes:
     return result
 
 
-def write_bundle(source: Path, output: Path) -> None:
+def write_bundle(source: Path, output: Path, *, release=None) -> None:
     if output.exists() or output.is_symlink():
         raise PrepareError("output directory already exists; refusing to overwrite")
     if source.is_symlink() or not source.is_dir():
@@ -212,7 +252,7 @@ def write_bundle(source: Path, output: Path) -> None:
         raise PrepareError("repository recovery_schema.py differs from expected digest")
     repo_preflight = read_regular_file(HERE / "rollback-preflight.py")
 
-    transformed_plan = transform_deploy_plan(source_data["deploy-plan.sh"])
+    transformed_plan = transform_deploy_plan(source_data["deploy-plan.sh"], release=release)
     checksums = (
         f"{sha256_hex(transformed_plan)}  deploy-plan.sh\n"
         f"{sha256_hex(repo_preflight)}  scripts/rollback-preflight.py\n"
@@ -240,9 +280,10 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", type=Path, help="archived site policy directory")
     parser.add_argument("output", type=Path, help="new output bundle directory")
+    parser.add_argument("--release", choices=("v0.4.16",), help="use the reviewed release and stable fallback")
     args = parser.parse_args()
     try:
-        write_bundle(args.source, args.output)
+        write_bundle(args.source, args.output, release=args.release)
     except PrepareError as error:
         print(f"ERROR: {error}", file=sys.stderr)
         return 1
