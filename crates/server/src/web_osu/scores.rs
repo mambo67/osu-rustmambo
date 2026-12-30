@@ -1280,7 +1280,7 @@ async fn finalize_replay_locked(
     state: &AppState,
     replays_dir: &std::path::Path,
     score_id: i64,
-    mut owned_staged: OwnedStagedFile,
+    owned_staged: OwnedStagedFile,
     expected_hash: String,
     is_repair: bool,
 ) {
@@ -1304,6 +1304,9 @@ async fn finalize_replay_locked(
     let rep_dir = replays_dir.to_path_buf();
     let res = tokio::task::spawn_blocking(move || {
         let _guard = lock_guard;
+        // Declare after `_guard` so `OwnedStagedFile` always drops before
+        // the per-score lock is released (including during unwind).
+        let mut owned_staged = owned_staged;
         let staged = owned_staged
             .path()
             .expect("owned staged path present")

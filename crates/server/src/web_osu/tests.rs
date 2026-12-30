@@ -736,11 +736,13 @@ mod h2_tests {
                 (status, String::from_utf8_lossy(&bytes).to_string())
             }));
         }
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while test_hooks::LOCK_WAITERS.load(std::sync::atomic::Ordering::SeqCst) < 4 {
+        // Wait for all 8 submissions to reach the per-score lock before aborting
+        // so aborted tasks are never still inside detached `spawn_blocking` staging.
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        while test_hooks::LOCK_WAITERS.load(std::sync::atomic::Ordering::SeqCst) < 8 {
             assert!(
                 std::time::Instant::now() < deadline,
-                "H2-11 timed out waiting for >=4 lock waiters"
+                "H2-11 timed out waiting for 8 lock waiters"
             );
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
@@ -748,6 +750,9 @@ mod h2_tests {
         for h in tasks.iter().take(4) {
             h.abort();
             cancelled += 1;
+        }
+        for h in tasks.iter_mut().take(4) {
+            let _ = h.await;
         }
         assert_eq!(cancelled, 4);
         drop(held);
@@ -1489,11 +1494,14 @@ mod h2_tests {
                 env.state.score_rate_limits.clear();
                 tasks.push(spawn_submit(env.state.clone(), ct.clone(), body.clone()).await);
             }
-            let deadline = std::time::Instant::now() + Duration::from_secs(5);
-            while test_hooks::LOCK_WAITERS.load(std::sync::atomic::Ordering::SeqCst) < 4 {
+            // Wait for all 8 submissions to reach the per-score lock before aborting
+            // so none are still inside detached `spawn_blocking` staging threads holding
+            // `commit_attempted` / `OwnedStagedFile` when `assert_no_leaked_stage_arcs` runs.
+            let deadline = std::time::Instant::now() + Duration::from_secs(15);
+            while test_hooks::LOCK_WAITERS.load(std::sync::atomic::Ordering::SeqCst) < 8 {
                 assert!(
                     std::time::Instant::now() < deadline,
-                    "F3-13 round {round}: timed out waiting for >=4 lock waiters"
+                    "F3-13 round {round}: timed out waiting for 8 lock waiters"
                 );
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
