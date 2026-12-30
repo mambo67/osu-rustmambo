@@ -155,6 +155,19 @@ pub struct NegativeCacheEntry {
 /// IDs cannot grow in-memory state without limit.
 pub const NEGATIVE_CACHE_CAPACITY: usize = 4096;
 
+/// TTL for cached successful Bancho/web_osu Argon2 password checks.
+pub const BANCHO_AUTH_CACHE_TTL: Duration = Duration::from_secs(300);
+/// Hard upper bound for in-memory Bancho auth cache entries.
+pub const BANCHO_AUTH_CACHE_CAPACITY: usize = 4096;
+
+/// Cached successful Argon2 check bound to the stored password hash and SHA-256 of the osu! MD5.
+#[derive(Debug, Clone)]
+pub struct CachedBanchoAuth {
+    pub password_hash: String,
+    pub md5_sha256: String,
+    pub cached_at: Instant,
+}
+
 /// Maximum outgoing Bancho queue per session (1 MiB).
 pub const MAX_SESSION_QUEUE_BYTES: usize = 1024 * 1024;
 /// Maximum UTF-8 byte length of a Bancho chat message.
@@ -250,6 +263,8 @@ pub struct AppState {
     pub cpu_semaphore: Arc<tokio::sync::Semaphore>,
     /// Dedicated semaphore for Argon2 auth work so heavy replay jobs cannot block logins.
     pub auth_semaphore: Arc<tokio::sync::Semaphore>,
+    /// Bounded cache of recent successful Bancho/web_osu Argon2 checks.
+    pub auth_cache: Arc<DashMap<i64, CachedBanchoAuth>>,
     /// Per-user chat rate limit (10 messages / 10s).
     pub chat_rate_limits: Arc<DashMap<i32, VecDeque<std::time::Instant>>>,
     /// Per-host spectator frame forwarding rate limit (30 batches / 10s).
@@ -356,6 +371,7 @@ impl AppState {
             next_match_id: Arc::new(AtomicI32::new(1)),
             cpu_semaphore: Arc::new(tokio::sync::Semaphore::new(8)),
             auth_semaphore: Arc::new(tokio::sync::Semaphore::new(8)),
+            auth_cache: Arc::new(DashMap::new()),
             chat_rate_limits: Arc::new(DashMap::new()),
             spectate_frame_limits: Arc::new(DashMap::new()),
             failed_auth_ip_limits: Arc::new(DashMap::new()),

@@ -640,6 +640,7 @@ pub async fn delete_my_account(
         Ok(v) => v,
         Err(e) => return internal_error("request failed", e),
     };
+    state.invalidate_auth_cache(me.id);
     state.disconnect_user(me.id as i32);
     state.web_tokens.retain(|_, s| s.user_id != me.id);
     let base = PathBuf::from(&state.config.data_dir);

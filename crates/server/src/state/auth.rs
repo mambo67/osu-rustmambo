@@ -1,7 +1,20 @@
 use super::*;
 use std::sync::atomic::Ordering;
 
+fn ct_eq(a: &str, b: &str) -> bool {
+    let (ab, bb) = (a.as_bytes(), b.as_bytes());
+    let mut diff = ab.len() ^ bb.len();
+    for (x, y) in ab.iter().zip(bb.iter()) {
+        diff |= usize::from(x ^ y);
+    }
+    diff == 0
+}
+
 impl AppState {
+    pub fn invalidate_auth_cache(&self, user_id: i64) {
+        self.auth_cache.remove(&user_id);
+    }
+
     pub async fn authenticate_bancho(
         &self,
         client_ip: &str,
@@ -19,6 +32,22 @@ impl AppState {
             }
             Err(e) => return Err(BanchoAuthError::Core(e)),
         };
+        if user.id == 1 {
+            self.record_failed_auth(client_ip, username);
+            return Err(BanchoAuthError::InvalidCredentials);
+        }
+        // Skip Argon2 if this exact password passed recently. Bound to both the
+        // stored Argon2 hash and the SHA-256 of the osu! MD5 so password changes
+        // invalidate immediately even before explicit cache eviction.
+        let digest = osu_aio_core::auth::sha256_hex(password_md5.as_bytes());
+        let cached = self.auth_cache.get(&user.id).is_some_and(|e| {
+            ct_eq(&e.password_hash, &user.password_hash)
+                && ct_eq(&e.md5_sha256, &digest)
+                && e.cached_at.elapsed() < BANCHO_AUTH_CACHE_TTL
+        });
+        if cached {
+            return Ok(user);
+        }
         let _auth = match self.auth_semaphore.clone().try_acquire_owned() {
             Ok(p) => p,
             Err(tokio::sync::TryAcquireError::NoPermits) => {
@@ -41,9 +70,27 @@ impl AppState {
             tokio::task::spawn_blocking(move || osu_aio_core::auth::verify_osu_md5(&md5, &hash))
                 .await
                 .unwrap_or(false);
-        if user.id == 1 || !ok {
+        if !ok {
             self.record_failed_auth(client_ip, username);
             return Err(BanchoAuthError::InvalidCredentials);
+        }
+        if self.auth_cache.len() >= BANCHO_AUTH_CACHE_CAPACITY
+            && !self.auth_cache.contains_key(&user.id)
+        {
+            self.auth_cache
+                .retain(|_, e| e.cached_at.elapsed() < BANCHO_AUTH_CACHE_TTL);
+        }
+        if self.auth_cache.len() < BANCHO_AUTH_CACHE_CAPACITY
+            || self.auth_cache.contains_key(&user.id)
+        {
+            self.auth_cache.insert(
+                user.id,
+                CachedBanchoAuth {
+                    password_hash: user.password_hash.clone(),
+                    md5_sha256: digest,
+                    cached_at: Instant::now(),
+                },
+            );
         }
         Ok(user)
     }
@@ -223,6 +270,8 @@ impl AppState {
         let now = std::time::Instant::now();
         self.web_tokens.retain(|_, s| s.expires_at > now);
         self.direct_search_cache.retain(|_, c| c.expires_at > now);
+        self.auth_cache
+            .retain(|_, e| now.saturating_duration_since(e.cached_at) < BANCHO_AUTH_CACHE_TTL);
         fn prune<K: Eq + std::hash::Hash>(
             map: &DashMap<K, VecDeque<std::time::Instant>>,
             now: std::time::Instant,
