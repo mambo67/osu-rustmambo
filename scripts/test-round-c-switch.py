@@ -30,6 +30,10 @@ RELEASE_0417_SHA = "d127d1cdf9b13e40b5c90f18ec0d8a78f96f761fd7021b8c08928030eca0
 RELEASE_0417_COMMIT = "3377cf9c571cf00bb66179d60d7b0390e77c7d42"
 FALLBACK_0416_SHA = RELEASE_SHA
 
+RELEASE_0418_SHA = "74e7108d41e87d358f9dd5cb94d14e0a9bedfd354272f35b8b87f39c9a610fe1"
+RELEASE_0418_COMMIT = "01e85a1b863873c30935ce7277ffd6ee89816312"
+FALLBACK_0417_SHA = RELEASE_0417_SHA
+
 
 def fixture(path, dest, pin):
     dest.parent.mkdir(parents=True, exist_ok=True)
@@ -40,7 +44,12 @@ def fixture(path, dest, pin):
 
 def exercise(tmp, args):
     root = tmp / "app"
-    if args.stable_416 is not None:
+    if args.stable_417 is not None:
+        release = "v0.4.18"
+        rel_sha, rel_commit, fb_sha, fb_name, fb_src = (
+            RELEASE_0418_SHA, RELEASE_0418_COMMIT, FALLBACK_0417_SHA, "stable-3377cf9", args.stable_417
+        )
+    elif args.stable_416 is not None:
         release = "v0.4.17"
         rel_sha, rel_commit, fb_sha, fb_name, fb_src = (
             RELEASE_0417_SHA, RELEASE_0417_COMMIT, FALLBACK_0416_SHA, "stable-7587336", args.stable_416
@@ -270,13 +279,15 @@ if __name__ == "__main__":
     parser.add_argument("--modern", type=Path)
     parser.add_argument("--stable-415", type=Path, help="test the v0.4.16 release plan with official v0.4.15")
     parser.add_argument("--stable-416", type=Path, help="test the v0.4.17 release plan with official v0.4.16")
+    parser.add_argument("--stable-417", type=Path, help="test the v0.4.18 release plan with official v0.4.17")
     parser.add_argument("--fault", choices=("denied", "corrupt", "second-health"))
     options = parser.parse_args()
-    if options.stable_415 and options.stable_416:
-        parser.error("--stable-415 and --stable-416 are mutually exclusive")
-    if options.stable_415 is None and options.stable_416 is None and not (options.previous and options.modern):
+    selected = sum(x is not None for x in (options.stable_415, options.stable_416, options.stable_417))
+    if selected > 1:
+        parser.error("--stable-415, --stable-416, and --stable-417 are mutually exclusive")
+    if selected == 0 and not (options.previous and options.modern):
         parser.error("archived rehearsal requires --previous and --modern")
-    if (options.stable_415 or options.stable_416) and (options.previous or options.modern):
+    if selected and (options.previous or options.modern):
         parser.error("release rehearsal does not accept archived fallbacks")
     with tempfile.TemporaryDirectory() as sandbox:
         exercise(Path(sandbox).resolve(), options)
