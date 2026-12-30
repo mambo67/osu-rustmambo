@@ -95,7 +95,7 @@ sessions, rank requests, score flags and replay hashes for changes. No installed
 The trust anchor is the SHA256 allowlist in `scripts/rollback-preflight.py`.
 Keep the checkout and migration files under trusted change control. The
 reviewed Linux builds include the v0.4.11 through v0.4.14 baselines and
-the official v0.4.15 through v0.4.17 binaries. Only those releases support
+the official v0.4.15 through v0.4.18 binaries. Only those releases support
 restricted staff in this policy. Both historical v0.4.5-compat builds and v0.4.10 are revoked.
 v0.4.9, v0.4.8, v0.4.6-post-refactor and v0.3.1-compat are historical
 test artifacts. The gate rejects both groups even on an empty database or
@@ -133,6 +133,35 @@ The plan identifies the running build by SHA256 and checks the process
 and health commit before stopping it. Each switch stages the current build
 for automatic recovery if the target fails health or leaderboard checks.
 Forward-only migrations are disabled for this rehearsal.
+
+#### Linux v0.4.18 recovery rehearsal
+
+Use the reviewed preparation checkout for the gate and generator. Keep both
+release archives unchanged. Verify their outer and inner SHA256SUMS before
+staging. Use an archived policy directory and disposable data for this exercise.
+
+```bash
+python3 -B scripts/prepare-recovery.py --release v0.4.18 "$archived_site_dir" "$new_bundle_dir"
+(cd "$new_bundle_dir" && sha256sum -c SHA256SUMS && bash -n deploy-plan.sh)
+python3 -B scripts/test-round-c-switch.py --site "$archived_site_dir" \
+  --current "$baseline_0414" --candidate "$release_0418" --stable-417 "$release_0417"
+python3 -B scripts/test-round-b1-auth.py --candidate "$release_0418" \
+  --fallback "$release_0417" --with-backup-restore
+```
+
+Repeat the switch test with each of `--fault denied`, `--fault corrupt`
+and `--fault second-health`.
+
+| Role | Commit | Executable SHA-256 |
+|---|---|---|
+| Candidate v0.4.18 | `01e85a1b863873c30935ce7277ffd6ee89816312` | `74e7108d41e87d358f9dd5cb94d14e0a9bedfd354272f35b8b87f39c9a610fe1` |
+| Stable v0.4.17 | `3377cf9c571cf00bb66179d60d7b0390e77c7d42` | `d127d1cdf9b13e40b5c90f18ec0d8a78f96f761fd7021b8c08928030eca026e9` |
+
+The `v0.4.18` plan requires an executable copy of `v0.4.17` at
+`rollback/stable-3377cf9` before a switch. The `check` and `deploy` routes
+accept the reviewed `v0.4.14` baseline or `v0.4.17` as the starting build;
+`check-current` and `rollback` only go from `v0.4.18` to `v0.4.17`. Upgrading
+from `v0.4.17` requires no database migration and no PP recalculation.
 
 #### Linux v0.4.17 recovery rehearsal
 
