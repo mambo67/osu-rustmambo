@@ -1,6 +1,20 @@
-# osu!RustMambo — All-in-One osu!stable Private Server in Rust
+# RustMambo
 
-An all-in-one **osu!stable** private server compiled into a **single binary**:
+RustMambo runs an **osu!stable private server** and its web portal from one Rust executable. It stores player data in SQLite and serves the React frontend on the same port as the game API.
+
+[Quick start](#build--run) · [Connect osu!stable](#connecting-osustable) · [Docker](#docker-quickstart) · [Changelog](CHANGELOG.md) · [Architecture](docs/architecture.md)
+
+![RustMambo dashboard with the Autumn theme, leaderboard and sign-in panel](docs/images/dashboard.webp)
+
+## What's new in 0.4.16
+
+- The English-only portal uses the Mambo Autumn theme. Click the chibi logo to return to the leaderboard.
+- Dashboard requests time out after 10 seconds. Switching rulesets cancels outdated requests, and a failed endpoint leaves successful sections visible.
+- The frontend now separates navigation, sessions, profiles and dashboard updates. Existing client imports continue to work through `frontend/src/api.ts`.
+
+**Upgrading from 0.4.15** — No new database migration is required. Existing installations keep their configured name. To display the new default, set `server_name = "RustMambo"` in `config.toml`. See the [change log and verification notes](CHANGELOG.md).
+
+## Features
 
 - **Bancho Protocol Server** (`crates/bancho-protocol`, `crates/server`) — Login, presence (252-country mapping + Cloudflare GeoIP), chat & channels, in-game commands (`!help`, `/np`, `!rs`, `!top`, `!stats`, `!with`, `!roll`, `!sync`, `!rank`, `!announce`, `!setrole`), friends, spectator mode, multiplayer rooms + referee commands + match history, medals, clans, and optional Discord score-feed webhook.
 - **Score Submission, Replays & osu!direct** (`crates/core`, `crates/server`) — Rijndael-256 CBC decryption, mirror caching (`catboy.best` / `osu.direct`) with negative cache & atomic MD5 verification, **rosu-pp** calculation, 4-mode `.osr` simulation (`osu!standard`, `Taiko`, `Catch`, and `Mania`) & heuristic flag queue, isolated `osu!standard (RX)` leaderboards, and in-game osu!direct search.
@@ -10,7 +24,8 @@ An all-in-one **osu!stable** private server compiled into a **single binary**:
 ## Project Structure
 
 ```text
-osu!RustMambo/
+osu-rustmambo/
+├── CHANGELOG.md             # Version history and upgrade notes
 ├── Cargo.toml
 ├── Dockerfile               # Multi-stage build (Node 22 + Rust) -> non-root Debian runtime
 ├── LICENSE
@@ -19,6 +34,9 @@ osu!RustMambo/
 ├── docker-compose.yml       # Localhost-bound Compose setup with named volume & hardening
 ├── start.sh                 # Helper script to run osu-aio-server + cloudflared
 ├── docs/                    # Detailed API, operations, and CI/release documentation
+│   ├── architecture.md
+│   ├── frontend-architecture.md
+│   ├── testing-matrix.md
 │   ├── api-and-commands.md
 │   ├── development.md
 │   └── operations.md
@@ -35,7 +53,16 @@ osu!RustMambo/
 │       └── tests/           # Integration & E2E test suites (gameplay, community, multiplayer, auth/admin)
 ├── deploy/                  # systemd unit templates for server and cloudflared
 ├── scripts/                 # WAL backup/restore, healthcheck, Docker gate, and rollback/preflight helpers
-└── frontend/                # React + TypeScript + Vite SPA (built into frontend/dist/)
+└── frontend/
+    ├── src/
+    │   ├── api.ts           # Stable client exports
+    │   ├── api/             # HTTP client, errors and endpoint modules
+    │   ├── components/      # Header, active view, sidebar and feature panels
+    │   ├── hooks/           # Session, navigation, dashboard, profiles and admin
+    │   ├── routing/         # Query parsing and URL construction
+    │   └── styles/          # Theme tokens, layout, controls and Autumn theme
+    ├── tests/               # Node tests and sandbox integration tests
+    └── dist/                # Prebuilt assets embedded by Rust
 ```
 
 ## Prerequisites
@@ -55,13 +82,15 @@ sudo apt update && sudo apt install -y build-essential pkg-config
 cp config.example.toml config.toml
 
 # 3. (Optional) Rebuild the React frontend into frontend/dist/
-cd frontend && npm install && npm run build && cd ..
+cd frontend && npm ci && npm run build && cd ..
 
 # 4. Compile and run the all-in-one server (auto-creates data/osu_aio.db)
-cargo run --release --bin osu-aio-server
+cargo run --release --locked --bin osu-aio-server
 ```
 
-Useful CLI flags: `--version`, `--migrate-only`, `--rebuild-stats`, `--promote-owner <username>`. New passwords must be 8–128 characters.
+Open [the local dashboard](http://127.0.0.1:8080) after the server starts. For live UI development, run `npm run dev` in `frontend/` and open [Vite](http://localhost:5173). Rebuild the frontend before compiling a release binary after UI changes.
+
+Useful CLI flags include `--version`, `--migrate-only`, `--rebuild-stats`, `--promote-owner <username>`. New passwords must be 8–128 characters.
 
 With Cloudflare Tunnel, store the token in a mode-`600` file (default `~/.config/cloudflared/tunnel.token`) and run `./start.sh`. Open the Web UI at `http://localhost:8080`.
 
@@ -87,7 +116,25 @@ OSU_BIND=0.0.0.0 OSU_PORT=8080 OSU_DOMAIN=example.com docker compose up -d
 
 See [docs/operations.md](docs/operations.md#docker) for volume ownership, capability hardening, and GHCR release tags.
 
+## Development checks
+
+From the repository root, run the following checks before submitting a change.
+
+```bash
+(cd frontend && npm ci && npm test && npm run build)
+cargo fmt --all --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
+cargo build --release --locked --bin osu-aio-server
+```
+
+On Linux, run `SERVER_BIN=target/release/osu-aio-server bash scripts/ci-integration.sh` for a temporary server and database. See [the testing matrix](docs/testing-matrix.md) for browser checks and [development notes](docs/development.md) for the rest of CI.
+
 ## Documentation
+
+- [Architecture](docs/architecture.md) and [frontend boundaries](docs/frontend-architecture.md)
+- [Refactor passes](docs/refactoring-plan.md) and [browser behavior](docs/behavior-contracts.md)
+- [Database invariants](docs/database-invariants.md) and [replay lifecycle](docs/replay-lifecycle.md)
 
 - **[Commands, Ranking Policy & Web API](docs/api-and-commands.md)** — In-game commands, spectator & multiplayer lobby, replay verification tiers, RX ranking rules, and full `/api/*` endpoint reference.
 - **[Security, Operations & Rollback](docs/operations.md)** — Network/auth hardening, SQLite WAL backup & restore, moderation preflight, rollback matrix, healthchecks, systemd templates, and Docker details.
@@ -150,6 +197,6 @@ This project is built with the following open-source libraries, tools, and proto
 
 ## License
 
-Licensed under the [MIT License](LICENSE).
+The source code is licensed under the [MIT License](LICENSE). The portal features Matikanetannhauser from *Umamusume: Pretty Derby*. Character and artwork rights belong to their respective owners.
 
-> **Disclaimer:** `osu!RustMambo` is an independent community project and is not affiliated with or endorsed by ppy Pty Ltd or osu!.
+> **Disclaimer:** `RustMambo` is an independent community project and is not affiliated with or endorsed by ppy Pty Ltd or osu!.
