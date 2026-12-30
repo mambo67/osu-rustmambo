@@ -77,8 +77,9 @@ sessions, rank requests, score flags and replay hashes for changes. No installed
 
 The trust anchor is the SHA256 allowlist in `scripts/rollback-preflight.py`.
 Keep the checkout and migration files under trusted change control. The
-only operational entries are the four reviewed v0.4.11 through v0.4.14
-builds. Both historical v0.4.5-compat builds and v0.4.10 are revoked.
+reviewed Linux builds include the v0.4.11 through v0.4.14 baselines and
+the official v0.4.15 and v0.4.16 binaries. Only the latter pair supports
+restricted staff in this policy. Both historical v0.4.5-compat builds and v0.4.10 are revoked.
 v0.4.9, v0.4.8, v0.4.6-post-refactor and v0.3.1-compat are historical
 test artifacts. The gate rejects both groups even on an empty database or
 after an accidental merge back into `TARGETS`. Never authorize a release
@@ -100,7 +101,7 @@ python3 -B scripts/prepare-recovery.py "$archived_site_dir" "$new_bundle_dir"
 python3 -B scripts/test-round-c.py --site "$archived_site_dir"
 ```
 
-The generated `deploy-plan.sh` leaves `CANDIDATE_SHA=""` and `MODERN_SHA=""`
+By default the generated `deploy-plan.sh` leaves `CANDIDATE_SHA=""` and `MODERN_SHA=""`
 empty so forward deploys and modern rollbacks stay blocked until real release
 artifacts are separately reviewed, rehearsed, and pinned.
 
@@ -115,6 +116,49 @@ The plan identifies the running build by SHA256 and checks the process
 and health commit before stopping it. Each switch stages the current build
 for automatic recovery if the target fails health or leaderboard checks.
 Forward-only migrations are disabled for this rehearsal.
+
+#### Linux v0.4.16 recovery rehearsal
+
+The original v0.4.16 archive predates approval of its own digest. Use the
+reviewed preparation checkout for the gate and generator. Keep both release
+archives unchanged. Verify their outer and inner SHA256SUMS before staging.
+Use an archived policy directory and disposable data for this exercise.
+
+```bash
+python3 -B scripts/prepare-recovery.py --release v0.4.16 "$archived_site_dir" "$new_bundle_dir"
+(cd "$new_bundle_dir" && sha256sum -c SHA256SUMS && bash -n deploy-plan.sh)
+python3 -B scripts/test-round-c-switch.py --site "$archived_site_dir" \
+  --current "$baseline_0414" --candidate "$release_0416" --stable-415 "$release_0415"
+python3 -B scripts/test-round-b1-auth.py --candidate "$release_0416" \
+  --fallback "$release_0415" --with-backup-restore
+```
+
+Repeat the switch test with each of `--fault denied`, `--fault corrupt`
+and `--fault second-health`. Each simulates a failed recovery and checks
+the emergency copy. No test installs binaries into the original site.
+
+| Role | Commit | Executable SHA-256 |
+|---|---|---|
+| Candidate v0.4.16 | `7587336ae91587564c4ccf6a2a307afbd25daa4d` | `2e70086fa7b2d5068b8981105e281bf661751f0bf4a96628686c0f20999ccae9` |
+| Stable v0.4.15 | `3a5186889397531c66db0e506ef34f2fa0310890` | `be6e780f98b68c1ad84dfa3756e69449604bc8b505f3c73a2398fbcbb61aa2bb` |
+
+The release plan requires an executable copy of the stable binary at
+`rollback/stable-3a51868` before a switch. The bundle does not include this
+binary. Set `NEW_BIN` to the absolute candidate path and use the candidate
+row for `EXPECTED_NEW_SHA` and `EXPECTED_NEW_COMMIT`. The `check` and `deploy`
+routes accept the reviewed v0.4.14 baseline or v0.4.15 as the starting build.
+The `check-current` and `rollback` routes only go from v0.4.16 to v0.4.15.
+Modern Compat remains blocked.
+
+On probe failure, automatic recovery uses the exact pre-switch executable.
+The gate must therefore allow the running build as well. If it rejects a
+v0.4.14 baseline because staff are restricted, stop and preserve restrictions.
+Prepare a separately reviewed recovery path before switching. A successful
+sandbox run does not authorize installation. Before any approved production
+switch, verify the site policy and active process again, check for online
+players, and take a fresh WAL-safe backup.
+
+#### Archived Round C routes (default bundle)
 
 | Action | Target |
 | --- | --- |
