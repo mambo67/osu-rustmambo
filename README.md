@@ -17,7 +17,7 @@ RustMambo runs an **osu!stable private server** and its web portal from one Rust
 ## Features
 
 - **Bancho Protocol Server** (`crates/bancho-protocol`, `crates/server`) — Login, presence (252-country mapping + Cloudflare GeoIP), chat & channels, in-game commands (`!help`, `/np`, `!rs`, `!top`, `!stats`, `!with`, `!roll`, `!sync`, `!rank`, `!announce`, `!setrole`), friends, spectator mode, multiplayer rooms + referee commands + match history, medals, clans, and optional Discord score-feed webhook.
-- **Score Submission, Replays & osu!direct** (`crates/core`, `crates/server`) — Rijndael-256 CBC decryption, mirror caching (`catboy.best` / `osu.direct`) with negative cache & atomic MD5 verification, **rosu-pp** calculation, 4-mode `.osr` simulation (`osu!standard`, `Taiko`, `Catch`, and `Mania`) & heuristic flag queue, isolated `osu!standard (RX)` leaderboards, and in-game osu!direct search.
+- **Score Submission, Replays & osu!direct** (`crates/core`, `crates/server`) — Rijndael-256 CBC decryption, mirror caching (`catboy.best` / `osu.direct`) with negative cache & atomic MD5 verification, Akatsuki-parity PP (**rosu-pp** v4 + **akatsuki-pp** `osu_2019` RX), 4-mode `.osr` simulation (`osu!standard`, `Taiko`, `Catch`, and `Mania`) & heuristic flag queue, isolated `osu!standard (RX)` leaderboards, and in-game osu!direct search.
 - **Embedded SQLite & Role System** (`crates/core`) — **SQLite** (WAL mode, compile-time embedded migrations `0001`–`0010`), Argon2id + MD5 auth, SHA-256 persisted web sessions, invite codes, password reset tokens, and bitflag roles (`Owner`, `Admin`, `Mod`, `BAT`, `Supporter`, `Player`).
 - **Web Server & Embedded React SPA** (`crates/server`, `frontend/`) — **Axum** backend + **React / TypeScript / Vite** SPA bundled into the binary via `rust-embed`, with security headers/CSP, global & RX leaderboards, beatmap browser, player profiles (`#1 First Places`, avatars/banners), Canvas Replay Viewer, live SSE score feed (`/api/scores/stream`), Prometheus `/metrics`, account JSON export & self-deletion, rank requests, and Staff Panel queues.
 
@@ -33,7 +33,7 @@ osu-rustmambo/
 ├── config.example.toml
 ├── docker-compose.yml       # Localhost-bound Compose setup with named volume & hardening
 ├── start.sh                 # Helper script to run osu-aio-server + cloudflared
-├── docs/                    # Detailed API, operations, and CI/release documentation
+├── docs/                    # API, operations, CI/release docs and concise architecture/invariant references
 │   ├── architecture.md
 │   ├── frontend-architecture.md
 │   ├── testing-matrix.md
@@ -70,7 +70,7 @@ osu-rustmambo/
 - **Rust toolchain** (`rustup` / `cargo` 1.90+)
 - **C compiler / linker** (`build-essential` / `gcc` on Ubuntu/Debian for `libsqlite3-sys`)
 - **Node.js 22+ & npm** (for rebuilding the React UI in `frontend/` — prebuilt assets are included in `frontend/dist/`)
-- **cloudflared** (optional, for exposing the server over HTTPS via Cloudflare Tunnel)
+- **cloudflared** (optional for local testing; **required** alongside another TLS reverse proxy for internet-facing deployments because `osu!stable` sends MD5 password digests)
 
 ## Build & Run
 
@@ -90,9 +90,9 @@ cargo run --release --locked --bin osu-aio-server
 
 Open [the local dashboard](http://127.0.0.1:8080) after the server starts. For live UI development, run `npm run dev` in `frontend/` and open [Vite](http://localhost:5173). Rebuild the frontend before compiling a release binary after UI changes.
 
-Useful CLI flags include `--version`, `--migrate-only`, `--rebuild-stats`, `--promote-owner <username>`. New passwords must be 8–128 characters.
+Useful CLI flags include `--version`, `--migrate-only`, `--rebuild-stats`, `--recalc-all-pp`, `--promote-owner <username>`. New passwords must be 8–128 characters.
 
-With Cloudflare Tunnel, store the token in a mode-`600` file (default `~/.config/cloudflared/tunnel.token`) and run `./start.sh`. Open the Web UI at `http://localhost:8080`.
+With Cloudflare Tunnel, store the token in a mode-`600` file (default `~/.config/cloudflared/tunnel.token`) and run `./start.sh`. Open the Web UI at `http://localhost:8080`. For internet-facing deployments, always place the server behind HTTPS/TLS (see [docs/operations.md](docs/operations.md#security-backup--operations)).
 
 ## Connecting osu!stable
 

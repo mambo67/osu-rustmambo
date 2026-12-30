@@ -10,6 +10,23 @@ See [SECURITY.md](../SECURITY.md) for reporting vulnerabilities.
 
 - `config.example.toml` and `ServerConfig::default()` bind to `127.0.0.1:8080` by default when running behind a local Cloudflare Tunnel / reverse proxy.
 - Public user endpoints strip private emails; auth rate limiting (`/api/auth/login`, `/api/auth/register`, `/api/users/me/password`, `/api/auth/reset-password`, Bancho login `POST /`, and `/web/osu-*.php` Bancho auth endpoints) only honors `CF-Connecting-IP` / `X-Forwarded-For` when the TCP peer matches `trusted_proxies` (supports exact IPs and IPv4/IPv6 CIDR ranges; loopback by default). Unexpected `500` responses log details server-side and return a generic `"internal server error"` JSON body.
+- **TLS required for internet-facing deployments:** The `osu!stable` protocol transmits an MD5 password digest on client authentication requests, making that digest a password-equivalent credential on the wire. Always terminate HTTPS/TLS in front of the server (for example via Cloudflare Tunnel or a TLS reverse proxy) before exposing it outside loopback or a trusted local LAN.
+- **Non-Cloudflare reverse proxies (`CF-Connecting-IP` spoofing):** `extract_client_ip` checks `CF-Connecting-IP` before `X-Forwarded-For` whenever the TCP peer is in `trusted_proxies`. If your reverse proxy does **not** sit behind Cloudflare, strip `CF-Connecting-IP` at the proxy so clients cannot spoof their rate-limit IP:
+
+  ```caddyfile
+  # Caddy
+  reverse_proxy 127.0.0.1:8080 {
+      header_up -CF-Connecting-IP
+  }
+  ```
+
+  ```nginx
+  # nginx
+  proxy_set_header CF-Connecting-IP "";
+  proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+  ```
+
+- **In-memory state & target scale:** Sliding-window rate-limit counters and the bounded 5-minute Bancho/web_osu Argon2 auth cache (max 4,096 entries; bound to the stored password hash and SHA-256 of the submitted MD5, cleared immediately on password change/reset or account deletion) live in memory and reset on server restart. The single-process SQLite WAL design is intended for personal and small community servers (roughly tens to low hundreds of concurrent players).
 - Web bearer sessions expire after 24h and are persisted (SHA-256 hashed) in SQLite (`0009_web_sessions.sql`), CORS enforces exact `allowed_origins` (no wildcard subdomains), responses include security headers (`X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy`, `Permissions-Policy`, and `Content-Security-Policy` allowlisting Google Fonts, `assets.ppy.sh`, and `b.ppy.sh`), `require_invite` can restrict registration to admin-issued invite codes, and role edits use `BEGIN IMMEDIATE` atomic transactions (`update_user_role_atomic`) preventing concurrent self-demotion or removing the last Owner.
 - In-game Bancho user stats automatically switch between Vanilla and `osu!standard (RX)` when toggling the Relax mod (`ChangeAction`), and `docker-compose.yml` drops all Linux capabilities (`cap_drop: [ALL]`) with `no-new-privileges:true`.
 
@@ -542,6 +559,13 @@ OSU_BIND=0.0.0.0 OSU_PORT=8080 OSU_DOMAIN=example.com docker compose up -d
 ```
 
 Inside the container the server binds `0.0.0.0` via `OSU_HOST` (native installs keep the `127.0.0.1` default; `OSU_PORT`/`OSU_DOMAIN`/`OSU_DATA_DIR` also override `config.toml`). Compose publishes only on host localhost by default and stores the database, replays, avatars and banners in the named `osu-data` volume (non-root ownership, persists across restarts). The multi-stage `Dockerfile` builds the frontend (Node 22) and the Rust binary, then runs it as a non-root user with a `/api/health` healthcheck. Release tags also publish `ghcr.io/<owner>/osu-rustmambo:<tag>` (plus `:latest` for non-prereleases) from CI, built from the same verified commit as the release.
+
+`docker-compose.yml` pins the default bridge network to `172.30.0.0/24` (gateway `172.30.0.1`) and sets `OSU_TRUSTED_PROXIES` to `172.30.0.1` so a host-side reverse proxy does not collapse every player onto one rate-limit IP. Keep these caveats in mind:
+
+- `OSU_TRUSTED_PROXIES` accepts comma-separated IPs or CIDRs and overrides `trusted_proxies` in `config.toml` when non-empty.
+- If `172.30.0.0/24` conflicts with another Docker network, update the subnet, gateway, and `OSU_TRUSTED_PROXIES` together.
+- If the reverse proxy runs in its own container, set `OSU_TRUSTED_PROXIES` to that proxy container's IP instead of the gateway.
+- If exposing the container directly with `OSU_BIND=0.0.0.0` (no host reverse proxy), do **not** trust the Docker gateway — set `OSU_TRUSTED_PROXIES=127.0.0.1` explicitly (an empty env var falls back to the Compose default `:-172.30.0.1`).
 
 ## Rollback / Fallback Binaries
 
