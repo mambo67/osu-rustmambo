@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.4.18
+
+### Akatsuki-parity in-game Bancho command suite
+
+Added the full zero-migration Akatsuki (`bancho.py`) in-game command suite (~48 commands across User, Staff, `!mp`, and `!clan`), unified across public channels, `#multiplayer`, `#spectator`, and BanchoBot PM with hidden-command privacy and backward compatibility with existing RustMambo commands:
+
+- **User commands:** `!help` (`!`, `!h`, categorized & filtered by live privileges), `!roll [max]` (max `32767`, `0` -> `Roll what?`), `!block` / `!unblock` (in-memory per-session PM block, cap 200), `!reconnect [user]` (clean `Restart(0)` after queue drain), `!changename <new_name>` (Supporter+, Akatsuki validation, uniqueness check, audit log, and `Restart(0)`), `!maplink` (`!bloodcat`, `!beatconnect`, `!chimu`, `!q` with MP → spectator → `/np` priority), `!recent` (`!rs`, `!last`, `!r`), `!top <mode> [user]` (`vn!std`, `vn!taiko`, `vn!catch`, `vn!mania`, `rx!std`, rejecting impossible combinations while keeping legacy `[user] [rx]`), `!stats [user] [rx]`, `!np`/`!pp`, `!with`/`!w` (`<acc/nmiss/combo/mods ...>` with optional-combo full-combo PP fix), `!request` (`!req`), and `!server`.
+- **Staff commands (fail-closed live DB authorization & audit logging):** `!requests` (`!reqs`), `!map <rank|approved|qualified|love|unrank> <map|set>` (single map or bulk beatmapset update, pending rank request resolution, and background PP recalc), `!sync`, `!rank`, `!user` (`!u`, never exposes email), `!restrict` / `!unrestrict` (Akatsuki shorthand reasons `aa`, `cc`, `3p`, `rx`, `tw`, `au` + session reset and web session revocation), `!alert`, `!alertuser` (`!alertu`), `!announce <msg|clear>`, `!recalc [all]` (reusing shared bulk recalc guard), `!addpriv` / `!rmpriv`, `!setrole`, `!stealth` (hides presence from non-staff), and `!debug`.
+- **Multiplayer `!mp` referee & scrimmage upgrades:** Added `ServerPacketId::MatchAbort` (`106`) and `PacketWriter::write_restart` (`86`), per-room referee list (`!mp addref`, `rmref`, `listref`), `!mp randpw`, `!mp invite` (`inv`), `!mp lock` / `unlock`, `!mp teams`, `!mp condition` (`cond`), best-of-N scrimmage tracking (`!mp scrim`/`autoref`, `endscrim`/`end`, `rematch`/`rm`), `!mp start` ready-check/force/cancel (skipping host slot), `!mp abort` (`a`), and Admin/Owner-only `!mp force` (`f`).
+- **Clan `!clan` commands:** `help` (`h`), `create` (`c`), `disband` (`delete`, `d` — owner + audited staff disband), `transfer` (`t`), `info` (`i` — hides restricted non-self members from non-staff), `join`, `leave`, and `list` (`l`).
+
+### Upgrade notes
+
+No new SQLite migration is required (`0001`–`0010` unchanged) and no dependencies were changed. `0.4.18` remains rollback-compatible with `v0.4.17` / `v0.4.16`.
+
+### Verification
+
+Source commits for `0.4.18` passed `scripts/check-version-consistency.sh v0.4.18`, `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, and `268` Rust workspace unit & E2E tests (`0` failed, `0` ignored), including the new `e2e_akatsuki_commands` suite (`7/7`) and restricted-staff fail-closed checks.
+
 ## 0.4.17
 
 ### PP calculation & bulk recalculation
