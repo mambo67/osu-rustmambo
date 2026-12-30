@@ -1,0 +1,21 @@
+:root {
+  color-scheme: dark;
+  --bg: #181521;
+  --bg-elevated: #211b2b;
+  --panel: #2b2233;
+  --panel-alt: #392c40;
+  --panel-hover: #50394d;
+  --border: #4b3749;
+  --border-strong: #715064;
+  --accent: #ffb68f;
+  --accent-hover: #ffd1ae;
+  --accent-rx: #95d8f6;
+  --text: #fff7ef;
+  --muted: #d3bac6;
+  --ok: #68e7bf;
+  --gold: #ffd084;
+  --warn: #ffb347;
+  --err: #ff5f6d;
+  --font-display: "Exo 2", "Plus Jakarta Sans", "Noto Sans Thai", "Leelawadee UI", "Sarabun", sans-serif;
+  --font-sans: "Plus Jakarta Sans", "Noto Sans Thai", "Leelawadee UI", "Sarabun", sans-serif;
+}
