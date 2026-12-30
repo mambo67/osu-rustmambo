@@ -57,6 +57,14 @@ pub struct BanchoSession {
     pub channels: HashSet<String>,
     /// Beatmap from the player's latest `/np` / `!np`, for `!with`.
     pub last_np_beatmap_id: Option<i64>,
+    /// Effective mode captured with the latest `/np` / `!np`.
+    pub last_np_mode: Option<u8>,
+    /// In-memory per-session blocked user IDs (`!block` / `!unblock`).
+    pub blocked_users: HashSet<i32>,
+    /// Owner stealth flag (`!stealth`): hides presence from non-staff players.
+    pub stealth: bool,
+    /// When true, `handle_packets` drains outgoing packets then disconnects this session.
+    pub disconnect_after_drain: bool,
     pub restricted: bool,
     pub queue: Vec<u8>,
     pub last_ping: DateTime<Utc>,
@@ -296,6 +304,8 @@ pub struct AppState {
     pub mp_workers: Arc<std::sync::atomic::AtomicUsize>,
     pub mp_workers_done: Arc<tokio::sync::Notify>,
     pub mp_persist_failed: Arc<std::sync::atomic::AtomicBool>,
+    pub started_at: Instant,
+    pub debug_mode: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl AppState {
@@ -396,6 +406,8 @@ impl AppState {
             mp_workers: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             mp_workers_done: Arc::new(tokio::sync::Notify::new()),
             mp_persist_failed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            started_at: Instant::now(),
+            debug_mode: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
 
@@ -656,6 +668,56 @@ impl AppState {
             .iter()
             .find(|s| s.username.eq_ignore_ascii_case(username))
             .map(|s| s.user_id)
+    }
+
+    /// Queues an optional notification + `Restart(0)` packet and disconnects the
+    /// session cleanly after its outgoing queue is drained.
+    pub fn schedule_reconnect(&self, user_id: i32, notification: Option<&str>) -> bool {
+        let Some(token) = self.user_tokens.get(&user_id).map(|t| t.value().clone()) else {
+            return false;
+        };
+        let Some(mut session) = self.sessions.get_mut(&token) else {
+            return false;
+        };
+        let mut w = PacketWriter::new();
+        if let Some(msg) = notification {
+            w.write_notification(msg);
+        }
+        w.write_restart(0);
+        session.enqueue(&w.finish());
+        session.disconnect_after_drain = true;
+        true
+    }
+
+    /// Toggles stealth mode for an owner session and updates non-staff visibility.
+    pub fn toggle_stealth(&self, token: &str, user_id: i32) -> Option<bool> {
+        let (enabled, presence, stats) = {
+            let mut session = self.sessions.get_mut(token)?;
+            session.stealth = !session.stealth;
+            (
+                session.stealth,
+                session.presence_data(),
+                session.stats_data(),
+            )
+        };
+        if enabled {
+            let mut w = PacketWriter::new();
+            w.write_user_logout(user_id);
+            let bytes = w.finish();
+            for mut peer in self.sessions.iter_mut() {
+                if peer.user_id != user_id
+                    && (peer.restricted || !osu_aio_core::is_admin_or_owner(peer.privileges as i64))
+                {
+                    let _ = peer.enqueue(&bytes);
+                }
+            }
+        } else {
+            let mut w = PacketWriter::new();
+            w.write_user_presence(&presence);
+            w.write_user_stats(&stats);
+            self.broadcast_except(Some(user_id), &w.finish());
+        }
+        Some(enabled)
     }
 
     fn enqueue_packet(&self, user_id: i32, build: impl FnOnce(&mut PacketWriter)) {

@@ -138,6 +138,7 @@ pub enum ServerPacketId {
     MatchSkip = 61,
     MatchPlayerSkipped = 81,
     MatchInvite = 88,
+    MatchAbort = 106,
 }
 
 /// Decoded Bancho client login body (`POST /` without `osu-token`).
@@ -792,6 +793,14 @@ impl PacketWriter {
         self.write_packet(ServerPacketId::MatchTransferHost, &[]);
     }
 
+    pub fn write_match_abort(&mut self) {
+        self.write_packet(ServerPacketId::MatchAbort, &[]);
+    }
+
+    pub fn write_restart(&mut self, retry_ms: i32) {
+        self.write_i32_packet(ServerPacketId::Restart, retry_ms);
+    }
+
     /// Invite as a PM from the inviter with an `osump://` join link.
     pub fn write_match_invite(&mut self, from: &str, from_id: i32, data: &MatchData) {
         let content = format!(
@@ -1119,5 +1128,18 @@ mod tests {
             reader.read_string(),
             Err(ProtocolError::StringTooLong)
         ));
+    }
+
+    #[test]
+    fn encodes_match_abort_and_restart_packets() {
+        let mut w = PacketWriter::new();
+        w.write_match_abort();
+        w.write_restart(0);
+        let bytes = w.finish();
+
+        // MatchAbort: id=106 (u16 LE), compression=0, len=0 (u32 LE)
+        assert_eq!(&bytes[0..7], &[106, 0, 0, 0, 0, 0, 0]);
+        // Restart(0): id=86 (u16 LE), compression=0, len=4 (u32 LE), payload=0 (i32 LE)
+        assert_eq!(&bytes[7..18], &[86, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0]);
     }
 }

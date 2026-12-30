@@ -199,7 +199,7 @@ fn calculate_with_mode_opt(
     beatmap_path: &Path,
     explicit_mode: Option<u8>,
     mods: u32,
-    combo: u32,
+    combo: Option<u32>,
     query: PpQuery,
 ) -> Result<PpSummary, CoreError> {
     let (bytes, rosu_map) = load_checked_rosu_map(beatmap_path)?;
@@ -225,10 +225,17 @@ fn calculate_with_mode_opt(
 
             let perf_attrs = match query {
                 PpQuery::Hits(hits) => {
+                    let effective_combo = combo.unwrap_or(max_combo);
                     let resolved_score = hits.legacy_total_score.map(|raw| match &diff_attrs {
                         RosuDifficultyAttributes::Osu(osu_diff) if (mods & SCORE_V2_MOD) == 0 => {
                             real_total_score(
-                                raw, mods, combo, hits.n300, hits.n100, hits.n50, osu_diff,
+                                raw,
+                                mods,
+                                effective_combo,
+                                hits.n300,
+                                hits.n100,
+                                hits.n50,
+                                osu_diff,
                             )
                         }
                         _ => raw,
@@ -236,26 +243,32 @@ fn calculate_with_mode_opt(
                     let mut perf = RosuPerformance::new(diff_attrs)
                         .lazer(false)
                         .mods(mods)
-                        .combo(combo)
                         .n300(hits.n300)
                         .n100(hits.n100)
                         .n50(hits.n50)
                         .n_geki(hits.n_geki)
                         .n_katu(hits.n_katu)
                         .misses(hits.misses);
+                    if let Some(c) = combo {
+                        perf = perf.combo(c);
+                    }
                     if let Some(total_score) = resolved_score {
                         perf =
                             perf.legacy_total_score(total_score.clamp(0, u32::MAX as i64) as u32);
                     }
                     perf.calculate()
                 }
-                PpQuery::Accuracy { accuracy, misses } => RosuPerformance::new(diff_attrs)
-                    .lazer(false)
-                    .mods(mods)
-                    .combo(combo)
-                    .accuracy(accuracy)
-                    .misses(misses)
-                    .calculate(),
+                PpQuery::Accuracy { accuracy, misses } => {
+                    let mut perf = RosuPerformance::new(diff_attrs)
+                        .lazer(false)
+                        .mods(mods)
+                        .accuracy(accuracy)
+                        .misses(misses);
+                    if let Some(c) = combo {
+                        perf = perf.combo(c);
+                    }
+                    perf.calculate()
+                }
             };
 
             Ok(PpSummary {
@@ -283,7 +296,10 @@ fn calculate_with_mode_opt(
                 });
             }
 
-            let calc = AkatsukiOsuPP::from_map(&ak_map).mods(mods).combo(combo);
+            let mut calc = AkatsukiOsuPP::from_map(&ak_map).mods(mods);
+            if let Some(c) = combo {
+                calc = calc.combo(c);
+            }
             let attrs = match query {
                 PpQuery::Hits(hits) => calc
                     .misses(hits.misses)
@@ -313,7 +329,7 @@ fn calculate_with_mode_opt(
         PpCalculatorKind::RelaxOrAutopilot => {
             let ak_map = akatsuki_pp::Beatmap::from_bytes(&bytes)
                 .map_err(|e| CoreError::Pp(e.to_string()))?;
-            let perf = ak_map
+            let mut perf = ak_map
                 .performance()
                 .try_mode(akatsuki_game_mode(effective_mode)?)
                 .map_err(|_| {
@@ -322,8 +338,10 @@ fn calculate_with_mode_opt(
                     ))
                 })?
                 .mods(mods)
-                .lazer(false)
-                .combo(combo);
+                .lazer(false);
+            if let Some(c) = combo {
+                perf = perf.combo(c);
+            }
 
             let perf = match query {
                 PpQuery::Hits(hits) => perf
@@ -537,7 +555,7 @@ pub fn calculate_pp_for_mode_with_hits(
         beatmap_path.as_ref(),
         Some(mode),
         mods,
-        combo,
+        Some(combo),
         PpQuery::Hits(hits),
     )
 }
@@ -548,6 +566,25 @@ pub fn calculate_pp_for_mode(
     mode: u8,
     mods: u32,
     combo: u32,
+    accuracy: f64,
+    misses: u32,
+) -> Result<PpSummary, CoreError> {
+    calculate_with_mode_opt(
+        beatmap_path.as_ref(),
+        Some(mode),
+        mods,
+        Some(combo),
+        PpQuery::Accuracy { accuracy, misses },
+    )
+}
+
+/// Calculates star rating and Akatsuki-parity PP for an explicit play mode using
+/// accuracy and misses, treating `combo: None` as full combo instead of 0.
+pub fn calculate_pp_for_mode_optional_combo(
+    beatmap_path: impl AsRef<Path>,
+    mode: u8,
+    mods: u32,
+    combo: Option<u32>,
     accuracy: f64,
     misses: u32,
 ) -> Result<PpSummary, CoreError> {
@@ -581,7 +618,7 @@ pub fn calculate_pp_from_file_with_hits(
         beatmap_path.as_ref(),
         None,
         mods,
-        combo,
+        Some(combo),
         PpQuery::Hits(hits),
     )
 }
@@ -599,7 +636,7 @@ pub fn calculate_pp_from_file(
         beatmap_path.as_ref(),
         None,
         mods,
-        combo,
+        Some(combo),
         PpQuery::Accuracy { accuracy, misses },
     )
 }
@@ -1140,5 +1177,30 @@ mod tests {
         assert!(matches!(err_v, Err(CoreError::Pp(ref m)) if m.contains("suspicious")));
         assert!(matches!(err_rx, Err(CoreError::Pp(ref m)) if m.contains("suspicious")));
         assert!(matches!(err_ap, Err(CoreError::Pp(ref m)) if m.contains("suspicious")));
+    }
+
+    #[test]
+    fn optional_combo_defaults_to_full_combo_for_all_calculators() {
+        let path = write_temp_osu("opt_combo", synthetic_osu_map());
+        let rx = MOD_RELAX as u32;
+        let ap = MOD_AUTOPILOT as u32;
+
+        for mods in [0u32, rx, ap] {
+            let fc = calculate_pp_for_mode_optional_combo(&path, 0, mods, None, 98.5, 0).unwrap();
+            let low =
+                calculate_pp_for_mode_optional_combo(&path, 0, mods, Some(1), 98.5, 0).unwrap();
+            assert!(
+                fc.pp.is_finite() && fc.pp > 0.0,
+                "mods={mods} fc.pp={}",
+                fc.pp
+            );
+            assert!(
+                fc.pp >= low.pp,
+                "optional combo=None must not compute 0-combo penalty (mods={mods} fc={} low={})",
+                fc.pp,
+                low.pp
+            );
+        }
+        let _ = std::fs::remove_file(&path);
     }
 }

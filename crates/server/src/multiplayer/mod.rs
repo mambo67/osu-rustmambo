@@ -107,6 +107,33 @@ pub struct RoundParticipant {
     pub frame: Option<ParsedScoreFrame>,
 }
 
+/// Recorded winner of a single scrimmage round.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScrimWinner {
+    Team(u8),
+    Player(i32, String),
+}
+
+/// In-memory best-of-N scrimmage tracker attached to a live multiplayer room.
+#[derive(Debug, Clone, Default)]
+pub struct ScrimState {
+    pub active: bool,
+    pub winning_pts: u32,
+    pub use_pp_scoring: bool,
+    /// Team points indexed by osu!stable team id (`1` = Blue, `2` = Red).
+    pub team_points: [u32; 3],
+    pub player_points: std::collections::HashMap<i32, u32>,
+    pub winners: Vec<Option<ScrimWinner>>,
+}
+
+impl ScrimState {
+    pub fn reset_scores(&mut self) {
+        self.team_points = [0; 3];
+        self.player_points.clear();
+        self.winners.clear();
+    }
+}
+
 /// One live multiplayer room plus per-slot gameplay flags.
 #[derive(Debug, Clone)]
 pub struct MultiplayerMatch {
@@ -124,6 +151,10 @@ pub struct MultiplayerMatch {
     pub persisted_round: u64,
     /// Unique per room lifetime; distinguishes reused match ids.
     pub generation: u64,
+    /// Extra room referees granted `!mp` permissions alongside the host and admins.
+    pub referees: std::collections::HashSet<i32>,
+    /// Optional scrimmage score state (`!mp scrim`).
+    pub scrim: Option<ScrimState>,
 }
 
 impl MultiplayerMatch {
@@ -141,7 +172,13 @@ impl MultiplayerMatch {
             round_id: 0,
             persisted_round: 0,
             generation: 0,
+            referees: std::collections::HashSet::new(),
+            scrim: None,
         }
+    }
+
+    pub fn is_referee(&self, user_id: i32, is_admin: bool) -> bool {
+        self.data.host_id == user_id || self.referees.contains(&user_id) || is_admin
     }
 
     pub fn members(&self) -> Vec<i32> {

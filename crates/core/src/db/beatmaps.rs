@@ -158,6 +158,87 @@ impl Database {
         self.get_beatmap_by_md5(md5).await
     }
 
+    /// Updates status for every cached difficulty in a beatmapset atomically,
+    /// refreshing affected players and writing one audit log row.
+    pub async fn update_beatmapset_status_with_audit(
+        &self,
+        set_id: i64,
+        status: i64,
+        actor_id: Option<i64>,
+    ) -> Result<Vec<BeatmapRecord>, CoreError> {
+        if set_id <= 0 {
+            return Ok(Vec::new());
+        }
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let rows: Vec<(String, i64)> =
+            sqlx::query_as("SELECT md5, status FROM beatmaps WHERE set_id = ?1")
+                .bind(set_id)
+                .fetch_all(&mut *tx)
+                .await?;
+        if rows.is_empty() {
+            return Ok(Vec::new());
+        }
+        sqlx::query("UPDATE beatmaps SET status = ?2 WHERE set_id = ?1")
+            .bind(set_id)
+            .bind(status)
+            .execute(&mut *tx)
+            .await?;
+        for (md5, prev) in &rows {
+            if *prev != status {
+                Self::refresh_map_players(&mut tx, md5).await?;
+            }
+        }
+        if let Some(actor_id) = actor_id {
+            Self::insert_audit_log_on_conn(
+                &mut tx,
+                actor_id,
+                "update_beatmapset_status",
+                "beatmapset",
+                &set_id.to_string(),
+                &format!("count={} status -> {status}", rows.len()),
+            )
+            .await?;
+        }
+        let updated = sqlx::query_as::<_, BeatmapRecord>(
+            "SELECT * FROM beatmaps WHERE set_id = ?1 ORDER BY mode ASC, stars ASC, version COLLATE NOCASE ASC",
+        )
+        .bind(set_id)
+        .fetch_all(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(updated)
+    }
+
+    /// Marks pending rank requests for the given beatmap MD5 hashes as approved or rejected.
+    pub async fn resolve_pending_rank_requests_for_md5s(
+        &self,
+        md5s: &[String],
+        actor_id: i64,
+        approved: bool,
+    ) -> Result<u64, CoreError> {
+        if md5s.is_empty() {
+            return Ok(0);
+        }
+        let next_status = if approved { "approved" } else { "rejected" };
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut total = 0u64;
+        for md5 in md5s {
+            let res = sqlx::query(
+                "UPDATE beatmap_rank_requests
+                 SET status = ?2, reviewed_by = ?3, reviewed_at = datetime('now')
+                 WHERE beatmap_md5 = ?1 AND status = 'pending'",
+            )
+            .bind(md5)
+            .bind(next_status)
+            .bind(actor_id)
+            .execute(&mut *tx)
+            .await?;
+            total += res.rows_affected();
+        }
+        tx.commit().await?;
+        Ok(total)
+    }
+
     pub async fn has_pending_rank_request(&self, md5: &str) -> Result<bool, CoreError> {
         Ok(sqlx::query_scalar::<_, i64>(
             "SELECT COUNT(*) FROM beatmap_rank_requests WHERE beatmap_md5=?1 AND status='pending'",
