@@ -219,3 +219,74 @@ async fn spectate_enforces_max_spectators_per_host() {
     state.sessions.insert("tok-extra".into(), s);
     assert!(!state.start_spectating(extra, 2));
 }
+
+#[tokio::test]
+async fn auth_cache_hits_invalidates_on_password_change_and_sweeps_expired() {
+    let state = test_state("authcache").await;
+    let user = state
+        .db
+        .create_user("CacheUser", "c@example.com", "old-password", "TH", false)
+        .await
+        .unwrap();
+    let old = osu_aio_core::auth::plaintext_to_osu_md5("old-password");
+    let wrong = osu_aio_core::auth::plaintext_to_osu_md5("wrong-password");
+
+    // BanchoBot (id == 1) must never authenticate or populate auth_cache.
+    assert!(state
+        .authenticate_bancho("1.1.1.1", "BanchoBot", &old)
+        .await
+        .is_err());
+    assert!(!state.auth_cache.contains_key(&1));
+
+    // Valid logins populate and reuse the cache.
+    for _ in 0..2 {
+        assert!(state
+            .authenticate_bancho("1.1.1.2", "CacheUser", &old)
+            .await
+            .is_ok());
+    }
+    assert!(state.auth_cache.contains_key(&user.id));
+
+    // Wrong password still fails and records a failed-auth attempt.
+    let failed_before = state
+        .auth_failed_total
+        .load(std::sync::atomic::Ordering::Relaxed);
+    assert!(state
+        .authenticate_bancho("1.1.1.2", "CacheUser", &wrong)
+        .await
+        .is_err());
+    assert!(
+        state
+            .auth_failed_total
+            .load(std::sync::atomic::Ordering::Relaxed)
+            > failed_before
+    );
+
+    // Changing password_hash in DB immediately invalidates old MD5 even while cached.
+    let new_hash = osu_aio_core::auth::hash_plaintext_password("new-password").unwrap();
+    state
+        .db
+        .update_user_password_hash(user.id, &new_hash)
+        .await
+        .unwrap();
+    assert!(state
+        .authenticate_bancho("1.1.1.2", "CacheUser", &old)
+        .await
+        .is_err());
+
+    // Explicit invalidation removes the cache entry.
+    state.invalidate_auth_cache(user.id);
+    assert!(!state.auth_cache.contains_key(&user.id));
+
+    // sweep_expired_state removes expired cache entries.
+    state.auth_cache.insert(
+        user.id,
+        CachedBanchoAuth {
+            password_hash: new_hash,
+            md5_sha256: "expired".to_string(),
+            cached_at: Instant::now() - (BANCHO_AUTH_CACHE_TTL + Duration::from_secs(1)),
+        },
+    );
+    state.sweep_expired_state();
+    assert!(!state.auth_cache.contains_key(&user.id));
+}
