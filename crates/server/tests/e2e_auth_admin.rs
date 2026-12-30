@@ -2136,3 +2136,363 @@ async fn export_dedupes_rx_scores_and_includes_rank_requests() {
     assert_eq!(rank_requests[0]["note"], "please rank this");
     assert_eq!(rank_requests[0]["status"], "pending");
 }
+
+#[tokio::test]
+async fn admin_bulk_recalculate_all_pp_updates_vanilla_and_akatsuki_rx() {
+    use osu_aio_core::{
+        calculate_pp_for_mode_with_hits, privileges_for_role, PpHitResults, MOD_AUTOPILOT,
+        MOD_RELAX,
+    };
+
+    let env = spawn_test_server("bulk_pp_recalc").await;
+    let client = reqwest::Client::new();
+
+    let map_a_id = 995100;
+    let map_a_md5 = seed_fixture_beatmap(&env, map_a_id, 895100).await;
+    let map_a_path = env
+        .base_dir
+        .join("data/beatmaps")
+        .join(format!("{map_a_id}.osu"));
+
+    let map_b_id = 995101;
+    let map_b_md5 = seed_fixture_beatmap(&env, map_b_id, 895101).await;
+    let map_b_path = env
+        .base_dir
+        .join("data/beatmaps")
+        .join(format!("{map_b_id}.osu"));
+    std::fs::remove_file(&map_b_path).unwrap();
+
+    let owner = env
+        .db
+        .create_user(
+            "BulkOwner",
+            "bulkowner@example.com",
+            "password123",
+            "TH",
+            false,
+        )
+        .await
+        .unwrap();
+    env.db
+        .update_user_privileges(owner.id, PRIV_FULL_OWNER)
+        .await
+        .unwrap();
+    let admin = env
+        .db
+        .create_user(
+            "BulkAdmin",
+            "bulkadmin@example.com",
+            "password123",
+            "TH",
+            false,
+        )
+        .await
+        .unwrap();
+    env.db
+        .update_user_privileges(admin.id, privileges_for_role("admin").unwrap())
+        .await
+        .unwrap();
+    let player = env
+        .db
+        .create_user(
+            "BulkPlayer",
+            "bulkplayer@example.com",
+            "password123",
+            "TH",
+            false,
+        )
+        .await
+        .unwrap();
+
+    let login = |username: &'static str| {
+        let client = client.clone();
+        let base = env.base_url.clone();
+        async move {
+            let body: Value = client
+                .post(format!("{base}/api/auth/login"))
+                .json(&serde_json::json!({"username": username, "password": "password123"}))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            body["token"].as_str().unwrap().to_string()
+        }
+    };
+    let owner_tok = login("BulkOwner").await;
+    let admin_tok = login("BulkAdmin").await;
+    let player_tok = login("BulkPlayer").await;
+
+    // Map A: 1 Vanilla score (stale PP), 2 Standard RX scores (stale PP, testing PB reselection),
+    // and 1 unranked Autopilot score (must remain 0.0 and excluded from recalc).
+    let vanilla = env
+        .db
+        .save_score_and_update_stats(&NewScoreInput {
+            user_id: player.id,
+            beatmap_md5: map_a_md5.clone(),
+            mode: 0,
+            score: 50_000,
+            max_combo: 10,
+            count_300: 10,
+            count_100: 0,
+            count_50: 0,
+            count_miss: 0,
+            count_katu: 0,
+            count_geki: 0,
+            perfect: true,
+            mods: 0,
+            grade: "X".to_string(),
+            accuracy: 100.0,
+            pp: 1.0,
+            passed: true,
+            beatmap_ranked: true,
+            verification_status: "simulated_verified".to_string(),
+            replay_hash: None,
+        })
+        .await
+        .unwrap();
+    let rx_choke = env
+        .db
+        .save_score_and_update_stats(&NewScoreInput {
+            user_id: player.id,
+            beatmap_md5: map_a_md5.clone(),
+            mode: 0,
+            score: 30_000,
+            max_combo: 6,
+            count_300: 8,
+            count_100: 1,
+            count_50: 0,
+            count_miss: 1,
+            count_katu: 0,
+            count_geki: 0,
+            perfect: false,
+            mods: MOD_RELAX,
+            grade: "A".to_string(),
+            accuracy: 83.33,
+            pp: 2.0,
+            passed: true,
+            beatmap_ranked: true,
+            verification_status: "cursor_simulated".to_string(),
+            replay_hash: None,
+        })
+        .await
+        .unwrap();
+    let rx_ss = env
+        .db
+        .save_score_and_update_stats(&NewScoreInput {
+            user_id: player.id,
+            beatmap_md5: map_a_md5.clone(),
+            mode: 0,
+            score: 60_000,
+            max_combo: 10,
+            count_300: 10,
+            count_100: 0,
+            count_50: 0,
+            count_miss: 0,
+            count_katu: 0,
+            count_geki: 0,
+            perfect: true,
+            mods: MOD_RELAX,
+            grade: "X".to_string(),
+            accuracy: 100.0,
+            pp: 1.0,
+            passed: true,
+            beatmap_ranked: true,
+            verification_status: "cursor_simulated".to_string(),
+            replay_hash: None,
+        })
+        .await
+        .unwrap();
+    let autopilot = env
+        .db
+        .save_score_and_update_stats(&NewScoreInput {
+            user_id: player.id,
+            beatmap_md5: map_a_md5.clone(),
+            mode: 0,
+            score: 55_000,
+            max_combo: 10,
+            count_300: 10,
+            count_100: 0,
+            count_50: 0,
+            count_miss: 0,
+            count_katu: 0,
+            count_geki: 0,
+            perfect: true,
+            mods: MOD_AUTOPILOT,
+            grade: "X".to_string(),
+            accuracy: 100.0,
+            pp: 0.0,
+            passed: true,
+            beatmap_ranked: false,
+            verification_status: "simulated_verified".to_string(),
+            replay_hash: None,
+        })
+        .await
+        .unwrap();
+    // Map B: missing .osu file on disk -> skipped gracefully.
+    let map_b_score = env
+        .db
+        .save_score_and_update_stats(&NewScoreInput {
+            user_id: player.id,
+            beatmap_md5: map_b_md5.clone(),
+            mode: 0,
+            score: 50_000,
+            max_combo: 10,
+            count_300: 10,
+            count_100: 0,
+            count_50: 0,
+            count_miss: 0,
+            count_katu: 0,
+            count_geki: 0,
+            perfect: true,
+            mods: 0,
+            grade: "X".to_string(),
+            accuracy: 100.0,
+            pp: 5.0,
+            passed: true,
+            beatmap_ranked: true,
+            verification_status: "simulated_verified".to_string(),
+            replay_hash: None,
+        })
+        .await
+        .unwrap();
+
+    // Auth checks: anon -> 401, player -> 403, admin -> 403.
+    let url = format!("{}/api/admin/recalculate-all-pp", env.base_url);
+    assert_eq!(client.post(&url).send().await.unwrap().status(), 401);
+    assert_eq!(
+        client
+            .post(&url)
+            .bearer_auth(&player_tok)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+    assert_eq!(
+        client
+            .post(&url)
+            .bearer_auth(&admin_tok)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+
+    // Owner triggers bulk PP recalc (fetch_missing=false default).
+    let res = client
+        .post(&url)
+        .bearer_auth(&owner_tok)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200);
+    let body: Value = res.json().await.unwrap();
+    assert_eq!(body["maps_scanned"], 2);
+    assert_eq!(body["maps_updated"], 1);
+    assert_eq!(body["scores_updated"], 3);
+    assert_eq!(body["maps_skipped_missing_file"], 1);
+    assert_eq!(body["maps_failed"], 0);
+
+    let expected_vanilla = calculate_pp_for_mode_with_hits(
+        &map_a_path,
+        0,
+        0,
+        10,
+        PpHitResults {
+            n300: 10,
+            legacy_total_score: Some(50_000),
+            ..Default::default()
+        },
+    )
+    .unwrap()
+    .pp;
+    let expected_rx_ss = calculate_pp_for_mode_with_hits(
+        &map_a_path,
+        0,
+        MOD_RELAX as u32,
+        10,
+        PpHitResults {
+            n300: 10,
+            legacy_total_score: Some(60_000),
+            ..Default::default()
+        },
+    )
+    .unwrap()
+    .pp;
+    let expected_rx_choke = calculate_pp_for_mode_with_hits(
+        &map_a_path,
+        0,
+        MOD_RELAX as u32,
+        6,
+        PpHitResults {
+            n300: 8,
+            n100: 1,
+            misses: 1,
+            legacy_total_score: Some(30_000),
+            ..Default::default()
+        },
+    )
+    .unwrap()
+    .pp;
+
+    let read_pp = |score_id: i64| {
+        let db = env.db.clone();
+        async move { db.get_score_detail(score_id).await.unwrap().unwrap().pp }
+    };
+    assert!((read_pp(vanilla.score_id).await - expected_vanilla).abs() < 1e-6);
+    assert!((read_pp(rx_ss.score_id).await - expected_rx_ss).abs() < 1e-6);
+    assert!((read_pp(rx_choke.score_id).await - expected_rx_choke).abs() < 1e-6);
+    assert_eq!(read_pp(autopilot.score_id).await, 0.0);
+    assert_eq!(read_pp(map_b_score.score_id).await, 5.0);
+
+    // Ensure RX PB switched to the higher-PP SS play and stats refreshed.
+    let rx_detail = env
+        .db
+        .get_score_detail(rx_ss.score_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(rx_detail.status, 2);
+    let vanilla_stats = env.db.get_user_stats(player.id, 0).await.unwrap().unwrap();
+    let rx_stats = env.db.get_user_stats_rx(player.id).await.unwrap().unwrap();
+    assert!(vanilla_stats.pp > 0.0);
+    assert!(rx_stats.pp > 0.0);
+
+    // Audit row recorded.
+    let audit: Value = client
+        .get(format!("{}/api/admin/audit?limit=20", env.base_url))
+        .bearer_auth(&owner_tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        audit
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["action"] == "recalculate_all_pp"),
+        "missing recalculate_all_pp audit row: {audit}"
+    );
+
+    // Offline CLI helper yields matching idempotent summary.
+    let offline = osu_aio_server::recalculate_all_ranked_pp_offline(
+        &env.db,
+        env.base_dir.join("data").to_str().unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(offline.maps_scanned, 2);
+    assert_eq!(offline.maps_updated, 1);
+    assert_eq!(offline.scores_updated, 3);
+    assert_eq!(offline.maps_skipped_missing_file, 1);
+    assert_eq!(offline.maps_failed, 0);
+    assert!((read_pp(vanilla.score_id).await - expected_vanilla).abs() < 1e-6);
+    assert!((read_pp(rx_ss.score_id).await - expected_rx_ss).abs() < 1e-6);
+}

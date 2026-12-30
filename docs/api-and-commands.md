@@ -116,6 +116,7 @@ Send the web session token as `Authorization: Bearer <token>`.
 | `POST /api/beatmaps/{md5}/rank-request` | User | Request Ranked (`2`) or Loved (`5`) status for a cached beatmap (`note` ≤ 140 chars; rate-limited 5/min/user; `409` if already pending) |
 | `POST /api/beatmaps/sync?md5=` | Admin/Owner | Re-sync one beatmap (with `md5`) or all cached beatmaps from the Bancho mirrors |
 | `POST /api/admin/scores/reverify` | Admin/Owner | Re-simulate legacy passed `structural_only` native Taiko/Catch/Mania scores against locally cached `.osu` and stored `.osr` files, promoting passing scores to `simulated_verified`, recomputing Ranked/Approved PP, refreshing PBs/stats, and recording an audit row. Optional JSON `{mode: 1|2|3, limit: 1..=2000}`; returns `409` while another run is active |
+| `POST /api/admin/recalculate-all-pp` | Owner | Recompute PP across all Ranked/Approved beatmaps with eligible scores using the Akatsuki-parity calculators (Vanilla `rosu-pp` v4 classic stable with `legacy_total_score` + mode conversion, Standard Relax `akatsuki-pp` `osu_2019`, other Relax/Autopilot `akatsuki-pp`). Optional JSON `{fetch_missing: false\|true}`; updates each beatmap atomically without holding DB write locks during CPU calculation, records an audit row, and returns `409` while another bulk run is active. Also available offline via `--recalc-all-pp` |
 | `GET /api/admin/rank-requests` | Admin/Owner | List beatmap rank requests (`status=pending` or `all`, `limit` 1..=100) |
 | `POST /api/admin/rank-requests/{id}/resolve` | Admin/Owner | Approve (updates map status, records audit log, triggers PP recalc for Ranked/Approved) or reject a rank request |
 | `GET /api/admin/flags` | Admin/Owner | List flag-only anti-cheat heuristic flags (`status=pending` or `all`, `limit` 1..=100) for manual review |
@@ -130,6 +131,16 @@ Send the web session token as `Authorization: Bearer <token>`.
 | `GET /api/admin/invites` | Admin/Owner | List invite codes and their usage/revocation status |
 | `DELETE /api/admin/invites/{code}` | Admin/Owner | Revoke an invite code (audited) |
 | `PATCH /api/admin/beatmaps/{md5}/status` | Admin/Owner | Override a cached beatmap's ranked status |
+
+### PP calculation (Akatsuki parity)
+
+PP calculation follows Akatsuki's live calculator split while running `rosu-pp` `check_suspicion()` before every calculation:
+
+- **Vanilla (all modes, no Relax/Autopilot):** `rosu-pp` v4 classic osu!stable (`.lazer(false)`) with beatmap mode conversion (`convert_ref`, including Mania key mods) and osu!stable `legacy_total_score` slider-break estimation (unwrapping 32-bit wrapped totals for long plays).
+- **osu!standard Relax (`mode == 0` with `RX`):** `akatsuki-pp` `osu_2019::OsuPP` formula.
+- **Other Relax / Autopilot (`mode != 0` with `RX`, or `AP`):** `akatsuki-pp` classic osu!stable performance calculator (`.lazer(false)`).
+
+Non-finite outputs are clamped to `0.0`. Unranked mods (Autopilot, Autoplay, Cinema, Target, ScoreV2, and non-standard Relax) remain excluded from PP recalculation and leaderboards.
 
 ### Mirror negative cache
 

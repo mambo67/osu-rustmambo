@@ -468,6 +468,7 @@ async fn b5_01_to_25_restricted_staff_denied_everywhere_http_and_bancho() {
             "/api/admin/scores/reverify".to_string(),
             Some(serde_json::json!({"limit": 1})),
         ),
+        ("POST", "/api/admin/recalculate-all-pp".to_string(), None),
         ("GET", "/metrics".to_string(), None),
     ] {
         let req = match method {
