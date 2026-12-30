@@ -28,24 +28,18 @@ import recovery_schema as schema
 import snapshot
 
 HERE = Path(__file__).resolve().parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+import test_identity as identity
 rx = SimpleNamespace(**runpy.run_path(str(HERE / "test-rx-rollback.py")))
 gate = SimpleNamespace(**runpy.run_path(str(HERE / "rollback-preflight.py")))
 CRASH_SCRIPT = HERE / "test-round-a11-crash.py"
 
-# Test-only inventory from the archived A.1.2 matrix, instrumented build and A.3 backport.
+# Immutable read-only defaults derived from the shared test_identity registry.
 # A dirty build shares its commit with baseline. Never infer trust from --version.
-PINS = {
-    "baseline-v0414": "7d920f637ef04730e9c33ed31ef71290837a5df36c22394b53644af38207760a",
-    "candidate": "2d795719ddc2d625ebd885c75081c399e2fb6099757c29273e64f7ca9ce28eb6",
-    "v0413": "fc991a1ed8e56f4e73ee92a4fcbe47c19012ba6314373a08423054c9e89e9fc2",
-    "modern-compat": "746a9c4499ffa15b5c4f90a96024f99f58c0e7e6e0c4bf9ce5d1b5d90ee026e4",
-    "gh-v0414": "758764416727dd6c5fca4b714f3339d2580202f8664b1ee9cf100e3449b659ec",
-    "instrumented": "60c227e2d6c6e92b1dd20ff8cbd5f5d442f29edc2af549a52ca59c7174fa29b1",
-}
-V14 = ("0.4.14", "999bb4273670e97168f9fd924d65a6edd97f05b6")
-VERSIONS = dict.fromkeys(PINS, V14)
-VERSIONS["modern-compat"] = ("0.4.5", rx.MODERN + "-compat")
-VERSIONS["v0413"] = ("0.4.13", "8b5b5b44634836565902c6146f0619012b340619")
+DEFAULT_INVENTORY = identity.get_inventory("historical-a3")
+PINS = dict(DEFAULT_INVENTORY.pins())
+VERSIONS = {role: (spec.version, spec.commit) for role, spec in DEFAULT_INVENTORY.artifacts.items()}
 BASE = "baseline-v0414"
 CAND = "candidate"
 COMPAT = "modern-compat"
@@ -71,91 +65,62 @@ IMMUTABLE_ROLES = ("baseline-v0414", "v0413", "modern-compat", "gh-v0414")
 OVERRIDABLE_ROLES = ("candidate", "instrumented")
 # Reviewed sandbox-only modern-compat digests (NONE approved for Production TARGETS).
 REVIEWED_MODERN_COMPAT = {
-    "a3": PINS[COMPAT],
-    "b1": "018f52447d8550373a43440f91d12d5796337feb13c6bb8f669e095037d74047",
+    rev: spec.sha256 for rev, spec in identity.MODERN_REVISIONS.items()
 }
-RETIRED_MODERN_COMPAT = frozenset({
-    "7393d5f7e759f3b4248fde2da37014611a3072b0a1fac7857d52686e49ca3d6e",
-    "346655fb3bfcc59cf96bfe5cf82d920bcfdee6d827c5a081a4ba2e75df886be5",
-})
+RETIRED_MODERN_COMPAT = identity.RETIRED_MODERN_DIGESTS
 
 
 def is_hex64(value):
-    return isinstance(value, str) and len(value) == 64 and all(c in "0123456789abcdef" for c in value)
+    return identity._is_hex64(value)
 
 
 def load_pins(path):
-    """Load an optional test-only pins JSON without ever altering historical PINS.
-
-    Supports either:
-      1. Legacy 6-key dict (only candidate/instrumented overridable; all 4 historical
-         roles including A.3 modern-compat remain verbatim).
-      2. Versioned B.1 sandbox dict:
-         {"schema_version": "b1-sandbox-v1", "modern_compat_revision": "b1", "pins": {6 keys}}
-         requiring modern-compat to match the reviewed B.1 sandbox digest verbatim.
-    """
-    if path.is_symlink() or not path.is_file():
-        raise Failure("INVALID PINS FILE")
+    """Strict wrapper returning {role: sha256} for a whole-set reviewed inventory."""
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        raise Failure(f"INVALID PINS JSON: {exc}") from exc
-    if not isinstance(raw, dict):
-        raise Failure("PINS JSON must be an object")
-
-    expected_modern = PINS[COMPAT]
-    if "schema_version" in raw:
-        if set(raw.keys()) != {"schema_version", "modern_compat_revision", "pins"}:
-            raise Failure("versioned PINS JSON has unexpected keys")
-        if raw.get("schema_version") != "b1-sandbox-v1":
-            raise Failure("unsupported PINS schema_version")
-        rev = raw.get("modern_compat_revision")
-        if rev != "b1":
-            raise Failure("unsupported modern_compat_revision")
-        expected_modern = REVIEWED_MODERN_COMPAT[rev]
-        data = raw.get("pins")
-    else:
-        data = raw
-
-    if not isinstance(data, dict) or set(data.keys()) != set(PINS.keys()):
-        raise Failure("PINS JSON must contain exact 6 role keys")
-    for role, digest in data.items():
-        if not is_hex64(digest):
-            raise Failure(f"invalid sha256 hex for role {role}")
-    if data[COMPAT] in RETIRED_MODERN_COMPAT:
-        raise Failure("retired modern-compat digest rejected")
-    if len(set(data.values())) != len(data):
-        raise Failure("duplicate role digest in pins JSON")
-    for role in IMMUTABLE_ROLES:
-        expected = expected_modern if role == COMPAT else PINS[role]
-        if data[role] != expected:
-            raise Failure(f"immutable role {role} does not match reviewed digest")
-    return dict(data)
+        inv = identity.load_inventory_file(path)
+    except identity.IdentityError as exc:
+        raise Failure(str(exc)) from exc
+    return inv.pins()
 
 
 def check_identity(path, expected_sha, role, other_sha=None, pins=None):
     active_pins = PINS if pins is None else pins
-    if (not expected_sha or active_pins.get(role) != expected_sha or expected_sha == other_sha
-            or path.is_symlink() or not path.is_file() or not os.access(path, os.X_OK)
-            or sha(path) != expected_sha):
+    if not expected_sha or active_pins.get(role) != expected_sha or role not in identity.EXPECTED_ROLES:
+        return "IDENTITY FAIL"
+    version, commit = VERSIONS.get(role, ("0.4.14", identity.V14_COMMIT))
+    spec = identity.ArtifactSpec(role=role, sha256=expected_sha, version=version, commit=commit)
+    try:
+        identity.verify_binary_pre_exec(path, spec, other_sha=other_sha)
+    except identity.IdentityError:
         return "IDENTITY FAIL"
     return "IDENTITY PASS"
 
 
-def stage(path, role, root, pins=None):
-    active_pins = PINS if pins is None else pins
-    require(check_identity(path, active_pins[role], role, pins=active_pins) == "IDENTITY PASS", "IDENTITY FAIL")
+def stage(path, role, root, pins=None, inventory=None):
+    resolved_inv = inventory
+    if resolved_inv is None:
+        active_pins = PINS if pins is None else pins
+        try:
+            resolved_inv = identity.resolve_inventory_by_pins(active_pins)
+        except identity.IdentityError as exc:
+            raise Failure(str(exc)) from exc
+    spec = resolved_inv.artifacts.get(role)
+    if spec is None:
+        raise Failure(f"IDENTITY FAIL: unknown role {role!r}")
+    inv_label = resolved_inv.name
+    try:
+        identity.stage_artifact(
+            path,
+            spec,
+            root,
+            lambda cmd, tmp: rx.command(cmd, tmp),
+            inventory=resolved_inv,
+        )
+    except identity.IdentityError as exc:
+        raise Failure(str(exc)) from exc
     dest = root / role
-    with path.open("rb") as source, dest.open("xb") as out:
-        shutil.copyfileobj(source, out)
-    dest.chmod(0o500)
-    require(check_identity(dest, active_pins[role], role, pins=active_pins) == "IDENTITY PASS", "IDENTITY FAIL")
-    version, commit = VERSIONS[role]
-    with tempfile.TemporaryDirectory(dir=root) as tmp:
-        output = rx.command([dest, "--version"], tmp)
-    require(output == f"osu!RustMambo {version} ({commit})", "version or commit mismatch")
-    print(f"artifact={role} sha256={sha(dest)} version={version} commit={commit}")
-    return rx.Build(role, dest, commit)
+    print(f"artifact={role} sha256={sha(dest)} version={spec.version} commit={spec.commit} inventory={inv_label}")
+    return rx.Build(role, dest, spec.commit)
 
 
 def check_ledger(path, level=schema.CURRENT):
@@ -593,7 +558,8 @@ def route(label, roles, builds, payload, pins=None):
                     (rep / f"{sid}.osr").unlink()
                 (rep / ".staging/shared.staged").write_bytes(payload)
                 (rep / ".staging/1.pending").write_text("shared.staged")
-            print(f"{label} step={step} role={role} sha={active_pins[role]} schema=OK data=OK sessions=OK "
+            print(f"{label} step={step} role={role} sha={active_pins[role]} "
+                  f"ledger=0001-{schema.CURRENT:04} integrity=ok fk=0 schema=OK data=OK sessions=OK "
                   f"privacy={'FAIL' if stage_leaks else 'PASS'} exposed={stage_leaks}", flush=True)
         with running(builds[roles[-1]], root, pins=active_pins) as server:
             for user in accounts:
@@ -730,19 +696,20 @@ def controls():
                 digest = sha(path)
                 for role in (CAND, "unknown"):
                     require(check_identity(path, digest, role) == "IDENTITY FAIL", "fake artifact passed")
-        # Negative controls for --pins-json loader
+        # Negative controls for --pins-json loader (strict whole-set reviewed inventories only)
         pins_file = root / "pins.json"
         valid = dict(PINS)
-        valid[CAND] = "1" * 64
-        valid["instrumented"] = "2" * 64
         pins_file.write_text(json.dumps(valid))
-        require(load_pins(pins_file) == valid, "valid pins-json rejected")
+        require(load_pins(pins_file) == valid, "valid historical-a3 pins-json rejected")
         for bad_name, bad_obj in (
             ("missing_key", {k: v for k, v in valid.items() if k != CAND}),
             ("extra_key", dict(valid, extra="3" * 64)),
             ("bad_hex", dict(valid, candidate="Z" * 64)),
             ("dup_digest", dict(valid, instrumented=valid[CAND])),
             ("alter_hist", dict(valid, v0413="4" * 64)),
+            ("arb_cand", dict(valid, candidate="1" * 64)),
+            ("arb_inst", dict(valid, instrumented="2" * 64)),
+            ("mixed_round_c", dict(valid, candidate=identity.get_inventory("round-c").artifacts[CAND].sha256)),
         ):
             pins_file.write_text(json.dumps(bad_obj))
             try:
@@ -755,7 +722,7 @@ def controls():
         b1_valid = {
             "schema_version": "b1-sandbox-v1",
             "modern_compat_revision": "b1",
-            "pins": dict(valid, **{COMPAT: REVIEWED_MODERN_COMPAT["b1"]}),
+            "pins": identity.get_inventory("round-b1").pins(),
         }
         pins_file.write_text(json.dumps(b1_valid))
         require(load_pins(pins_file) == b1_valid["pins"], "valid b1-sandbox-v1 rejected")
@@ -765,6 +732,11 @@ def controls():
             ("extra_top_key", dict(b1_valid, extra=1)),
             ("old_a3_as_b1", dict(b1_valid, pins=dict(b1_valid["pins"], **{COMPAT: PINS[COMPAT]}))),
             ("arb_modern_b1", dict(b1_valid, pins=dict(b1_valid["pins"], **{COMPAT: "5" * 64}))),
+            ("arb_cand_b1", dict(b1_valid, pins=dict(b1_valid["pins"], **{CAND: "1" * 64}))),
+            ("mixed_c_plus_b1_inst", dict(b1_valid, pins=dict(
+                identity.get_inventory("round-c").pins(),
+                instrumented=identity.get_inventory("round-b1").artifacts["instrumented"].sha256,
+            ))),
             ("retired_modern", dict(b1_valid, pins=dict(b1_valid["pins"], **{COMPAT: next(iter(RETIRED_MODERN_COMPAT))}))),
         ):
             pins_file.write_text(json.dumps(bad_doc))
@@ -788,8 +760,16 @@ ROUTES = {
 CASES = [f"M{i:02}" for i in range(1, 19)]
 
 
-def run_matrix(directory, fixtures, cases, pins=None):
-    active_pins = PINS if pins is None else pins
+def run_matrix(directory, fixtures, cases, pins=None, inventory=None):
+    if inventory is not None:
+        active_inv = inventory
+        active_pins = inventory.pins()
+    elif pins is not None:
+        active_inv = None
+        active_pins = pins
+    else:
+        active_inv = DEFAULT_INVENTORY
+        active_pins = active_inv.pins()
     require(fixtures.is_file(), "missing synthetic fixture export")
     if "M15" in cases:
         if not CRASH_SCRIPT.is_file():
@@ -802,8 +782,17 @@ def run_matrix(directory, fixtures, cases, pins=None):
     payload = base64.b64decode(shared["0"]["raw"], validate=True)
     require(payload and payload == base64.b64decode(shared["128"]["raw"], validate=True),
             "invalid shared fixture")
+    if active_inv is not None:
+        print(
+            f"inventory={active_inv.name} schema={active_inv.schema_version} "
+            f"modern_compat_revision={active_inv.modern_revision}",
+            flush=True,
+        )
     with sandbox() as root:
-        builds = {name: stage(directory / name, name, root, pins=active_pins) for name in active_pins}
+        builds = {
+            name: stage(directory / name, name, root, pins=active_pins, inventory=active_inv)
+            for name in active_pins
+        }
         require(len(set(active_pins.values())) == len(active_pins), "duplicate role digest")
         failed, blocked = [], []
         for label in cases:
@@ -825,14 +814,27 @@ def run_matrix(directory, fixtures, cases, pins=None):
                              "M07": [(COMPAT, CAND), (CAND, BASE)]}
                     with sandbox() as tmp:
                         for actual, expected in wrong[label]:
-                            with rejected(Failure, "IDENTITY FAIL"):
-                                stage(builds[actual].path, expected, tmp, pins=active_pins)
+                            try:
+                                stage(builds[actual].path, expected, tmp, pins=active_pins, inventory=active_inv)
+                            except Failure as exc:
+                                require(str(exc).startswith("IDENTITY FAIL"), f"unexpected error: {exc}")
+                            else:
+                                raise Failure(f"missing rejection: IDENTITY FAIL ({actual} as {expected})")
                         require(check_identity(builds[CAND].path, active_pins[CAND], CAND, active_pins[CAND], pins=active_pins)
                                 == "IDENTITY FAIL", "candidate == fallback accepted")
                     result = "wrong artifact roles rejected"
                 elif label == "M15":
-                    result = crash.case_c07_crash_then_backup_restore_before_restart(
+                    crash_res = crash.case_c07_crash_then_backup_restore_before_restart(
                         builds["instrumented"].path, builds[CAND].path, shared["0"], shared["128"])
+                    inst_spec = active_inv.artifacts["instrumented"] if active_inv else None
+                    cand_spec = active_inv.artifacts[CAND] if active_inv else None
+                    inst_commit = inst_spec.commit if inst_spec else builds["instrumented"].commit
+                    cand_commit = cand_spec.commit if cand_spec else builds[CAND].commit
+                    result = (
+                        f"{crash_res} | instrumented_sha={active_pins['instrumented']} "
+                        f"instrumented_commit={inst_commit} candidate_sha={active_pins[CAND]} "
+                        f"candidate_commit={cand_commit}"
+                    )
                 else:
                     with sandbox() as tmp:
                         result = runtime_control(label, builds, tmp, pins=active_pins)
@@ -856,15 +858,18 @@ def main():
     mode.add_argument("--controls-only", action="store_true")
     mode.add_argument("--build-modern-privacy", action="store_true",
                       help="build the pinned fallback locally and test it on loopback")
+    source_group = parser.add_mutually_exclusive_group()
+    source_group.add_argument("--inventory",
+                              help="named reviewed test inventory (e.g. historical-a3, round-b1, round-b11, round-c)")
+    source_group.add_argument("--pins-json", type=Path,
+                              help="reviewed test-only inventory/pins JSON (unreviewed digests rejected)")
     parser.add_argument("--bin-dir", type=Path)
     parser.add_argument("--fixtures-json", type=Path)
-    parser.add_argument("--pins-json", type=Path,
-                        help="optional test-only pins override for candidate/instrumented only")
     parser.add_argument("--case", choices=CASES, action="append")
     args = parser.parse_args()
     controls()
     if args.controls_only or args.build_modern_privacy:
-        if args.bin_dir or args.fixtures_json or args.pins_json or args.case:
+        if args.bin_dir or args.fixtures_json or args.pins_json or args.inventory or args.case:
             parser.error("standalone checks cannot be combined with matrix options")
         if args.build_modern_privacy:
             build_modern_privacy()
@@ -873,8 +878,16 @@ def main():
         return 0
     if not (args.bin_dir and args.fixtures_json):
         parser.error("supply both --bin-dir and --fixtures-json")
-    active_pins = load_pins(args.pins_json) if args.pins_json else PINS
-    return run_matrix(args.bin_dir, args.fixtures_json.resolve(), args.case or CASES, pins=active_pins)
+    try:
+        if args.pins_json:
+            active_inv = identity.load_inventory_file(args.pins_json)
+        elif args.inventory:
+            active_inv = identity.get_inventory(args.inventory)
+        else:
+            active_inv = DEFAULT_INVENTORY
+    except identity.IdentityError as exc:
+        raise Failure(str(exc)) from exc
+    return run_matrix(args.bin_dir, args.fixtures_json.resolve(), args.case or CASES, inventory=active_inv)
 
 
 if __name__ == "__main__":
