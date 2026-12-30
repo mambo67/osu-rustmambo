@@ -6,13 +6,13 @@ RustMambo runs an **osu!stable private server** and its web portal from one Rust
 
 ![RustMambo dashboard with the Autumn theme, leaderboard and sign-in panel](docs/images/dashboard.webp)
 
-## What's new in 0.4.16
+## What's new in 0.4.17
 
-- The English-only portal uses the Mambo Autumn theme. Click the chibi logo to return to the leaderboard.
-- Dashboard requests time out after 10 seconds. Switching rulesets cancels outdated requests, and a failed endpoint leaves successful sections visible.
-- The frontend now separates navigation, sessions, profiles and dashboard updates. Existing client imports continue to work through `frontend/src/api.ts`.
+- PP calculation now follows Akatsuki's live split (`rosu-pp` v4 classic stable with `legacy_total_score` + mode conversion for Vanilla, `akatsuki-pp` `osu_2019` for `osu!standard` Relax, `akatsuki-pp` for other RX/AP), with safe server-wide recalculation via `--recalc-all-pp` and Owner-only `POST /api/admin/recalculate-all-pp`.
+- Resolved the intermittent replay-repair cancellation race (`f3_13` / `h2_11`) by tightening `OwnedStagedFile` drop ordering before releasing per-score locks.
+- Added a bounded 5-minute Bancho/`web_osu` Argon2 auth cache, Docker `OSU_TRUSTED_PROXIES` override (`172.30.0.0/24`), TLS & proxy spoofing docs, and an expanded `docs/architecture.md`.
 
-**Upgrading from 0.4.15** — No new database migration is required. Existing installations keep their configured name. To display the new default, set `server_name = "RustMambo"` in `config.toml`. See the [change log and verification notes](CHANGELOG.md).
+**Upgrading from 0.4.16** — No new database migration is required. After upgrading, run `--recalc-all-pp` (offline) or Owner-only `POST /api/admin/recalculate-all-pp` to recompute existing Ranked/Approved scores under the Akatsuki PP model. See the [change log and verification notes](CHANGELOG.md).
 
 ## Features
 
