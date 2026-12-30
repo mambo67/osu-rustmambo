@@ -6,17 +6,17 @@ RustMambo runs an **osu!stable private server** and its web portal from one Rust
 
 ![RustMambo dashboard with the Autumn theme, leaderboard and sign-in panel](docs/images/dashboard.webp)
 
-## What's new in 0.4.17
+## What's new in 0.4.18
 
-- PP calculation now follows Akatsuki's live split (`rosu-pp` v4 classic stable with `legacy_total_score` + mode conversion for Vanilla, `akatsuki-pp` `osu_2019` for `osu!standard` Relax, `akatsuki-pp` for other RX/AP), with safe server-wide recalculation via `--recalc-all-pp` and Owner-only `POST /api/admin/recalculate-all-pp`.
-- Resolved the intermittent replay-repair cancellation race (`f3_13` / `h2_11`) by tightening `OwnedStagedFile` drop ordering before releasing per-score locks.
-- Added a bounded 5-minute Bancho/`web_osu` Argon2 auth cache, Docker `OSU_TRUSTED_PROXIES` override (`172.30.0.0/24`), TLS & proxy spoofing docs, and an expanded `docs/architecture.md`.
+- Added the full zero-migration Akatsuki (`bancho.py`) in-game Bancho command suite (~48 commands across User, Staff, `!mp`, and `!clan`), unified across public chat, `#multiplayer`, `#spectator`, and BanchoBot PM with hidden-command privacy and live DB fail-closed staff authorization.
+- Added `!with`/`!w <acc/nmiss/combo/mods ...>` (with optional-combo full-combo PP fix), `!top <mode> [user]`, `!maplink`/`!q`, `!request`/`!requests`, `!map <status> <map|set>`, `!block`/`!unblock`, `!reconnect`, `!changename` (Supporter+), `!restrict`/`!unrestrict` shorthand reasons, `!alert`/`!alertu`, `!recalc [all]`, `!addpriv`/`!rmpriv`, `!stealth`, and `!debug`.
+- Upgraded multiplayer (`!mp`) with `MatchAbort` (`106`), room referees (`addref`/`rmref`/`listref`), `randpw`, `invite`, `lock`/`unlock`, `teams`, `condition`, best-of-N scrimmage tracking (`scrim`/`endscrim`/`rematch`), ready-check/force `start`, and Admin/Owner `force`; added `!clan` (`help`, `create`, `disband`, `transfer`, `info`, `join`, `leave`, `list`).
 
-**Upgrading from 0.4.16** — No new database migration is required. After upgrading, run `--recalc-all-pp` (offline) or Owner-only `POST /api/admin/recalculate-all-pp` to recompute existing Ranked/Approved scores under the Akatsuki PP model. See the [change log and verification notes](CHANGELOG.md).
+**Upgrading from 0.4.17** — No new database migration is required (`0001`–`0010` unchanged); rollback to `v0.4.17` / `v0.4.16` remains compatible. See the [change log and verification notes](CHANGELOG.md).
 
 ## Features
 
-- **Bancho Protocol Server** (`crates/bancho-protocol`, `crates/server`) — Login, presence (252-country mapping + Cloudflare GeoIP), chat & channels, in-game commands (`!help`, `/np`, `!rs`, `!top`, `!stats`, `!with`, `!roll`, `!sync`, `!rank`, `!announce`, `!setrole`), friends, spectator mode, multiplayer rooms + referee commands + match history, medals, clans, and optional Discord score-feed webhook.
+- **Bancho Protocol Server** (`crates/bancho-protocol`, `crates/server`) — Login, presence (252-country mapping + Cloudflare GeoIP), chat & channels, Akatsuki-parity in-game command suite (`!help`, `/np`, `!with`, `!rs`, `!top`, `!stats`, `!maplink`, `!request`, `!roll`, `!block`, `!reconnect`, `!changename`, `!server`, `!clan`, `!mp`, and staff commands), friends, spectator mode, multiplayer rooms + referee/scrimmage commands + match history, medals, clans, and optional Discord score-feed webhook.
 - **Score Submission, Replays & osu!direct** (`crates/core`, `crates/server`) — Rijndael-256 CBC decryption, mirror caching (`catboy.best` / `osu.direct`) with negative cache & atomic MD5 verification, Akatsuki-parity PP (**rosu-pp** v4 + **akatsuki-pp** `osu_2019` RX), 4-mode `.osr` simulation (`osu!standard`, `Taiko`, `Catch`, and `Mania`) & heuristic flag queue, isolated `osu!standard (RX)` leaderboards, and in-game osu!direct search.
 - **Embedded SQLite & Role System** (`crates/core`) — **SQLite** (WAL mode, compile-time embedded migrations `0001`–`0010`), Argon2id + MD5 auth, SHA-256 persisted web sessions, invite codes, password reset tokens, and bitflag roles (`Owner`, `Admin`, `Mod`, `BAT`, `Supporter`, `Player`).
 - **Web Server & Embedded React SPA** (`crates/server`, `frontend/`) — **Axum** backend + **React / TypeScript / Vite** SPA bundled into the binary via `rust-embed`, with security headers/CSP, global & RX leaderboards, beatmap browser, player profiles (`#1 First Places`, avatars/banners), Canvas Replay Viewer, live SSE score feed (`/api/scores/stream`), Prometheus `/metrics`, account JSON export & self-deletion, rank requests, and Staff Panel queues.
