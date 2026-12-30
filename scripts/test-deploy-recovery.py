@@ -22,6 +22,20 @@ def check(condition, message):
         raise RuntimeError(message)
 
 
+def archived_policy():
+    # Read only the pinned pre-Round-C policy from local Git history. This
+    # reproduces the historical drill in a disposable tree after today's
+    # gate has been tested. Never package this policy in a recovery bundle.
+    revision = "41c61c3ba9c012376bf3896e23e1cbc2cee2d5b1"
+    raw = subprocess.check_output(
+        ["git", "show", f"{revision}:scripts/rollback-preflight.py"], cwd=HERE,
+        env={**os.environ, "GIT_NO_LAZY_FETCH": "1", "GIT_ALLOW_PROTOCOL": ""}, timeout=10)
+    check(hashlib.sha256(raw).hexdigest() ==
+          "2a03013d5aaad2cf6a5af78445939671b5dccddce76bd4cf250f4327e59e8d65",
+          "historical policy mismatch")
+    return raw
+
+
 def prepare(source, root):
     raw = source.read_bytes()
     check(hashlib.sha256(raw).hexdigest() == BASE_SHA, "unreviewed base plan")
@@ -83,15 +97,15 @@ def exercise(source, root, current, fallback, *, fail_health=False, block_restor
         check(run("show-mode") == "standalone", "unexpected systemd access")
         check(run("show-pids") == str(server.proc.pid), "unexpected sandbox PID")
         run("rollback-vanilla", False)
+        for action in (probe, command):
+            output = run(action, False)
+            check("BLOCKED: unreviewed target digest" in output, "wrong rejection reason")
+            check(server.proc.poll() is None, "rejected rollback stopped server")
+            check(live.read_bytes() == current.path.read_bytes(), "rejected rollback changed live")
+        print("PASS historical plan blocked by current policy before switch")
         if modern:
-            # The historical plan pins a retired v0.4.5-compat artifact.
-            for action in (probe, command):
-                output = run(action, False)
-                check("BLOCKED: unreviewed target digest" in output, "wrong rejection reason")
-                check(server.proc.poll() is None, "rejected rollback stopped server")
-                check(live.read_bytes() == current.path.read_bytes(), "rejected rollback changed live")
-            print("PASS retired modern rollback blocked before switch")
             return
+        (root / "scripts/rollback-preflight.py").write_bytes(archived_policy())
         run(probe)
         candidate = dict(NEW_BIN=str(fallback.path), EXPECTED_NEW_COMMIT=fallback.commit,
                          EXPECTED_NEW_SHA=H["RELEASES"][fallback.name])

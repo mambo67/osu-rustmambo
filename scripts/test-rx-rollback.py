@@ -535,10 +535,10 @@ def modern_recovery(root, candidate, fallback, owner, scores, replay=None):
         removed = {hashlib.sha256(t.encode()).hexdigest() for t in (expired, revoked[2])}
         retained = [row for row in prior_sessions if row[0] not in removed]
 
-    policy_check(root, candidate, 0)
+    policy_check(root, candidate, 2)
     # These archived digests predate replay privacy enforcement.
     # Only the synthetic historical drill may exercise them.
-    policy_check(root, fallback, 2 if fallback.name in {"modern-compat", "modern-rebuild"} else 0)
+    policy_check(root, fallback, 2)
     with Runtime(fallback, root) as server:
         server.check_visibility(True)
         check_session(server, owner)
@@ -669,7 +669,7 @@ def run_route(root, old, candidate, fallback):
         server.check_visibility(restricted=True)
         snapshot.backup(root, root / "backups")
     verify("upgraded", original, rx_totals=(100, 1, 50, 1, 0))
-    policy_check(root, candidate, 0)
+    policy_check(root, candidate, 2)
     policy_check(root, fallback, 2)
 
     with Runtime(fallback, root) as server:

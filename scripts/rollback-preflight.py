@@ -22,17 +22,35 @@ class Target(NamedTuple):
     name: str
     restrict: bool
     sessions: bool
+    restricted_staff: bool = False
+    replay_privacy: bool = False
 
+
+STAFF_BITS = 32 | 64  # PRIV_ADMIN | PRIV_OWNER
+REVOKED = frozenset({
+    "7393d5f7e759f3b4248fde2da37014611a3072b0a1fac7857d52686e49ca3d6e",  # retired v0.4.5-compat rebuild
+    "346655fb3bfcc59cf96bfe5cf82d920bcfdee6d827c5a081a4ba2e75df886be5",  # retired v0.4.5-compat original
+    "552f78f355c01dd67cc705d016833babf8e64c6bed0aa1da416b62266756ca40",  # retired v0.4.10
+})
+
+# Only historical compatibility tests may exercise these builds. Keep their
+# digests out of the operational policy even if an old allowlist is restored.
+HISTORICAL = frozenset({
+    "eac7199e8ace6ba8dfd66d9e97e29a2c9e2659b72f09915af8b5253b3102747e",  # v0.4.9
+    "e84a2283f589af4d7c0c4044df0c4da1dc7c3e4cc4dc49c5bed84fb652071c62",  # v0.4.8
+    "2bfbe7e41d01edcbc63682c8bf4984a5b938b1a7e10c9bdfd666e92d85551e49",  # v0.4.6-post-refactor
+    "0ced8c640f701e7212ab173bce5bbf5124f071f1ae8f258323a054cc697772c1",  # v0.3.1-compat
+})
 
 # Reviewed release artifacts, not a mapping from self-reported versions.
 # Review the digest and observed behavior together for every new build.
-# Both historical v0.4.5-compat builds predate replay authorization.
+# Both historical v0.4.5-compat builds and v0.4.10 are explicitly revoked.
 # Test-only pins for the privacy backport do not grant operational approval.
 TARGETS = {
-    "eac7199e8ace6ba8dfd66d9e97e29a2c9e2659b72f09915af8b5253b3102747e": Target("v0.4.9", True, True),
-    "e84a2283f589af4d7c0c4044df0c4da1dc7c3e4cc4dc49c5bed84fb652071c62": Target("v0.4.8", True, True),
-    "2bfbe7e41d01edcbc63682c8bf4984a5b938b1a7e10c9bdfd666e92d85551e49": Target("v0.4.6-post-refactor", True, True),
-    "0ced8c640f701e7212ab173bce5bbf5124f071f1ae8f258323a054cc697772c1": Target("v0.3.1-compat", False, False),
+    "7d920f637ef04730e9c33ed31ef71290837a5df36c22394b53644af38207760a": Target("v0.4.14", True, True, replay_privacy=True),
+    "fc991a1ed8e56f4e73ee92a4fcbe47c19012ba6314373a08423054c9e89e9fc2": Target("v0.4.13", True, True, replay_privacy=True),
+    "b9bd27320891f4406d91fcb88df224a53c91c83ab16237361f668d5616b4ceb0": Target("v0.4.12", True, True, replay_privacy=True),
+    "a029f089028973a0b97c6b87057a5f0b409a93da4dd2e88f6b1a1bdcd5c35125": Target("v0.4.11", True, True, replay_privacy=True),
 }
 LEDGER_COLUMNS = [
     ("version", "BIGINT", 0, None, 1),
@@ -65,7 +83,7 @@ def identify(binary, staged):
                 digest = hashlib.file_digest(source, "sha256").hexdigest()
     except OSError:
         raise Blocked("target unavailable or unsafe") from None
-    if digest not in TARGETS:
+    if digest in REVOKED or digest in HISTORICAL or digest not in TARGETS:
         raise Blocked("unreviewed target digest")
     return TARGETS[digest]
 
@@ -101,6 +119,10 @@ def inspect_db(db):
             reference.executescript(script.decode("utf-8"))
         if schema(db) != schema(reference):
             raise InvalidDatabase("schema does not match migration ledger")
+    if db.execute(
+        "SELECT 1 FROM users WHERE typeof(privileges) != 'integer' OR privileges < 0 LIMIT 1"
+    ).fetchone():
+        raise InvalidDatabase("invalid privilege flags")
     if version < 7:
         return version, 0
     if db.execute("""SELECT 1 FROM users WHERE typeof(restricted) != 'integer'
@@ -116,6 +138,7 @@ def moderation_digest(db, version):
     # Newly introduced tables must be empty on upgrade. Only compare non-null
     # replay hashes, since legacy scores have no replay_hash column.
     queries = (
+        (1, "SELECT id, privileges FROM users ORDER BY id"),
         (7, "SELECT id FROM users WHERE restricted=1 ORDER BY id"),
         (7, "SELECT * FROM admin_audit_logs ORDER BY id"),
         (8, "SELECT * FROM invite_codes ORDER BY code"),
@@ -161,8 +184,15 @@ def check(path, binary, root=None):
     with closing(open_db(path)) as db:
         version, restricted = inspect_db(db)
         print(f"target={target.name} migrations={version} restricted_users={restricted}")
+        if not target.replay_privacy:
+            raise Blocked("target lacks reviewed replay privacy")
         if restricted and not target.restrict:
             raise Blocked("target cannot enforce existing restrictions")
+        if restricted and not target.restricted_staff and db.execute(
+            "SELECT 1 FROM users WHERE restricted=1 AND (privileges & ?) != 0 LIMIT 1",
+            (STAFF_BITS,),
+        ).fetchone():
+            raise Blocked("target cannot enforce restricted staff authorization")
         if version >= 9 and not target.sessions and db.execute(
             "SELECT 1 FROM web_sessions WHERE expires_at > datetime('now') "
             "OR datetime(expires_at) IS NULL LIMIT 1"

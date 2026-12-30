@@ -1,0 +1,204 @@
+#!/usr/bin/env python3
+"""Exercise the generated plan only on private copies of four pinned fixtures."""
+import argparse
+from contextlib import closing
+import json
+from pathlib import Path
+import runpy
+import shutil
+import subprocess
+import sys
+import tempfile
+from types import SimpleNamespace
+
+HERE = Path(__file__).resolve().parent
+auth = SimpleNamespace(**runpy.run_path(str(HERE / "test-round-b1-auth.py")))
+stop = runpy.run_path(str(HERE / "test-deploy-recovery.py"))["stop_sandbox"]
+require = auth.require
+CANDIDATE = "667bf76fb17c9dfcc74ca87c63c7e7c4d301804ad636b74b1e5681687460c537"
+MODERN = "018f52447d8550373a43440f91d12d5796337feb13c6bb8f669e095037d74047"
+BASE = "7d920f637ef04730e9c33ed31ef71290837a5df36c22394b53644af38207760a"
+OLD = "fc991a1ed8e56f4e73ee92a4fcbe47c19012ba6314373a08423054c9e89e9fc2"
+COMMIT = "41c61c3ba9c012376bf3896e23e1cbc2cee2d5b1"
+
+
+def fixture(path, dest, pin):
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(path, dest)
+    require(auth.sha256_file(dest) == pin, f"wrong fixture {dest.name}")
+    dest.chmod(0o700)
+
+
+def exercise(tmp, args):
+    root = tmp / "app"
+    subprocess.run([sys.executable, "-B", HERE / "prepare-recovery.py", args.site, root], check=True)
+    subprocess.run(["sha256sum", "-c", "SHA256SUMS"], cwd=root, check=True)
+    shutil.copyfile(HERE / "recovery_schema.py", root / "scripts/recovery_schema.py")
+    shutil.copytree(HERE.parent / "crates/core/migrations", root / "crates/core/migrations")
+    live = root / "target/release/osu-aio-server"
+    candidate = root / "candidate"
+    modern = root / "rollback/modern-compat-b1"
+    fixture(args.current, live, BASE)
+    fixture(args.current, root / "rollback/stable-999bb42", BASE)
+    fixture(args.previous, root / "rollback/stable-8b5b5b4", OLD)
+    fixture(args.modern, modern, MODERN)
+    fixture(args.candidate, candidate, CANDIDATE)
+    for name in ("systemctl", "sudo", "journalctl"):
+        shim = root / name
+        shim.write_text("#!/bin/sh\ntouch forbidden\nexit 1\n")
+        shim.chmod(0o700)
+    curl = root / "curl"
+    curl.write_text("""#!/bin/sh
+if [ -f fail-health ]; then
+    rm fail-health
+    echo '{}'
+    exit 0
+fi
+exec /usr/bin/curl "$@"
+""")
+    curl.chmod(0o700)
+    if args.fault:
+        fault_drill(root, live, curl, args.fault)
+        return
+    fx = auth.setup_environment(root, candidate)
+
+    def staff(value):
+        with closing(auth.open_db(root)) as db, db:
+            db.execute("UPDATE users SET restricted=? WHERE id IN (?,?)",
+                       (value, fx["target_admin"][0], fx["sec_owner"][0]))
+
+    staff(0)
+    srv = auth.Server(live, root, "switch")
+    env = dict(HOME=str(root), TMPDIR=str(tmp), APP_DIR=str(root), PROD_APP_DIR=str(tmp / "unused"),
+               SYSTEMD_UNIT="sandbox.service", PORT=str(srv.port), PATH=f"{root}:/usr/bin:/bin",
+               NEW_BIN=str(candidate), EXPECTED_NEW_SHA=CANDIDATE, EXPECTED_NEW_COMMIT=COMMIT)
+
+    def run(action, digest, ok=True, reason="", **settings):
+        proc = subprocess.run(["bash", "deploy-plan.sh", action], env={**env, **settings},
+                              cwd=root, capture_output=True, text=True, timeout=90)
+        log = proc.stdout + proc.stderr
+        print(action, proc.returncode, digest[:8], reason, flush=True)
+        require((proc.returncode == 0) == ok and reason in log, log)
+        require(auth.sha256_file(live) == digest, "unexpected installed bytes")
+        require(auth.http_req(srv.port, "GET", "/api/health")[0] == 200, "server unavailable")
+        if not ok and reason != "restored health":
+            require("Signaling TERM" not in log, "stopped before rejection")
+
+    def verify():
+        for key in ("target_admin", "sec_owner"):
+            token = fx[key][2]
+            status, _, body = auth.http_req(srv.port, "GET", "/api/auth/me", token=token)
+            require(status == 200 and json.loads(body)["user"]["restricted"], "session lost")
+            for path, expected in (("/api/admin/users", 403), ("/api/replays/1", 404)):
+                require(auth.http_req(srv.port, "GET", path, token=token)[0] == expected, path)
+        with closing(auth.open_db(root)) as db:
+            require(db.execute("PRAGMA integrity_check").fetchall()[0][0] == "ok", "integrity")
+            require(not db.execute("PRAGMA foreign_key_check").fetchall(), "FK")
+            require(db.execute("SELECT count(*) FROM scores").fetchone()[0] == 6, "scores")
+        print("restricted staff, persisted sessions, privacy and DB OK", flush=True)
+
+    srv.__enter__()
+    try:
+        run("check", BASE, False, "CANDIDATE_SHA")
+        run("check-modern", BASE, False, "MODERN_SHA")
+        # Only the disposable copy gets test pins. There is no CLI approval path.
+        plan = root / "deploy-plan.sh"
+        plan.write_text(plan.read_text().replace('CANDIDATE_SHA=""', f'CANDIDATE_SHA="{CANDIDATE}"')
+                        .replace('MODERN_SHA=""', f'MODERN_SHA="{MODERN}"'))
+        policy = root / "scripts/rollback-preflight.py"
+        entries = ''.join(f'    "{pin}": Target("test", True, True, True, True),\n'
+                          for pin in (CANDIDATE, MODERN))
+        policy.write_text(policy.read_text().replace("TARGETS = {\n", "TARGETS = {\n" + entries))
+        run("deploy", BASE, False, "CANDIDATE_SHA", EXPECTED_NEW_SHA=OLD)
+        run("check", BASE)
+        run("deploy", CANDIDATE)
+        require(srv.proc.wait(timeout=10) == 0, "non-graceful shutdown")
+        staff(1)
+        verify()
+        run("rollback", CANDIDATE, False, "restricted staff")
+        run("check-modern", CANDIDATE)
+        (root / "fail-health").touch()
+        run("rollback-modern", CANDIDATE, False, "restored health")
+        verify()
+        run("rollback-modern", MODERN)
+        verify()
+        run("deploy", CANDIDATE)
+        verify()
+        staff(0)
+        run("rollback", BASE)
+        run("rollback", OLD)
+        (root / "fail-health").touch()
+        run("deploy", OLD, False, "restored health")
+        run("deploy", CANDIDATE)
+        run("deploy", CANDIDATE, False)
+        require(not (root / "forbidden").exists(), "unexpected system tool")
+        print("SWITCH PASS")
+    finally:
+        if srv.proc.poll() is None:
+            srv.__exit__(None, None, None)
+        stop(live)
+
+
+def fault_drill(root, live, curl, fault):
+    # The only copy of the baseline inside the app must be the running binary.
+    (root / "rollback/stable-999bb42").unlink()
+    curl.write_text("""#!/bin/bash
+if mkdir once 2>/dev/null; then
+    if [[ "$FAULT" == corrupt ]]; then
+        printf damaged > target/release/.stage.*/fallback
+    fi
+    echo '{}'
+elif [[ "$FAULT" == second-health ]]; then
+    echo '{}'
+else
+    exec /usr/bin/curl "$@"
+fi
+""")
+    shim = root / "python3"
+    shim.write_text("""#!/bin/bash
+if [[ "$FAULT" == denied && -d once && "$1" == -EBs ]]; then
+    echo 'simulated policy refusal'
+    exit 2
+fi
+exec /usr/bin/python3 "$@"
+""")
+    shim.chmod(0o700)
+    srv = auth.Server(live, root, "fault")
+    env = dict(HOME=str(root), TMPDIR=str(root.parent), APP_DIR=str(root), FAULT=fault,
+               PROD_APP_DIR=str(root.parent / "unused"), SYSTEMD_UNIT="sandbox.service",
+               PORT=str(srv.port), PATH=f"{root}:/usr/bin:/bin")
+    srv.__enter__()
+    try:
+        proc = subprocess.run(["bash", "deploy-plan.sh", "rollback"], cwd=root, env=env,
+                              capture_output=True, text=True, timeout=90)
+        log = proc.stdout + proc.stderr
+        require(proc.returncode != 0 and "Restoring previous binary" in log, log)
+        require(srv.proc.wait(timeout=10) == 0, "initial shutdown failed")
+        require(not (root / "forbidden").exists(), "system tool called")
+        paths = list(live.parent.glob(".stage.*/emergency"))
+        require(len(paths) == 1 and str(paths[0]) in log, "emergency missing: " + log)
+        backup = paths[0]
+        require(auth.sha256_file(backup / "original") == BASE, "wrong recovery copy")
+        require((backup / "commit").read_text().strip() == "999bb4273670e97168f9fd924d65a6edd97f05b6",
+                "wrong recovery commit")
+        subprocess.run(["sha256sum", "-c", "SHA256SUMS"], cwd=backup, check=True)
+        require(auth.sha256_file(live) == (BASE if fault == "second-health" else OLD), log)
+        if fault == "denied":
+            require("simulated policy refusal" in log, log)
+        if fault == "corrupt":
+            require((backup.parent / "fallback").read_bytes() == b"damaged", log)
+        print(f"PASS {fault} emergency sha256={BASE}")
+    finally:
+        if srv.proc.poll() is None:
+            srv.__exit__(None, None, None)
+        stop(live)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    for name in ("site", "current", "previous", "modern", "candidate"):
+        parser.add_argument("--" + name, required=True, type=Path)
+    parser.add_argument("--fault", choices=("denied", "corrupt", "second-health"))
+    options = parser.parse_args()
+    with tempfile.TemporaryDirectory() as sandbox:
+        exercise(Path(sandbox).resolve(), options)
