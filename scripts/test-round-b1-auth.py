@@ -41,7 +41,33 @@ snapshot = SimpleNamespace(**runpy.run_path(str(HERE / "snapshot.py")))
 
 HOST = "127.0.0.1"
 DB_REL = "data/osu_aio.db"
-MAP_MD5 = "b" * 32
+
+# Keep !rank and !mp map on the local cache path, including copied H-suite roots.
+def fixture_map(beatmap_id: int, title: str, difficulty: str) -> bytes:
+    return f"""osu file format v14
+
+[General]
+Mode:0
+
+[Metadata]
+Title:{title}
+Artist:QA
+Creator:QA
+Version:{difficulty}
+BeatmapID:{beatmap_id}
+BeatmapSetID:{beatmap_id + 1000}
+
+[TimingPoints]
+0,500,4,2,1,60,1,0
+
+[HitObjects]
+256,192,1000,1,0,0:0:0:0:
+""".encode()
+
+
+MAP_FILES = {901: fixture_map(901, "B1 Song", "Insane"), 902: fixture_map(902, "B11 Alt Song", "Hard")}
+MAP_MD5 = hashlib.md5(MAP_FILES[901], usedforsecurity=False).hexdigest()
+MAP_MD5_2 = hashlib.md5(MAP_FILES[902], usedforsecurity=False).hexdigest()
 PW_PLAIN = "password123"
 PW_MD5 = hashlib.md5(PW_PLAIN.encode(), usedforsecurity=False).hexdigest()
 OLD_A3_MODERN_SHA = "746a9c4499ffa15b5c4f90a96024f99f58c0e7e6e0c4bf9ce5d1b5d90ee026e4"
@@ -283,7 +309,6 @@ def read_osu_str(data: bytes, pos: int):
     return data[pos:pos + length].decode("utf-8", errors="replace"), pos + length
 
 
-MAP_MD5_2 = "c" * 32
 RESET_SEED_ID = "b11-existing-reset-id"
 
 
@@ -503,6 +528,10 @@ def setup_environment(root: Path, cand_bin: Path):
     }
     require(len(set(payloads.values())) == 6, "replay payloads must be unique")
 
+    maps = root / "data/beatmaps"
+    maps.mkdir(exist_ok=True)
+    for beatmap_id, data in MAP_FILES.items():
+        (maps / f"{beatmap_id}.osu").write_bytes(data)
     rep_dir = root / "data/replays"
     rep_dir.mkdir(parents=True, exist_ok=True)
     with contextlib.closing(open_db(root)) as db, db:
@@ -650,11 +679,12 @@ def check_stage(srv: Server, root: Path, fx: dict, stage_name: str, is_compat: b
         f"HTTP {st} leaked={lk or False} no_store={is_private_no_store(hdrs)}")
 
     # AUTH10: JSON Replay Data (/api/replays/{id}/data) — N/A on v0.4.5
+    st_pub, _, _ = http_req(p, "GET", "/api/replays/4/data", token=act_adm[2])
     if is_compat:
-        st_pub, _, _ = http_req(p, "GET", "/api/replays/4/data", token=act_adm[2])
         require(st_pub == 404, f"{stage_name}: unexpected /data endpoint HTTP {st_pub}")
         rec("AUTH10", "NOT APPLICABLE", "v0.4.5 predates /api/replays/{id}/data (positive control 404)")
     else:
+        require(st_pub == 200, f"{stage_name}: public replay /data HTTP {st_pub}")
         st, hdrs, raw = http_req(p, "GET", "/api/replays/1/data", token=tgt_adm[2])
         rec("AUTH10", "PASS" if st == 404 and b"frames" not in raw and is_private_no_store(hdrs) else "FAIL",
             f"HTTP {st} no_store={is_private_no_store(hdrs)}")
@@ -906,7 +936,10 @@ def run_pair_mode(cand_bin: Path, fb_bin: Path, with_backup: bool, json_out: Pat
         root = Path(td).resolve()
         fx = setup_environment(root, cand_bin)
         print(f"candidate={cand_sha} ({probe_version(cand_bin, root)})")
-        print(f"fallback={fb_sha} ({probe_version(fb_bin, root)})")
+        fb_version = probe_version(fb_bin, root)
+        print(f"fallback={fb_sha} ({fb_version})")
+        # Only the legacy compat branch predates the replay data endpoint.
+        is_compat = " 0.4.5 (" in fb_version and fb_version.endswith("-compat)")
 
         # AUTH01 & AUTH02 recorded from real API setup & initial admin state
         report = {
@@ -929,7 +962,7 @@ def run_pair_mode(cand_bin: Path, fb_bin: Path, with_backup: bool, json_out: Pat
 
         # Fallback stage + AUTH36 restart while restricted
         with Server(fb_bin, root, "fallback-1") as srv:
-            report["stages"]["fallback"] = check_stage(srv, root, fx, "fallback-1", True)
+            report["stages"]["fallback"] = check_stage(srv, root, fx, "fallback-1", is_compat)
         with Server(fb_bin, root, "fallback-restart") as srv:
             st36a, _, _ = http_req(srv.port, "GET", "/api/admin/users", token=fx["target_admin"][2])
             st36b, _, r36b = http_req(srv.port, "GET", "/api/replays/1", token=fx["target_admin"][2])
@@ -937,7 +970,7 @@ def run_pair_mode(cand_bin: Path, fb_bin: Path, with_backup: bool, json_out: Pat
                 "status": "PASS" if st36a == 403 and st36b == 404 and not payload_leaked(r36b, fx["payloads"]) else "FAIL",
                 "detail": f"after restart: users={st36a} replay1={st36b}",
             }
-        report["stages"]["fallback"].update(run_transitions(fb_bin, root, fx, True))
+        report["stages"]["fallback"].update(run_transitions(fb_bin, root, fx, is_compat))
 
         # Re-upgrade Candidate + AUTH37 restart
         with Server(cand_bin, root, "reupgrade-1") as srv:
@@ -991,7 +1024,7 @@ def run_pair_mode(cand_bin: Path, fb_bin: Path, with_backup: bool, json_out: Pat
 
         # H01..H20: Independent fresh stale-session Bancho & MP suite on Candidate and Fallback
         report["h_suite_candidate"] = run_h_suite(cand_bin, root, fx, False, "cand")
-        report["h_suite_fallback"] = run_h_suite(fb_bin, root, fx, True, "fb")
+        report["h_suite_fallback"] = run_h_suite(fb_bin, root, fx, is_compat, "fb")
         report["stages"]["reupgrade"]["H21"] = {
             "status": "PASS" if (
                 report["stages"]["pre_cand"]["AUTH21"]["status"] == "PASS"
