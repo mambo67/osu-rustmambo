@@ -189,8 +189,12 @@ async fn handle_login(
         state.config.server_name
     ));
 
-    // Send already-online players to the newly connected player.
+    // Send already-online players to the newly connected player (hiding stealth owners from non-staff).
+    let viewer_is_staff = osu_aio_core::is_admin_or_owner(user.privileges) && user.restricted == 0;
     for peer in state.sessions.iter() {
+        if peer.stealth && !viewer_is_staff {
+            continue;
+        }
         writer.write_user_presence(&peer.presence_data());
         writer.write_user_stats(&peer.stats_data());
     }
@@ -222,10 +226,7 @@ async fn handle_packets(state: AppState, token: &str, body: &[u8]) -> Response {
     else {
         // Ask the client to reconnect cleanly if session expired or server restarted.
         let mut writer = PacketWriter::new();
-        writer.write_packet(
-            bancho_protocol::ServerPacketId::Restart,
-            &0_i32.to_le_bytes(),
-        );
+        writer.write_restart(0);
         return bancho_ok_response("no", writer.finish());
     };
 
@@ -285,30 +286,50 @@ async fn handle_packets(state: AppState, token: &str, body: &[u8]) -> Response {
                 let mut w = PacketWriter::new();
                 w.write_send_message(&username, &content, &channel, user_id);
                 let bytes = w.finish();
+                let trimmed = content.trim();
+                let is_cmd = trimmed.starts_with('!');
+                let hide_msg = is_cmd && is_hidden_command(trimmed);
                 if channel == "#multiplayer" {
                     // Isolated per room: only members of the same match.
                     if let Some(members) = state.mp_members(user_id) {
-                        for member in members {
-                            if member != user_id {
-                                let _ = state.try_enqueue_for_user(member, &bytes);
+                        if !hide_msg {
+                            for member in members {
+                                if member != user_id {
+                                    let _ = state.try_enqueue_for_user(member, &bytes);
+                                }
                             }
                         }
-                        if content.trim().starts_with("!mp") {
+                        if is_mp_command_prefix(trimmed) {
                             handle_mp_command(&state, token, user_id, &content).await;
+                        } else if is_cmd {
+                            handle_chat_command(
+                                &state, token, user_id, &username, &channel, &content,
+                            )
+                            .await;
                         }
                     }
                 } else if channel == "#spectator" {
                     // Isolated per host: only that host + its spectators.
                     if let Some(members) = state.spectator_group(user_id) {
-                        for member in members {
-                            if member != user_id {
-                                let _ = state.try_enqueue_for_user(member, &bytes);
+                        if !hide_msg {
+                            for member in members {
+                                if member != user_id {
+                                    let _ = state.try_enqueue_for_user(member, &bytes);
+                                }
                             }
+                        }
+                        if is_cmd {
+                            handle_chat_command(
+                                &state, token, user_id, &username, &channel, &content,
+                            )
+                            .await;
                         }
                     }
                 } else {
-                    state.broadcast_channel_drop_on_full(&channel, user_id, &bytes);
-                    if content.trim().starts_with('!') {
+                    if !hide_msg {
+                        state.broadcast_channel_drop_on_full(&channel, user_id, &bytes);
+                    }
+                    if is_cmd {
                         handle_chat_command(&state, token, user_id, &username, &channel, &content)
                             .await;
                     }
@@ -330,9 +351,25 @@ async fn handle_packets(state: AppState, token: &str, body: &[u8]) -> Response {
                 if target.eq_ignore_ascii_case(&state.config.bot_name) {
                     handle_bot_pm(&state, token, user_id, &username, &content).await;
                 } else if let Some(target_id) = state.find_online_user_id(&target) {
-                    let mut w = PacketWriter::new();
-                    w.write_send_message(&username, &content, &username, user_id);
-                    let _ = state.try_enqueue_for_user(target_id, &w.finish());
+                    let sender_is_staff = state.sessions.get(token).is_some_and(|s| {
+                        !s.restricted && osu_aio_core::is_admin_or_owner(s.privileges as i64)
+                    });
+                    let blocked = !sender_is_staff
+                        && state
+                            .user_tokens
+                            .get(&target_id)
+                            .and_then(|t| {
+                                state
+                                    .sessions
+                                    .get(t.value())
+                                    .map(|s| s.blocked_users.contains(&user_id))
+                            })
+                            .unwrap_or(false);
+                    if !blocked {
+                        let mut w = PacketWriter::new();
+                        w.write_send_message(&username, &content, &username, user_id);
+                        let _ = state.try_enqueue_for_user(target_id, &w.finish());
+                    }
                 }
             }
             ClientPacket::ChannelJoin(channel) => {
@@ -475,8 +512,14 @@ async fn handle_packets(state: AppState, token: &str, body: &[u8]) -> Response {
                 }
             }
             ClientPacket::UserPresenceRequestAll => {
+                let viewer_is_staff = state.sessions.get(token).is_some_and(|s| {
+                    !s.restricted && osu_aio_core::is_admin_or_owner(s.privileges as i64)
+                });
                 let mut w = PacketWriter::new();
                 for peer in state.sessions.iter() {
+                    if peer.stealth && peer.user_id != user_id && !viewer_is_staff {
+                        continue;
+                    }
                     w.write_user_presence(&peer.presence_data());
                 }
                 if let Some(mut session) = state.sessions.get_mut(token) {
@@ -500,16 +543,24 @@ async fn handle_packets(state: AppState, token: &str, body: &[u8]) -> Response {
         return bancho_ok_response(token, Vec::new());
     }
 
-    let outgoing = state
+    let (outgoing, disconnect_now) = state
         .sessions
         .get_mut(token)
-        .map(|mut s| s.drain_queue())
+        .map(|mut s| (s.drain_queue(), s.disconnect_after_drain))
         .unwrap_or_default();
+
+    if disconnect_now {
+        state.disconnect_user(user_id);
+        return bancho_ok_response("no", outgoing);
+    }
 
     bancho_ok_response(token, outgoing)
 }
 
-use commands::{handle_bot_pm, handle_chat_command, handle_mp_command, live_bancho_user};
+use commands::{
+    handle_bot_pm, handle_chat_command, handle_mp_command, is_hidden_command, is_mp_command_prefix,
+    live_bancho_user,
+};
 /// Bancho `FriendAdd` / `FriendRemove` packets: persist, then echo the fresh
 /// friends list back to the client.
 async fn handle_friend_change(state: &AppState, user_id: i32, target_id: i32, add: bool) {

@@ -423,47 +423,38 @@ pub async fn recalculate_all_ranked_pp_offline(
     Ok(summary)
 }
 
-/// `POST /api/admin/recalculate-all-pp` (Owner only)
-/// Recomputes PP for every Ranked/Approved beatmap with eligible scores using
-/// the Akatsuki-parity calculators, updating each beatmap atomically without
-/// holding database write locks during CPU calculation.
-pub async fn admin_recalculate_all_pp(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    body: axum::body::Bytes,
-) -> Response {
+/// Executes the server-wide PP recalculation with shared inflight guards and audit logging.
+/// Shared by `POST /api/admin/recalculate-all-pp` and the Owner-only in-game `!recalc all` command.
+pub(crate) async fn execute_bulk_pp_recalc(
+    state: &AppState,
+    actor_id: i64,
+    fetch_missing: bool,
+) -> Result<BulkPpRecalcSummary, (StatusCode, String)> {
     use std::sync::atomic::Ordering;
-
-    let actor = match require_staff(&state, &headers, true).await {
-        Ok(u) => u,
-        Err(r) => return r,
-    };
-
-    let req: BulkPpRecalcRequest = if body.is_empty() {
-        BulkPpRecalcRequest::default()
-    } else {
-        match serde_json::from_slice(&body) {
-            Ok(parsed) => parsed,
-            Err(_) => return json_error(StatusCode::BAD_REQUEST, "invalid JSON payload"),
-        }
-    };
 
     if state
         .bulk_pp_recalc_inflight
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
         .is_err()
     {
-        return json_error(
+        return Err((
             StatusCode::CONFLICT,
-            "bulk PP recalculation is already running",
-        );
+            "bulk PP recalculation is already running".to_string(),
+        ));
     }
     let _bulk_guard = ReverifyGuard(state.bulk_pp_recalc_inflight.clone());
 
-    let beatmaps = match state.db.list_ranked_beatmaps_for_pp_recalc().await {
-        Ok(rows) => rows,
-        Err(e) => return internal_error("request failed", e),
-    };
+    let beatmaps = state
+        .db
+        .list_ranked_beatmaps_for_pp_recalc()
+        .await
+        .map_err(|e| {
+            tracing::error!("bulk pp recalc list beatmaps failed: {e}");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "request failed".to_string(),
+            )
+        })?;
 
     let mut summary = BulkPpRecalcSummary {
         maps_scanned: beatmaps.len(),
@@ -488,8 +479,8 @@ pub async fn admin_recalculate_all_pp(
             .unwrap_or(false);
         let path = if local_is_file {
             local_path
-        } else if req.fetch_missing {
-            match crate::beatmap_cache::ensure_beatmap(&state, &md5).await {
+        } else if fetch_missing {
+            match crate::beatmap_cache::ensure_beatmap(state, &md5).await {
                 Some((_, Some(fetched)))
                     if fetched
                         .symlink_metadata()
@@ -520,7 +511,7 @@ pub async fn admin_recalculate_all_pp(
             continue;
         }
 
-        let updates = match compute_map_pp_updates_with_state(&state, &path, &scores).await {
+        let updates = match compute_map_pp_updates_with_state(state, &path, &scores).await {
             Ok(u) => u,
             Err(e) => {
                 tracing::warn!(beatmap_md5 = %md5, error = %e, "bulk pp recalc compute failed");
@@ -546,21 +537,49 @@ pub async fn admin_recalculate_all_pp(
     }
 
     let details = format!(
-        "maps_scanned={} maps_updated={} scores_updated={} missing={} status_changed={} failed={} fetch_missing={}",
+        "maps_scanned={} maps_updated={} scores_updated={} missing={} status_changed={} failed={} fetch_missing={fetch_missing}",
         summary.maps_scanned,
         summary.maps_updated,
         summary.scores_updated,
         summary.maps_skipped_missing_file,
         summary.maps_skipped_status_changed,
         summary.maps_failed,
-        req.fetch_missing
     );
     let _ = state
         .db
-        .insert_audit_log(actor.id, "recalculate_all_pp", "scores", "all", &details)
+        .insert_audit_log(actor_id, "recalculate_all_pp", "scores", "all", &details)
         .await;
 
-    Json(summary).into_response()
+    Ok(summary)
+}
+
+/// `POST /api/admin/recalculate-all-pp` (Owner only)
+/// Recomputes PP for every Ranked/Approved beatmap with eligible scores using
+/// the Akatsuki-parity calculators, updating each beatmap atomically without
+/// holding database write locks during CPU calculation.
+pub async fn admin_recalculate_all_pp(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    let actor = match require_staff(&state, &headers, true).await {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+
+    let req: BulkPpRecalcRequest = if body.is_empty() {
+        BulkPpRecalcRequest::default()
+    } else {
+        match serde_json::from_slice(&body) {
+            Ok(parsed) => parsed,
+            Err(_) => return json_error(StatusCode::BAD_REQUEST, "invalid JSON payload"),
+        }
+    };
+
+    match execute_bulk_pp_recalc(&state, actor.id, req.fetch_missing).await {
+        Ok(summary) => Json(summary).into_response(),
+        Err((status, msg)) => json_error(status, msg),
+    }
 }
 
 #[derive(serde::Deserialize)]
