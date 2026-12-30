@@ -1561,7 +1561,7 @@ def run_h_suite(binary: Path, src_root: Path, fx: dict, is_compat: bool, label: 
                 db.execute("UPDATE users SET restricted = 1 WHERE id = ?", (act_adm[0],))
             m_help = bot_text(bancho_send(srv.port, gt, pkt_public_msg("#multiplayer", "!mp help")))
             rm_after_help = wait_mp_room(srv.port)
-            help_ok = "Commands: !mp settings" in m_help and rm_after_help == rm0
+            help_ok = "!mp settings" in m_help and "!mp map" in m_help and rm_after_help == rm0
     finally:
         td.cleanup()
     td, r = copy_root()
