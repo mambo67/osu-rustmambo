@@ -38,6 +38,12 @@ async fn main() -> anyhow::Result<()> {
             info!("Stats rebuild complete");
             return Ok(());
         }
+        if arg == "--recalc-all-pp" {
+            let summary =
+                osu_aio_server::recalculate_all_ranked_pp_offline(&db, &config.data_dir).await?;
+            info!(?summary, "Bulk PP recalculation complete");
+            return Ok(());
+        }
         if arg == "--promote-owner" {
             let username = iter
                 .next()

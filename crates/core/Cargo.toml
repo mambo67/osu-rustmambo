@@ -6,6 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+akatsuki-pp = { git = "https://github.com/osuAkatsuki/akatsuki-pp-rs", rev = "21174cab88168210e47980d6eb2716ad6183bbdb" }
 argon2 = { version = "0.5", features = ["std"] }
 lzma-rs = "0.3"
 md5 = "0.8"

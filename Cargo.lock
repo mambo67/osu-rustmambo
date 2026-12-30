@@ -18,6 +18,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "akatsuki-pp"
+version = "1.1.2"
+source = "git+https://github.com/osuAkatsuki/akatsuki-pp-rs?rev=21174cab88168210e47980d6eb2716ad6183bbdb#21174cab88168210e47980d6eb2716ad6183bbdb"
+dependencies = [
+ "rosu-map",
+ "rosu-mods 0.2.1",
+]
+
+[[package]]
 name = "allocator-api2"
 version = "0.2.22"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1364,6 +1373,7 @@ checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 name = "osu-aio-core"
 version = "0.4.16"
 dependencies = [
+ "akatsuki-pp",
  "argon2",
  "lzma-rs",
  "md5",
@@ -1781,6 +1791,12 @@ checksum = "9b6b38c6bdfaadefb8fa83984ecdbc7a66c767ab2c126c297244ccb88c1a384b"
 
 [[package]]
 name = "rosu-mods"
+version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "65892bec4e81b3931f3c0b3a646feff0daa78b22dff2b45b157c642f1be14b04"
+
+[[package]]
+name = "rosu-mods"
 version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cc58d42f8f2308b4b241de147827af84179d0a318de250495c7c5e47cb701cd9"
@@ -1793,7 +1809,7 @@ checksum = "697808a7bff3a12f18f519c7111de1df1846ae5b937561d56117658626cab978"
 dependencies = [
  "divan",
  "rosu-map",
- "rosu-mods",
+ "rosu-mods 0.4.1",
 ]
 
 [[package]]
