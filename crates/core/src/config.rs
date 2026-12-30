@@ -44,6 +44,15 @@ pub struct ServerConfig {
     #[serde(default)]
     pub metrics_token_file: Option<String>,
 }
+/// Parses a comma-separated `OSU_TRUSTED_PROXIES` value into trimmed, non-empty entries.
+pub fn parse_trusted_proxies_env(raw: &str) -> Vec<String> {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .collect()
+}
+
 pub fn default_beatmap_mirrors() -> Vec<String> {
     vec!["https://catboy.best".into(), "https://osu.direct".into()]
 }
@@ -133,6 +142,13 @@ impl ServerConfig {
                 config.data_dir = data_dir;
             }
         }
+        // Comma-separated proxy IPs/CIDRs, e.g. the Docker network gateway.
+        if let Ok(list) = std::env::var("OSU_TRUSTED_PROXIES") {
+            let proxies = parse_trusted_proxies_env(&list);
+            if !proxies.is_empty() {
+                config.trusted_proxies = proxies;
+            }
+        }
         Ok(config)
     }
 
@@ -219,5 +235,14 @@ mod tests {
         ] {
             assert!(!is_valid_discord_webhook_url(bad), "{bad}");
         }
+    }
+
+    #[test]
+    fn parse_trusted_proxies_env_handles_whitespace_and_empties() {
+        assert_eq!(
+            parse_trusted_proxies_env("172.30.0.1, 10.0.0.0/8 , , ::1"),
+            vec!["172.30.0.1", "10.0.0.0/8", "::1"]
+        );
+        assert!(parse_trusted_proxies_env(" , ").is_empty());
     }
 }

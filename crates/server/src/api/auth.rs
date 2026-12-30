@@ -80,6 +80,7 @@ pub async fn change_my_password(
         .await
     {
         Ok(true) => {
+            state.invalidate_auth_cache(me.id);
             let current_token = extract_bearer_token(&headers);
             state.revoke_user_web_sessions(me.id, current_token).await;
             state.disconnect_user(me.id as i32);
@@ -299,6 +300,7 @@ pub async fn reset_password(
         .await
     {
         Ok(true) => {
+            state.invalidate_auth_cache(row.1);
             state.revoke_user_web_sessions(row.1, None).await;
             state.disconnect_user(row.1 as i32);
             Json(serde_json::json!({"ok": true})).into_response()
