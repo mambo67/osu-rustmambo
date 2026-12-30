@@ -26,6 +26,10 @@ RELEASE_SHA = "2e70086fa7b2d5068b8981105e281bf661751f0bf4a96628686c0f20999ccae9"
 RELEASE_COMMIT = "7587336ae91587564c4ccf6a2a307afbd25daa4d"
 FALLBACK_SHA = "be6e780f98b68c1ad84dfa3756e69449604bc8b505f3c73a2398fbcbb61aa2bb"
 
+RELEASE_0417_SHA = "d127d1cdf9b13e40b5c90f18ec0d8a78f96f761fd7021b8c08928030eca026e9"
+RELEASE_0417_COMMIT = "3377cf9c571cf00bb66179d60d7b0390e77c7d42"
+FALLBACK_0416_SHA = RELEASE_SHA
+
 
 def fixture(path, dest, pin):
     dest.parent.mkdir(parents=True, exist_ok=True)
@@ -36,8 +40,20 @@ def fixture(path, dest, pin):
 
 def exercise(tmp, args):
     root = tmp / "app"
-    release = args.stable_415 is not None
-    options = ["--release", "v0.4.16"] if release else []
+    if args.stable_416 is not None:
+        release = "v0.4.17"
+        rel_sha, rel_commit, fb_sha, fb_name, fb_src = (
+            RELEASE_0417_SHA, RELEASE_0417_COMMIT, FALLBACK_0416_SHA, "stable-7587336", args.stable_416
+        )
+    elif args.stable_415 is not None:
+        release = "v0.4.16"
+        rel_sha, rel_commit, fb_sha, fb_name, fb_src = (
+            RELEASE_SHA, RELEASE_COMMIT, FALLBACK_SHA, "stable-3a51868", args.stable_415
+        )
+    else:
+        release = None
+        rel_sha, rel_commit, fb_sha, fb_name, fb_src = (None, None, None, None, None)
+    options = ["--release", release] if release else []
     subprocess.run([sys.executable, "-B", HERE / "prepare-recovery.py", args.site, root, *options], check=True)
     subprocess.run(["sha256sum", "-c", "SHA256SUMS"], cwd=root, check=True)
     shutil.copyfile(HERE / "recovery_schema.py", root / "scripts/recovery_schema.py")
@@ -50,7 +66,7 @@ def exercise(tmp, args):
         fixture(args.current, root / "rollback/stable-999bb42", BASE)
         fixture(args.previous, root / "rollback/stable-8b5b5b4", OLD)
         fixture(args.modern, modern, MODERN)
-    fixture(args.candidate, candidate, RELEASE_SHA if release else CANDIDATE)
+    fixture(args.candidate, candidate, rel_sha if release else CANDIDATE)
     for name in ("systemctl", "sudo", "journalctl"):
         shim = root / name
         shim.write_text("#!/bin/sh\ntouch forbidden\nexit 1\n")
@@ -68,8 +84,8 @@ exec /usr/bin/curl "$@"
     if args.fault:
         if release:
             candidate.replace(live)
-            fixture(args.stable_415, root / "rollback/stable-3a51868", FALLBACK_SHA)
-        fault_drill(root, live, curl, args.fault, release)
+            fixture(fb_src, root / "rollback" / fb_name, fb_sha)
+        fault_drill(root, live, curl, args.fault, release, rel_sha, rel_commit, fb_sha)
         return
     fx = auth.setup_environment(root, candidate)
 
@@ -111,13 +127,13 @@ exec /usr/bin/curl "$@"
     srv.__enter__()
     try:
         if release:
-            env.update(EXPECTED_NEW_SHA=RELEASE_SHA, EXPECTED_NEW_COMMIT=RELEASE_COMMIT)
-            stable = root / "rollback/stable-3a51868"
-            run("deploy", BASE, False, "stable-3a51868")
+            env.update(EXPECTED_NEW_SHA=rel_sha, EXPECTED_NEW_COMMIT=rel_commit)
+            stable = root / "rollback" / fb_name
+            run("deploy", BASE, False, fb_name)
             fixture(args.current, stable, BASE)
-            run("deploy", BASE, False, "stable-3a51868")
-            fixture(args.stable_415, stable, FALLBACK_SHA)
-            run("rollback", BASE, False, "rollback requires v0.4.16")
+            run("deploy", BASE, False, fb_name)
+            fixture(fb_src, stable, fb_sha)
+            run("rollback", BASE, False, f"rollback requires {release}")
             run("check-modern", BASE, False, "MODERN_SHA")
             run("deploy", BASE, False, "candidate commit", EXPECTED_NEW_COMMIT=COMMIT)
             run("deploy", BASE, False, "CANDIDATE_SHA", EXPECTED_NEW_SHA=BASE)
@@ -128,22 +144,22 @@ exec /usr/bin/curl "$@"
             (root / "fail-health").touch()
             run("deploy", BASE, False, "restored health")
             require(srv.proc.wait(timeout=10) == 0, "non-graceful shutdown")
-            run("deploy", RELEASE_SHA)
+            run("deploy", rel_sha)
             staff(1)
             verify()
-            run("check-current", RELEASE_SHA)
+            run("check-current", rel_sha)
             (root / "fail-health").touch()
-            run("rollback", RELEASE_SHA, False, "restored health")
+            run("rollback", rel_sha, False, "restored health")
             verify()
-            run("rollback", FALLBACK_SHA)
+            run("rollback", fb_sha)
             verify()
-            run("rollback", FALLBACK_SHA, False, "already installed")
+            run("rollback", fb_sha, False, "already installed")
             (root / "fail-health").touch()
-            run("deploy", FALLBACK_SHA, False, "restored health")
+            run("deploy", fb_sha, False, "restored health")
             verify()
-            run("deploy", RELEASE_SHA)
+            run("deploy", rel_sha)
             verify()
-            run("deploy", RELEASE_SHA, False, "already installed")
+            run("deploy", rel_sha, False, "already installed")
             require(not (root / "forbidden").exists(), "unexpected system tool")
             print("RELEASE SWITCH PASS")
             return
@@ -187,10 +203,10 @@ exec /usr/bin/curl "$@"
         stop(live)
 
 
-def fault_drill(root, live, curl, fault, release):
-    original = RELEASE_SHA if release else BASE
-    commit = RELEASE_COMMIT if release else "999bb4273670e97168f9fd924d65a6edd97f05b6"
-    target = FALLBACK_SHA if release else OLD
+def fault_drill(root, live, curl, fault, release, rel_sha=None, rel_commit=None, fb_sha=None):
+    original = rel_sha if release else BASE
+    commit = rel_commit if release else "999bb4273670e97168f9fd924d65a6edd97f05b6"
+    target = fb_sha if release else OLD
     # The only copy of the baseline inside the app must be the running binary.
     if not release:
         (root / "rollback/stable-999bb42").unlink()
@@ -253,11 +269,14 @@ if __name__ == "__main__":
     parser.add_argument("--previous", type=Path)
     parser.add_argument("--modern", type=Path)
     parser.add_argument("--stable-415", type=Path, help="test the v0.4.16 release plan with official v0.4.15")
+    parser.add_argument("--stable-416", type=Path, help="test the v0.4.17 release plan with official v0.4.16")
     parser.add_argument("--fault", choices=("denied", "corrupt", "second-health"))
     options = parser.parse_args()
-    if options.stable_415 is None and not (options.previous and options.modern):
+    if options.stable_415 and options.stable_416:
+        parser.error("--stable-415 and --stable-416 are mutually exclusive")
+    if options.stable_415 is None and options.stable_416 is None and not (options.previous and options.modern):
         parser.error("archived rehearsal requires --previous and --modern")
-    if options.stable_415 and (options.previous or options.modern):
+    if (options.stable_415 or options.stable_416) and (options.previous or options.modern):
         parser.error("release rehearsal does not accept archived fallbacks")
     with tempfile.TemporaryDirectory() as sandbox:
         exercise(Path(sandbox).resolve(), options)

@@ -95,7 +95,7 @@ sessions, rank requests, score flags and replay hashes for changes. No installed
 The trust anchor is the SHA256 allowlist in `scripts/rollback-preflight.py`.
 Keep the checkout and migration files under trusted change control. The
 reviewed Linux builds include the v0.4.11 through v0.4.14 baselines and
-the official v0.4.15 and v0.4.16 binaries. Only the latter pair supports
+the official v0.4.15 through v0.4.17 binaries. Only those releases support
 restricted staff in this policy. Both historical v0.4.5-compat builds and v0.4.10 are revoked.
 v0.4.9, v0.4.8, v0.4.6-post-refactor and v0.3.1-compat are historical
 test artifacts. The gate rejects both groups even on an empty database or
@@ -133,6 +133,37 @@ The plan identifies the running build by SHA256 and checks the process
 and health commit before stopping it. Each switch stages the current build
 for automatic recovery if the target fails health or leaderboard checks.
 Forward-only migrations are disabled for this rehearsal.
+
+#### Linux v0.4.17 recovery rehearsal
+
+Use the reviewed preparation checkout for the gate and generator. Keep both
+release archives unchanged. Verify their outer and inner SHA256SUMS before
+staging. Use an archived policy directory and disposable data for this exercise.
+
+```bash
+python3 -B scripts/prepare-recovery.py --release v0.4.17 "$archived_site_dir" "$new_bundle_dir"
+(cd "$new_bundle_dir" && sha256sum -c SHA256SUMS && bash -n deploy-plan.sh)
+python3 -B scripts/test-round-c-switch.py --site "$archived_site_dir" \
+  --current "$baseline_0414" --candidate "$release_0417" --stable-416 "$release_0416"
+python3 -B scripts/test-round-b1-auth.py --candidate "$release_0417" \
+  --fallback "$release_0416" --with-backup-restore
+```
+
+Repeat the switch test with each of `--fault denied`, `--fault corrupt`
+and `--fault second-health`.
+
+| Role | Commit | Executable SHA-256 |
+|---|---|---|
+| Candidate v0.4.17 | `3377cf9c571cf00bb66179d60d7b0390e77c7d42` | `d127d1cdf9b13e40b5c90f18ec0d8a78f96f761fd7021b8c08928030eca026e9` |
+| Stable v0.4.16 | `7587336ae91587564c4ccf6a2a307afbd25daa4d` | `2e70086fa7b2d5068b8981105e281bf661751f0bf4a96628686c0f20999ccae9` |
+
+The `v0.4.17` plan requires an executable copy of `v0.4.16` at
+`rollback/stable-7587336` before a switch. The `check` and `deploy` routes
+accept the reviewed `v0.4.14` baseline or `v0.4.16` as the starting build;
+`check-current` and `rollback` only go from `v0.4.17` to `v0.4.16`. After
+switching to `v0.4.17` and confirming `/api/health`, recompute existing
+Ranked/Approved scores under the Akatsuki PP model with `--recalc-all-pp`
+(offline) or Owner-only `POST /api/admin/recalculate-all-pp`.
 
 #### Linux v0.4.16 recovery rehearsal
 
