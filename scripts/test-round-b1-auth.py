@@ -1114,19 +1114,17 @@ def run_identity_tests():
 
     with tempfile.TemporaryDirectory(prefix="b1-id-") as td:
         root = Path(td).resolve()
-        # ID01: Old 6-key pins JSON still accepted
+        # ID01: Old 6-key pins JSON accepted only for reviewed historical-a3 set
         old_pins = dict(a2.PINS)
-        old_pins["candidate"] = "1" * 64
-        old_pins["instrumented"] = "2" * 64
         pfile = root / "old.json"
         pfile.write_text(json.dumps(old_pins))
         try:
             loaded = a2.load_pins(pfile)
-            rec("ID01", loaded == old_pins, "legacy 6-key pins accepted")
+            rec("ID01", loaded == old_pins, "legacy 6-key reviewed historical-a3 pins accepted")
         except Exception as exc:
             rec("ID01", False, str(exc))
 
-        # ID02: New versioned B.1 sandbox inventory accepted with reviewed B.1 modern digest
+        # ID02: Versioned B.1 sandbox inventory accepted only for reviewed round-b1 set
         b1_map = getattr(a2, "REVIEWED_MODERN_COMPAT", None)
         if not isinstance(b1_map, dict) or "b1" not in b1_map or not a2.is_hex64(b1_map["b1"]):
             rec("ID02", False, "REVIEWED_MODERN_COMPAT['b1'] not yet defined in test-round-a2.py")
@@ -1135,17 +1133,12 @@ def run_identity_tests():
             b1_doc = {
                 "schema_version": "b1-sandbox-v1",
                 "modern_compat_revision": "b1",
-                "pins": {
-                    **a2.PINS,
-                    "candidate": "1" * 64,
-                    "instrumented": "2" * 64,
-                    "modern-compat": b1_map["b1"],
-                },
+                "pins": a2.identity.get_inventory("round-b1").pins(),
             }
             pfile.write_text(json.dumps(b1_doc))
             try:
                 loaded = a2.load_pins(pfile)
-                rec("ID02", loaded == b1_doc["pins"], "b1-sandbox-v1 inventory accepted")
+                rec("ID02", loaded == b1_doc["pins"], "b1-sandbox-v1 reviewed round-b1 inventory accepted")
             except Exception as exc:
                 rec("ID02", False, str(exc))
 
@@ -1194,19 +1187,13 @@ def run_identity_tests():
         except a2.Failure:
             rec("ID14", True, "arbitrary modern-compat digest rejected")
 
-        # ID04 / ID05: verify version/commit mismatch logic directly via wrapper script
+        # ID04 / ID05: verify version/commit mismatch logic without executing unreviewed binaries
+        cand_spec = a2.identity.get_inventory("historical-a3").artifacts["candidate"]
         for tid, out_str in (("ID04", "osu!RustMambo 9.9.9 (bad)"), ("ID05", "osu!RustMambo 0.4.14 (0000000000000000000000000000000000000000)")):
-            ver_bin = root / f"bin_{tid}.sh"
-            ver_bin.write_text(f"#!/usr/bin/env bash\necho '{out_str}'\n")
-            ver_bin.chmod(0o700)
-            vsha = sha256_file(ver_bin)
-            custom_pins = dict(a2.PINS, candidate=vsha)
-            stage_dir = root / f"stage_{tid}"
-            stage_dir.mkdir(parents=True, exist_ok=True)
             try:
-                a2.stage(ver_bin, "candidate", stage_dir, pins=custom_pins)
+                a2.identity.verify_version_output(out_str, cand_spec)
                 rec(tid, False, f"accepted {out_str}")
-            except a2.Failure as exc:
+            except a2.identity.IdentityError as exc:
                 rec(tid, "version or commit mismatch" in str(exc), f"rejected: {exc}")
 
         # ID16: Production rollback-preflight.py must NOT trust B.1 or A.3 digests

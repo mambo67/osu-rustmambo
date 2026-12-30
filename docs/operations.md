@@ -77,13 +77,67 @@ sessions, rank requests, score flags and replay hashes for changes. No installed
 
 The trust anchor is the SHA256 allowlist in `scripts/rollback-preflight.py`.
 Keep the checkout and migration files under trusted change control. The
-reviewed post-refactor QA candidate uses source commit `f6957db` and version
-0.4.6. The published v0.4.6 tag points at `6b3910e`, a different build.
-The v0.3.1-compat target uses `7cfffb6` with migrations through 0010. It cannot
-enforce restrictions. Legacy fallbacks also lack invite controls, persistent
-web sessions and anti-cheat review. A moderation check alone cannot establish
-full feature compatibility. The gate blocks v0.3.1-compat when restricted
-users or active web sessions exist. Vanilla-compat is only a test artifact.
+only operational entries are the four reviewed v0.4.11 through v0.4.14
+builds. Both historical v0.4.5-compat builds and v0.4.10 are revoked.
+v0.4.9, v0.4.8, v0.4.6-post-refactor and v0.3.1-compat are historical
+test artifacts. The gate rejects both groups even on an empty database or
+after an accidental merge back into `TARGETS`. Never authorize a release
+based on its version string or its ability to run migrations.
+
+Every approved artifact requires evidence for `replay_privacy`, including
+anonymous and authorized downloads for restricted Vanilla and RX scores.
+The flag defaults to false. The separate `restricted_staff` flag also defaults
+to false. If any restricted account holds Admin or Owner bits (mask 96),
+the four baseline builds are blocked. Preserve the account restrictions
+and select a reviewed build that enforces them. The rehearsal compares
+privileges across all users, even on schemas before migration 0007.
+
+To build an offline recovery bundle from an archived site policy directory
+without touching live files or overwriting existing directories, run:
+
+```bash
+python3 -B scripts/prepare-recovery.py "$archived_site_dir" "$new_bundle_dir"
+python3 -B scripts/test-round-c.py --site "$archived_site_dir"
+```
+
+The generated `deploy-plan.sh` leaves `CANDIDATE_SHA=""` and `MODERN_SHA=""`
+empty so forward deploys and modern rollbacks stay blocked until real release
+artifacts are separately reviewed, rehearsed, and pinned.
+
+The archived input is a flat directory containing the reviewed copies of
+`deploy-plan.sh`, `rollback-preflight.py` and `recovery_schema.py`. Use a new
+output directory outside the archive. Check `SHA256SUMS` inside the bundle.
+Only the plan and preflight are included. Preserve the local start script,
+off-site wrappers, schema helper and migration files. Review any drift in
+those files before using a bundle. Never synchronize the whole checkout.
+
+The plan identifies the running build by SHA256 and checks the process
+and health commit before stopping it. Each switch stages the current build
+for automatic recovery if the target fails health or leaderboard checks.
+Forward-only migrations are disabled for this rehearsal.
+
+| Action | Target |
+| --- | --- |
+| `check` / `deploy` | Reviewed candidate at `NEW_BIN` with matching `EXPECTED_NEW_SHA` and `EXPECTED_NEW_COMMIT` |
+| `check-current` / `rollback` from v0.4.14 baseline | `rollback/stable-8b5b5b4` (v0.4.13) |
+| `check-current` / `rollback` from other recognized builds | `rollback/stable-999bb42` (v0.4.14 baseline) |
+| `check-modern` / `rollback-modern` | `rollback/modern-compat-b1` |
+
+For the archived Round C fixture set, run the following on a Linux sandbox.
+
+```bash
+python3 -B scripts/test-round-c-switch.py --site "$archived_site_dir" \
+  --current "$baseline_0414" --previous "$baseline_0413" \
+  --candidate "$test_candidate" --modern "$test_modern"
+```
+
+The test verifies all four test digests and enables the candidate and Modern
+only in a disposable installation. Real release approval requires independent
+review of the final commit, version, each digest, restricted staff capability
+and the corresponding plan pins. Rehearse with the actual artifacts, regenerate
+and verify checksums after review, and take a fresh WAL-safe backup before
+any authorized change. If preflight blocks an older build, preserve restrictions
+and use a reviewed compatible build.
 
 An unknown digest blocks even with zero restricted users. A rebuild can produce
 a new digest. Before reviewing a new pin, establish its build provenance, check
@@ -91,6 +145,43 @@ the embedded migration checksums on a fresh database, and verify moderation
 behavior with normal and restricted accounts in isolation. Review the digest
 and capability together. Never import these claims from a caller-supplied
 manifest. The reviewed sandbox build is not an approval to deploy.
+
+The recovery CI job uses a synthetic plan with text files and simulated
+processes. It checks bundle generation and failure handling without access
+to a site archive. Run `python3 -B scripts/test-round-c.py` and
+`python3 -B scripts/test-round-c-faults.py` to repeat those checks. For the
+real loopback drill, repeat the switch command above with each of
+`--fault denied`, `--fault corrupt` and `--fault second-health`.
+
+#### Emergency recovery after a failed switch
+
+Before stopping the server the plan verifies a separate copy of the running
+executable under `.stage.*/emergency/` beside the live binary. The private
+directory contains `original`, `commit` and `SHA256SUMS`. Allow space for the
+candidate and two copies of the current binary. A successful switch or
+verified automatic restore removes the stage. The command still exits with
+an error after a failed switch even when the original was restored.
+
+1. If the log reports `RECOVERY REQUIRED`, preserve the entire named stage.
+   A failed restore may leave the service stopped or running without verified
+   health. Check the service manager, running executable and health before
+   retrying. Isolate traffic and stop writers under the approved maintenance
+   procedure. Do not assume a particular binary is currently installed.
+2. In the reported emergency directory run `sha256sum -c SHA256SUMS`.
+   Independently compare the digest of `original` and the contents of
+   `commit` to the reviewed release inventory. If any check fails, retain
+   the evidence and obtain a separately verified artifact.
+3. Preserve the current database and files with a fresh WAL-safe backup.
+   Repeat the preflight and isolated migration rehearsal against the current
+   database using the verified absolute path to `original`. Resolve a missing
+   or denied policy before installing anything. The retained copy grants
+   no authority to override a block.
+4. After approval, keep the emergency copy intact. Stage a separate verified
+   executable on the live filesystem, verify the staged digest, and replace
+   the stopped service binary atomically. Use the original service manager.
+   Verify process digest, health commit, leaderboards, restricted replay access
+   and web sessions before reopening traffic. Preserve the stage until the
+   incident is resolved. This directory does not replace a data backup.
 
 #### Recovery procedure
 
@@ -111,13 +202,18 @@ manifest. The reviewed sandbox build is not an approval to deploy.
    copy, verify migration history and enforcement, and test restart and reads
    in isolation. Reopen access only after verification and separate approval.
 
-Supply both historical builds and the retired and patched artifacts for the full behavioral suite. Omitting paths skips
+Supply a reviewed baseline and a historical fallback such as v0.4.9, plus
+the retired and patched Modern artifacts. Omitting paths skips
 the corresponding artifact checks. The technical compatibility harness
 `scripts/test-rx-rollback.py` is a separate synthetic-data test. It deliberately
 exercises older behavior and does not authorize a rollback.
 
 ```bash
-python3 -B scripts/test-rollback-preflight.py --candidate "$candidate" --fallback "$stable_compat" --retired-modern "$retired_modern" --sandbox-modern "$patched_modern"
+# Modern A.3
+python3 -B scripts/test-rollback-preflight.py --candidate "$baseline_0414" --fallback "$live_049" --retired-modern "$retired_modern" --sandbox-modern "$patched_modern_a3" --modern-revision a3
+
+# Modern B.1
+python3 -B scripts/test-rollback-preflight.py --candidate "$baseline_0414" --fallback "$live_049" --retired-modern "$retired_modern" --sandbox-modern "$patched_modern_b1" --modern-revision b1
 ```
 
 #### Modern fallback privacy checks
@@ -163,8 +259,23 @@ from pathlib import Path
 distinct, shared = runpy.run_path("scripts/test-round-a11-crash.py")["load_fixtures"]()
 Path(sys.argv[1]).write_text(json.dumps(dict(distinct=distinct, shared=shared)))
 PY
-python3 -B scripts/test-round-a2.py --bin-dir "$bin_dir" --fixtures-json "$fixtures"
+# Historical Round B.1.1 matrix (direct CLI, no external wrapper)
+python3 -B scripts/test-round-a2.py --inventory round-b11 --bin-dir "$bin_dir_b11" --fixtures-json "$fixtures"
+
+# Round C matrix (named inventory or in-repo versioned JSON)
+python3 -B scripts/test-round-a2.py --inventory round-c --bin-dir "$bin_dir_c" --fixtures-json "$fixtures"
+python3 -B scripts/test-round-a2.py --pins-json scripts/inventories/round-c.json --bin-dir "$bin_dir_c" --fixtures-json "$fixtures"
+
+# Offline CI identity controls (C2-I01..I20, C2-M01..M20, C21-R01..R20, C21-M01..M30)
+python3 -B scripts/test-round-c2-identity.py
+python3 -B scripts/test-round-c21-identity.py
 ```
+
+All inventory loaders (`test-round-a2.py` CLI `--pins-json` and legacy
+`load_pins()`) validate the complete 6-role artifact set against a reviewed
+inventory, reject duplicate JSON keys, reject cross-revision mixing, and forbid
+arbitrary digest overrides. CLI binary checks always verify role, file type,
+and SHA-256 on the staged copy before executing `--version`.
 
 For a focused check append `--case M03 --case M11`. Exit 2 reports a privacy
 block. Any nonzero exit requires investigation. A passing test grants no
@@ -208,16 +319,13 @@ SIGTERM on v0.4.9. Disconnect SSE clients before stopping v0.4.8 since that
 version predates the shutdown fix. The v0.4.5 compatibility build supports
 replay download but lacks the newer viewer and SSE.
 
-The deployment drill verifies the base helper SHA256 before applying
-`deploy/v0.4.9-recovery.patch` to a private copy. It tests standalone mode,
-a failed health check, a denied restore after a failed switch, a wrong commit, a modified binary and the previous-release
-rollback. The historical modern route must now be blocked before stopping the server. A failed forward switch restores the staged v0.4.9 binary.
-If policy blocks recovery, the service remains stopped for manual recovery.
-The only remaining rollback target in that drill is `rollback/stable-385abe6`. The patch and the matching preflight files must be
-reviewed together before any installation. The plan requires a running
-v0.4.9 instance and the pinned hashes. It is specific to this release.
-After a successful switch, review a new plan for the new live identity.
-The drill does not exercise systemd or install any files on a live server.
+The historical deployment drill verifies the base plan and applies
+`deploy/v0.4.9-recovery.patch` in a disposable directory. Current policy
+must refuse the historical switches before shutdown. The technical v0.4.8
+drill then uses the checksum-pinned policy from local Git commit `41c61c3`
+inside that directory only. Keep the commit available locally. Never install
+the archived policy. These tests exercise standalone mode and grant no
+operational approval.
 
 #### Off-site recovery
 

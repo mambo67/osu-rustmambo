@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline behavioral checks. Pass both reviewed builds for the release matrix."""
+"""Offline behavioral checks. Pass a reviewed candidate and historical fallback for the release matrix."""
 import argparse
 import contextlib
 import hashlib
@@ -18,11 +18,15 @@ from unittest import mock
 import recovery_schema
 
 HERE = Path(__file__).resolve().parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+import test_identity as identity
 CHECK = HERE / "rollback-preflight.py"
 SQL = sorted((HERE.parent / "crates/core/migrations").glob("*.sql"))
 GATE = runpy.run_path(str(CHECK))
 BUILDS = None
 MODERN = RETIRED = SANDBOX_MODERN = None
+MODERN_REVISION = "a3"
 PIN = "7cfffb65796f616287cb91b2c93e633e6a16eb4e"
 
 
@@ -92,22 +96,45 @@ class Preflight(unittest.TestCase):
             self.skipTest("supply --candidate and --fallback for the real binary checks")
         return BUILDS
 
+    def check_retired(self, path, *options):
+        self.assertIn(hashlib.sha256(path.read_bytes()).hexdigest(), GATE["HISTORICAL"])
+        output = self.check(path, 2, *options)
+        self.assertIn("unreviewed target digest", output)
+        self.assertNotIn("REHEARSED", output)
+
+    def test_session_and_restriction_capabilities(self):
+        # Exercise independent capabilities without trusting any historical file.
+        target = GATE["Target"]("fixture", False, False, replay_privacy=True)
+        with mock.patch.dict(GATE["check"].__globals__, identify=lambda *_: target), \
+                contextlib.redirect_stdout(io.StringIO()):
+            GATE["check"](self.path, None)
+            self.db.execute("UPDATE users SET restricted=1 WHERE id=2")
+            with self.assertRaisesRegex(GATE["Blocked"], "restrictions"):
+                GATE["check"](self.path, None)
+            self.db.execute("UPDATE users SET restricted=0 WHERE id=2")
+            self.db.execute("INSERT INTO web_sessions(token_hash,user_id,expires_at) "
+                            "VALUES('test',2,datetime('now','+1 day'))")
+            with self.assertRaisesRegex(GATE["Blocked"], "sessions"):
+                GATE["check"](self.path, None)
+            self.db.execute("UPDATE web_sessions SET expires_at='2000-01-01'")
+            GATE["check"](self.path, None)
+
     def test_restriction_policy_wal_and_privacy(self):
         candidate, fallback = self.real_builds()
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.execute("PRAGMA wal_autocheckpoint=0")
-        self.check(fallback, 0)
+        self.check_retired(fallback)
         self.db.execute("UPDATE users SET restricted=1 WHERE id=2")
         self.db.execute("""INSERT INTO admin_audit_logs(actor_id, action, target_type, target_id)
                            VALUES(1, 'restrict_user', 'user', '2')""")
         self.assertTrue(Path(str(self.path) + "-wal").stat().st_size)
         before = list(self.db.iterdump())
-        self.assertIn("restricted_users=1", self.check(fallback, 2, "--rehearse"))
+        self.check_retired(fallback, "--rehearse")
         self.assertIn("restricted_users=1", self.check(candidate, 0, "--rehearse"))
         self.assertEqual(before, list(self.db.iterdump()))
         self.db.execute("UPDATE users SET restricted=1 WHERE id=1")
-        self.assertIn("restricted_users=2", self.check(fallback, 2))
-        self.check(candidate, 0)
+        self.check_retired(fallback)
+        self.assertIn("restricted_users=2", self.check(candidate, 0))
 
     def test_exact_artifact_identity(self):
         candidate, fallback = self.real_builds()
@@ -169,11 +196,10 @@ class Preflight(unittest.TestCase):
                 if version >= 9:
                     self.db.execute("INSERT INTO web_sessions(token_hash,user_id,expires_at) VALUES('qa',2,'2099-01-01')")
                 original = self.path.read_bytes()
-                if version >= 9:
-                    self.check(fallback, 2, "--rehearse")
-                for target in ((candidate,) if version >= 9 else (candidate, fallback)):
-                    self.assertIn("REHEARSED", self.check(target, 0, "--rehearse"))
-                    self.assertEqual(self.path.read_bytes(), original)
+                self.check_retired(fallback, "--rehearse")
+                self.assertEqual(self.path.read_bytes(), original)
+                self.assertIn("REHEARSED", self.check(candidate, 0, "--rehearse"))
+                self.assertEqual(self.path.read_bytes(), original)
                 if version >= 7:
                     self.db.execute("UPDATE users SET restricted=1 WHERE id=2")
                     self.check(fallback, 2, "--rehearse")
@@ -185,10 +211,10 @@ class Preflight(unittest.TestCase):
         self.db.execute("PRAGMA wal_autocheckpoint=0")
         self.db.execute("""INSERT INTO web_sessions(token_hash,user_id,expires_at)
                         VALUES('privateHash',2,datetime('now','+1 day'))""")
-        self.check(legacy, 2, "--rehearse")
+        self.check_retired(legacy, "--rehearse")
         self.check(candidate, 0, "--rehearse")
         self.db.execute("UPDATE web_sessions SET expires_at='2000-01-01'")
-        self.check(legacy, 0)
+        self.check_retired(legacy)
 
     def test_retired_modern_is_blocked(self):
         if not RETIRED:
@@ -220,18 +246,32 @@ class Preflight(unittest.TestCase):
                 if SANDBOX_MODERN:
                     # Prove the policy blocks the artifact before running a separate
                     # migration test on an independently pinned, disposable copy.
+                    spec = identity.resolve_modern_spec(MODERN_REVISION)
+                    cand_sha = hashlib.sha256(BUILDS[0].read_bytes()).hexdigest() if BUILDS else None
                     output = self.check(artifact, 2, "--rehearse")
                     self.assertIn("unreviewed target digest", output)
                     self.assertNotIn("REHEARSED", output)
-                    matrix = runpy.run_path(str(HERE / "test-round-a2.py"))
+                    rx = runpy.run_path(str(HERE / "test-rx-rollback.py"))
                     with tempfile.TemporaryDirectory(dir=self.root) as tmp:
                         root = Path(tmp)
-                        build = matrix["stage"](artifact, "modern-compat", root)
+                        identity.stage_artifact(
+                            artifact,
+                            spec,
+                            root,
+                            lambda cmd, probe_tmp: rx["command"](cmd, probe_tmp),
+                            other_sha=cand_sha,
+                        )
+                        staged = root / spec.role
+                        print(
+                            f"artifact={spec.role} revision={spec.revision} "
+                            f"sha256={spec.sha256} version={spec.version} commit={spec.commit}",
+                            flush=True,
+                        )
                         (root / "data").mkdir()
                         with contextlib.closing(sqlite3.connect(root / "data/osu_aio.db")) as db:
                             self.db.backup(db)
                         expected = GATE["moderation_digest"](self.db, version)
-                        GATE["rehearse"](root, build.path, expected)
+                        GATE["rehearse"](root, staged, expected)
                 else:
                     output = self.check(artifact, 0, "--rehearse")
                     self.assertIn("target=v0.4.5-compat", output)
@@ -245,8 +285,8 @@ class Preflight(unittest.TestCase):
             file.write(b"changed")
         self.check(changed, 2, "--rehearse")
         if SANDBOX_MODERN:
-            with self.assertRaisesRegex(matrix["Failure"], "IDENTITY FAIL"):
-                matrix["stage"](changed, "modern-compat", self.root)
+            with self.assertRaisesRegex(identity.IdentityError, "IDENTITY FAIL"):
+                identity.verify_binary_pre_exec(changed, identity.resolve_modern_spec(MODERN_REVISION))
 
     def test_block_never_launches_a_child(self):
         _, fallback = self.real_builds()
@@ -262,6 +302,7 @@ class Preflight(unittest.TestCase):
         candidate, fallback = self.real_builds()
         binary = self.root / "target"
         shutil.copy(candidate, binary)
+        binary.chmod(0o700)  # The test swaps the source even for read-only input artifacts.
         self.db.execute("UPDATE users SET restricted=1 WHERE id=2")
         real_run = subprocess.run
 
@@ -365,8 +406,15 @@ if __name__ == "__main__":
     modern = parser.add_mutually_exclusive_group()
     modern.add_argument("--modern", type=Path)
     modern.add_argument("--sandbox-modern", type=Path)
+    parser.add_argument("--modern-revision", default="a3",
+                        help="reviewed sandbox modern-compat revision (a3 or b1)")
     parser.add_argument("--retired-modern", type=Path)
     args = parser.parse_args()
+    try:
+        identity.resolve_modern_spec(args.modern_revision)
+    except identity.IdentityError as exc:
+        parser.error(str(exc))
+    MODERN_REVISION = args.modern_revision
     SANDBOX_MODERN = args.sandbox_modern.absolute() if args.sandbox_modern else None
     RETIRED = args.retired_modern.absolute() if args.retired_modern else None
     MODERN = args.modern.absolute() if args.modern else None
