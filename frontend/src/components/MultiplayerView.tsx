@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { fetchMatch, fetchMatches, fetchMultiplayerRooms } from "../api";
-import { useI18n } from "../i18n";
+import { t } from "../i18n";
 import type { MatchHistoryDetail, MatchHistoryEntry, MultiplayerRoom } from "../types";
 import { formatMods } from "../utils";
 import { CountryChip } from "./Badges";
@@ -30,7 +30,6 @@ export function MultiplayerView({
   onOpenPlayer,
   onOpenMap,
 }: MultiplayerViewProps) {
-  const { t } = useI18n();
   const [rooms, setRooms] = useState<MultiplayerRoom[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [loaded, setLoaded] = useState(false);

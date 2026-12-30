@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { searchPlayers } from "../api";
-import { useI18n } from "../i18n";
+import { t } from "../i18n";
 import type { PlayerMatch } from "../types";
 import { CountryChip, RoleBadge } from "./Badges";
 
@@ -10,7 +10,6 @@ interface Props {
 }
 
 export function PlayerSearch({ onSelect, avatar }: Props) {
-  const { t } = useI18n();
   const [text, setText] = useState("");
   const [open, setOpen] = useState(false);
   const [players, setPlayers] = useState<PlayerMatch[]>([]);

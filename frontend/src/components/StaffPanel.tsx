@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { adminStatusMessageClass } from "../admin";
 import { setLiveAnnouncement } from "../api";
-import { useI18n } from "../i18n";
+import { t } from "../i18n";
 import { ReplayViewerModal } from "./ReplayViewerModal";
 import type {
   AdminBusy,
@@ -76,7 +76,6 @@ export function StaffPanel({
   onQueueResolved,
 }: StaffPanelProps) {
   const busy = adminBusy !== null;
-  const { t } = useI18n();
   const [announcement, setAnnouncement] = useState(currentAnnouncement ?? "");
   const [rankRequests, setRankRequests] = useState<RankRequestRow[]>([]);
   const [flags, setFlags] = useState<ScoreFlagRow[]>([]);

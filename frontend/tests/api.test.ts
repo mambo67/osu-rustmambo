@@ -252,3 +252,50 @@ test("loadDashboardResults requests rx=1 leaderboard and recent scores when rx i
   assert.ok(seenUrls.includes("http://test.local/api/leaderboard?mode=0&limit=50&rx=1"));
   assert.ok(seenUrls.includes("http://test.local/api/scores/recent?limit=5&rx=1"));
 });
+
+test("dashboard timeout cancels a stalled body but keeps healthy endpoints", async () => {
+  const results = await loadDashboardResults(0, {
+    timeoutMs: 30,
+    fetcher: async (url, init) => {
+      if (url !== "/api/stats") return jsonResponse([]);
+      return new Response(new ReadableStream({
+        start(stream) {
+          init!.signal!.addEventListener("abort", () => stream.error(init!.signal!.reason));
+        },
+      }));
+    },
+  });
+  assert.equal(results.stats.ok, false);
+  assert.equal(results.stats.error.kind, "timeout");
+  assert.equal(results.leaderboard.ok, true);
+  assert.match(dashboardViewFromResults(results).warnings.join(" "), /timed out/);
+});
+
+test("cancelling a dashboard refresh stops every in-flight fetch", async () => {
+  const controller = new AbortController();
+  let cancelled = 0;
+  const pending = loadDashboardResults(0, {
+    signal: controller.signal,
+    fetcher: (_, init) => new Promise((_, reject) => {
+      init!.signal!.addEventListener("abort", () => {
+        cancelled++;
+        reject(init!.signal!.reason);
+      });
+    }),
+  });
+  controller.abort();
+  const results = await pending;
+  assert.equal(cancelled, 5);
+  for (const result of Object.values(results)) {
+    assert.equal(result.ok, false);
+    assert.equal(result.error.kind, "aborted");
+  }
+});
+
+test("already cancelled requests respect the RequestInit signal", async () => {
+  const result = await fetchApiJson("data:application/json,{}", {
+    init: { signal: AbortSignal.abort() },
+  });
+  assert.equal(result.ok, false);
+  assert.equal(result.error.kind, "aborted");
+});

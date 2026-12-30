@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { loadBeatmap } from "../api";
-import { useI18n } from "../i18n";
+import { t } from "../i18n";
 import type { BeatmapBoard } from "../types";
 import {
   RULESET_TABS,
@@ -29,7 +29,6 @@ interface Props {
 }
 
 export function BeatmapView({ md5, mode, rx, onMode, onOpenDifficulty, onPlayer, onBack, viewerToken }: Props) {
-  const { t } = useI18n();
   const [data, setData] = useState<BeatmapBoard | null>(null);
   const [error, setError] = useState("");
   const [notCached, setNotCached] = useState(false);

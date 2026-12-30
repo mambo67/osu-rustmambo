@@ -1,6 +1,6 @@
 import { useState, type FormEvent } from "react";
 import { readResponseJson } from "../api";
-import { useI18n } from "../i18n";
+import { t } from "../i18n";
 import type { ServerStats } from "../types";
 
 interface AuthCardProps {
@@ -56,10 +56,9 @@ export function AuthCard({
   onStatusMsg,
   onSubmit,
 }: AuthCardProps) {
-  const { t } = useI18n();
   const [resetBusy, setResetBusy] = useState(false);
   return (
-    <section className="card">
+    <section className="card sign-in">
       <div className="tabs">
         <button
           type="button"

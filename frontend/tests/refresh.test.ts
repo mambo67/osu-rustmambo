@@ -18,7 +18,7 @@ async function until(check: () => boolean) {
   assert.fail("Expected UI update did not arrive");
 }
 
-function app(t: test.TestContext, route: string) {
+function app(t: test.TestContext, route: string, intercept?: (url: string, init: RequestInit) => Promise<Response> | undefined) {
   const { window } = new JSDOM('<div id="root"></div>', {
     url: "https://mock.invalid/?" + route, runScripts: "outside-only",
   });
@@ -29,6 +29,8 @@ function app(t: test.TestContext, route: string) {
   window.Headers = Headers;
   window.fetch = async (url: string, init: RequestInit) => {
     calls.push(url);
+    const pending = intercept?.(url, init);
+    if (pending) return pending;
     if (url.endsWith("/status")) {
       beatmap.status = JSON.parse(String(init.body)).status;
       return Response.json({ beatmap });
@@ -91,4 +93,21 @@ test("refresh and admin status edits reload the open RX map", async t => {
   change(selector, "5");
   await until(() => doc.querySelector(".map-status")?.textContent === "Loved");
   assert.ok(calls.includes(url));
+});
+
+test("switching modes aborts the pending board without flashing an error", async t => {
+  let aborted = false;
+  const { calls, doc } = app(t, "", (url, init) => {
+    if (!url.includes("/leaderboard?") || url.includes("rx=1")) return;
+    return new Promise<Response>((_, reject) => {
+      init.signal!.addEventListener("abort", () => {
+        aborted = true;
+        reject(init.signal!.reason);
+      });
+    });
+  });
+  await until(() => calls.some(url => url.includes("/leaderboard?")));
+  doc.querySelector<HTMLButtonElement>(".tab-rx")!.click();
+  await until(() => aborted && calls.some(url => url.includes("rx=1")) && !doc.querySelector(".skeleton-stack"));
+  assert.doesNotMatch(doc.body.textContent ?? "", /request was cancelled|Leaderboard unavailable/i);
 });

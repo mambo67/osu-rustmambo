@@ -1616,6 +1616,7 @@ pub(crate) async fn check<'a>(
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
     fn temp_replays(label: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "osu_ra_unit_{label}_{}_{}",
@@ -1729,6 +1730,7 @@ mod tests {
 mod h1_tests {
     use super::*;
 
+    #[cfg(unix)]
     struct RestorePerm(PathBuf, u32);
     #[cfg(unix)]
     impl Drop for RestorePerm {
@@ -1759,6 +1761,7 @@ mod h1_tests {
         (root, cfg, db)
     }
 
+    #[cfg(unix)]
     async fn seed_score(db: &Database, md5: &str, hash: &str) -> i64 {
         db.save_score_and_update_stats(&osu_aio_core::NewScoreInput {
             user_id: 2,
@@ -2099,6 +2102,7 @@ mod h3_tests {
     use std::sync::Arc;
     use tokio::sync::Barrier;
 
+    #[cfg(unix)]
     struct RestorePerm(PathBuf, u32);
     #[cfg(unix)]
     impl Drop for RestorePerm {
@@ -3527,6 +3531,7 @@ pub(crate) mod test_hooks {
         }
     }
 
+    #[cfg(unix)]
     pub(crate) fn set_after_replay_read_lstat(f: impl FnOnce() + Send + 'static) {
         state()
             .lock()
@@ -3545,6 +3550,7 @@ pub(crate) mod test_hooks {
         }
     }
 
+    #[cfg(unix)]
     pub(crate) fn set_after_replay_read_open(f: impl FnOnce() + Send + 'static) {
         state()
             .lock()

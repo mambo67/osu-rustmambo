@@ -3,6 +3,8 @@ import { FormEvent, useCallback, useEffect, useRef, useState } from "react";
 import { isExpiredSessionStatus } from "./admin";
 import {
   dashboardViewFromResults,
+  describeApiFailure,
+  fetchDashboardJson,
   loadDashboardResults,
   readResponseJson,
 } from "./api";
@@ -127,6 +129,10 @@ export default function App() {
   const [boardError, setBoardError] = useState<string | null>(null);
   const [dashboardWarnings, setDashboardWarnings] = useState<string[]>([]);
   const [recentUnavailable, setRecentUnavailable] = useState(false);
+  const dashboardRequest = useRef<AbortController | null>(null);
+  const statsRequest = useRef<AbortController | null>(null);
+  const [statsWarning, setStatsWarning] = useState("");
+  const statsRevision = useRef(0);
   const dashboardRequestId = useRef(0);
   const manualRefreshId = useRef(0);
 
@@ -238,6 +244,20 @@ export default function App() {
     }
   }, []);
 
+  const refreshStats = useCallback(async () => {
+    statsRequest.current?.abort();
+    const controller = new AbortController();
+    statsRequest.current = controller;
+    statsRevision.current++;
+    const result = await fetchDashboardJson<ServerStats>("/api/stats", {
+      signal: controller.signal,
+    });
+    if (controller.signal.aborted) return;
+    statsRequest.current = null;
+    if (result.ok) setStats(result.data);
+    setStatsWarning(result.ok ? "" : "Server statistics unavailable: " + describeApiFailure(result.error));
+  }, []);
+
   const refreshData = useCallback(
     async (
       selectedMode: number,
@@ -245,6 +265,13 @@ export default function App() {
       selectedRx: boolean,
       selectedCountry = "",
     ) => {
+      if (silent && (dashboardRequest.current || statsRequest.current)) return;
+      dashboardRequest.current?.abort();
+      statsRequest.current?.abort();
+      statsRequest.current = null;
+      const controller = new AbortController();
+      dashboardRequest.current = controller;
+      const revision = statsRevision.current;
       const manualId = silent ? null : ++manualRefreshId.current;
       if (!silent) {
         setRefreshing(true);
@@ -253,47 +280,54 @@ export default function App() {
 
       try {
         const results = await loadDashboardResults(selectedMode, {
+          signal: controller.signal,
           rx: selectedMode === 0 && selectedRx,
           country: selectedCountry || undefined,
         });
-      if (requestId !== dashboardRequestId.current) return;
+        if (requestId !== dashboardRequestId.current) return;
 
-      const view = dashboardViewFromResults(results);
-      setServerOnline(view.serverOnline);
-      setStats(view.stats);
-      setLeaderboard(view.leaderboard);
-      setOnline(view.online);
-      setRecentActivity(view.recentActivity);
-      setBoardError(view.boardError);
-      setDashboardWarnings(view.warnings);
-      setRecentUnavailable(view.recentUnavailable);
-      if (view.serverOnline) {
-        setLastUpdated(
-          new Date().toLocaleTimeString([], {
-            hour: "2-digit",
-            minute: "2-digit",
-            second: "2-digit",
-          }),
+        const view = dashboardViewFromResults(results, false);
+        setServerOnline(view.serverOnline);
+        if (revision === statsRevision.current) {
+          setStats(view.stats);
+          setStatsWarning(results.stats.ok ? "" : "Server statistics unavailable: " + describeApiFailure(results.stats.error));
+        }
+        setLeaderboard(view.leaderboard);
+        setOnline(view.online);
+        setRecentActivity(view.recentActivity);
+        setBoardError(view.boardError);
+        setDashboardWarnings(view.warnings);
+        setRecentUnavailable(view.recentUnavailable);
+        if (view.serverOnline) {
+          setLastUpdated(
+            new Date().toLocaleTimeString([], {
+              hour: "2-digit",
+              minute: "2-digit",
+              second: "2-digit",
+            }),
+          );
+        }
+      } catch (err) {
+        if (requestId !== dashboardRequestId.current) return;
+        setServerOnline(false);
+        setLeaderboard([]);
+        setRecentActivity([]);
+        setRecentUnavailable(true);
+        setBoardError(
+          err instanceof Error ? err.message : "Unable to reach server API",
         );
+      } finally {
+        if (dashboardRequest.current === controller) dashboardRequest.current = null;
+        if (requestId === dashboardRequestId.current) {
+          setLoadedTab(resolveRulesetTab(selectedMode, selectedRx).key);
+        }
+        if (manualId !== null && manualId === manualRefreshId.current) {
+          setRefreshing(false);
+        }
       }
-    } catch (err) {
-      if (requestId !== dashboardRequestId.current) return;
-      setServerOnline(false);
-      setLeaderboard([]);
-      setRecentActivity([]);
-      setRecentUnavailable(true);
-      setBoardError(
-        err instanceof Error ? err.message : "Unable to reach server API",
-      );
-    } finally {
-      if (requestId === dashboardRequestId.current) {
-        setLoadedTab(resolveRulesetTab(selectedMode, selectedRx).key);
-      }
-      if (manualId !== null && manualId === manualRefreshId.current) {
-        setRefreshing(false);
-      }
-    }
-  }, []);
+    },
+    [],
+  );
 
   const loadMe = useCallback(
     async (activeToken: string) => {
@@ -377,6 +411,11 @@ export default function App() {
 
   useEffect(() => {
     void refreshData(mode, false, rx, leaderboardCountry);
+    return () => {
+      dashboardRequestId.current++;
+      dashboardRequest.current?.abort();
+      statsRequest.current?.abort();
+    };
   }, [mode, rx, leaderboardCountry, refreshData, refreshRevision]);
 
   useEffect(() => {
@@ -532,7 +571,7 @@ export default function App() {
         rx={rx}
         refreshing={refreshing}
         boardError={boardError}
-        dashboardWarnings={dashboardWarnings}
+        dashboardWarnings={statsWarning ? [statsWarning, ...dashboardWarnings] : dashboardWarnings}
         dismissedAnnouncement={dismissedAnnouncement}
         avatar={avatar}
         onCloseProfile={closeProfile}
@@ -674,22 +713,10 @@ export default function App() {
               onDismissResetToken={() => setIssuedResetToken(null)}
               token={token}
               currentAnnouncement={stats?.live_announcement}
-              onAnnouncementChanged={() => {
-                fetch("/api/stats")
-                  .then((r) => (r.ok ? r.json() : null))
-                  .then((d) => {
-                    if (d) setStats(d);
-                  })
-                  .catch(() => {});
-              }}
+              onAnnouncementChanged={refreshStats}
               onQueueResolved={() => {
                 if (token) void loadStaffData(token);
-                fetch("/api/stats")
-                  .then((r) => (r.ok ? r.json() : null))
-                  .then((d) => {
-                    if (d) setStats(d);
-                  })
-                  .catch(() => {});
+                void refreshStats();
               }}
             />
           )}

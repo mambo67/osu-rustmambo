@@ -76,7 +76,7 @@ pub fn is_valid_discord_webhook_url(url: &str) -> bool {
 impl Default for ServerConfig {
     fn default() -> Self {
         Self {
-            server_name: "osu!RustMambo".to_string(),
+            server_name: "RustMambo".to_string(),
             host: "127.0.0.1".to_string(),
             port: 8080,
             domain: "localhost".to_string(),

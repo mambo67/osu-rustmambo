@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { changePassword, updateProfile } from "../api";
-import { useI18n } from "../i18n";
+import { t } from "../i18n";
 import type { AuthUser } from "../types";
 
 interface Props {
@@ -18,7 +18,6 @@ export function AccountSettings({
   onUpdated,
   onDeleted,
 }: Props) {
-  const { t } = useI18n();
   const [bio, setBio] = useState(initialBio);
   const [country, setCountry] = useState(initialCountry);
   const [profileBusy, setProfileBusy] = useState(false);

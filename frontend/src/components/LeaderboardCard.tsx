@@ -1,4 +1,4 @@
-import { useI18n } from "../i18n";
+import { t } from "../i18n";
 import { ClanTag, CountryChip, RoleBadge } from "./Badges";
 import { ScoreCard } from "./ScoreCard";
 import type { LeaderboardRow, RecentScoreActivity } from "../types";
@@ -45,15 +45,15 @@ export function LeaderboardCard({
   onOpenProfile,
   onOpenMap,
 }: LeaderboardCardProps) {
-  const { t } = useI18n();
   const activeTab = resolveRulesetTab(mode, rx);
 
   return (
     <>
-      <section className="card">
+      <section className="card rankings">
         <div className="section-head" style={{ marginBottom: 12 }}>
           <div>
             <h2 style={{ margin: 0, fontSize: 18 }}>
+              <svg className="cup" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 3h10v6a5 5 0 0 1-10 0ZM7 5H3q0 7 5 7m9-7h4q0 7-5 7m-4 2v6m-5 1h10"/></svg>
               {activeTab.isRelax ? t("rxLeaderboardTitle") : t("globalLeaderboard")}
             </h2>
             <div className="muted">
@@ -169,8 +169,7 @@ export function LeaderboardCard({
                   <tr>
                     <td colSpan={6}>
                       <div className="empty-state">
-                        No ranked players in {activeTab.label} yet — register an account
-                        and submit a score!
+                        {`No ranked players in ${activeTab.label} yet — register an account and submit a score!`}
                       </div>
                     </td>
                   </tr>

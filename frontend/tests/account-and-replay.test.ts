@@ -63,7 +63,7 @@ interface CanvasCall {
 function app(
   t: test.TestContext,
   handler: FetchHandler,
-  opts: { url?: string; token?: string } = {},
+  opts: { url?: string; token?: string; legacyLanguage?: string } = {},
 ) {
   const { window } = new JSDOM('<div id="root"></div>', {
     url: opts.url ?? "https://mock.invalid/",
@@ -136,6 +136,7 @@ function app(
     return Response.json([]);
   }) as typeof window.fetch;
 
+  if (opts.legacyLanguage) window.localStorage.setItem("osu_lang", opts.legacyLanguage);
   window.eval(code);
   return { doc, window, canvasCalls, objectUrls, revokedUrls };
 }
@@ -464,7 +465,7 @@ test("AccountSettings exports account JSON and deletes account", async (t) => {
 
   // Export Data fetches with Bearer auth and creates a blob URL.
   const exportBtn = [...doc.querySelectorAll(".profile-section button")].find((b) =>
-    /Export Data|ส่งออกข้อมูล/.test(b.textContent ?? ""),
+    /Export Data/.test(b.textContent ?? ""),
   ) as HTMLButtonElement | undefined;
   assert.ok(exportBtn, "Export Data button should exist");
   exportBtn.click();
@@ -475,7 +476,7 @@ test("AccountSettings exports account JSON and deletes account", async (t) => {
   setInputValue(window, doc.querySelector('input[aria-label="Confirm username"]') as HTMLInputElement, "Alice");
   setInputValue(window, doc.querySelector('input[aria-label="Delete password"]') as HTMLInputElement, "password123");
   const deleteBtn = [...doc.querySelectorAll(".profile-section button")].find((b) =>
-    /Delete Account|ลบบัญชี/.test(b.textContent ?? ""),
+    /Delete Account/.test(b.textContent ?? ""),
   ) as HTMLButtonElement | undefined;
   assert.ok(deleteBtn, "Delete Account button should exist");
   deleteBtn.click();
@@ -591,10 +592,10 @@ test("ReplayViewerModal flips HR hit objects, draws keys, handles controls, Esca
   assert.equal(timeline.value, "500");
   setSelectValue(window, speed, "1.5");
   assert.equal(speed.value, "1.5");
-  const playBtn = buttonByText(doc, "Play", dialog) ?? buttonByText(doc, "เล่น", dialog);
+  const playBtn = buttonByText(doc, "Play", dialog);
   assert.ok(playBtn, "Play button should exist");
   playBtn.click();
-  await until(() => Boolean(buttonByText(doc, "Pause", dialog) ?? buttonByText(doc, "หยุด", dialog)));
+  await until(() => Boolean(buttonByText(doc, "Pause", dialog)));
 
   // Escape closes modal.
   window.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Escape" }));
@@ -749,23 +750,11 @@ test("ReplayViewerModal renders Taiko, Catch, and Mania (incl. hold & Mirror) ca
   );
 });
 
-test("language toggle switches web portal between EN and TH and persists", async (t) => {
-  const { doc, window } = app(t, () => undefined);
-  await until(() => (doc.body.textContent ?? "").includes("Global Leaderboard"));
-
-  const thBtn = buttonByText(doc, "ไทย");
-  assert.ok(thBtn, "ไทย language toggle button should exist");
-  thBtn.click();
-
-  await until(() => window.localStorage.getItem("osu_lang") === "th");
-  await until(() => (doc.body.textContent ?? "").includes("อันดับโลก"));
-  assert.match(doc.body.textContent ?? "", /ผู้เล่นออนไลน์/);
-  assert.match(doc.body.textContent ?? "", /ชุมชนและกฎเซิร์ฟเวอร์/);
-  assert.match(doc.body.textContent ?? "", /เข้าสู่ระบบ/);
-
-  const enBtn = buttonByText(doc, "EN");
-  assert.ok(enBtn, "EN language toggle button should exist");
-  enBtn.click();
-  await until(() => (doc.body.textContent ?? "").includes("Global Leaderboard"));
-  assert.equal(window.localStorage.getItem("osu_lang"), "en");
+test("the portal stays in English with a saved legacy language preference", async (t) => {
+  const { doc } = app(t, () => undefined, { legacyLanguage: "th" });
+  await until(() => !!doc.body.textContent?.includes("Global Leaderboard"));
+  assert.ok(buttonByText(doc, "Start playing"));
+  assert.ok(buttonByText(doc, "Login"));
+  assert.equal(doc.querySelector(".lang-toggle"), null);
+  assert.doesNotMatch(doc.body.textContent ?? "", /[\u0E00-\u0E7F]/);
 });

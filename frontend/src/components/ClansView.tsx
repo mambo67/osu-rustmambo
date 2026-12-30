@@ -7,7 +7,7 @@ import {
   joinClan,
   leaveClan,
 } from "../api";
-import { useI18n } from "../i18n";
+import { t } from "../i18n";
 import type { ClanDetail, ClanSummary } from "../types";
 import { formatScoreNumber, formatUtcTimestamp } from "../utils";
 import { ClanTag, CountryChip, RoleBadge } from "./Badges";
@@ -25,7 +25,6 @@ export function ClansView({
   refreshRevision,
   onOpenPlayer,
 }: ClansViewProps) {
-  const { t } = useI18n();
   const [clans, setClans] = useState<ClanSummary[]>([]);
   const [detail, setDetail] = useState<ClanDetail | null>(null);
   const [error, setError] = useState<string | null>(null);

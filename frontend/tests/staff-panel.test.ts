@@ -729,3 +729,29 @@ test("error paths, busy concurrency guard, and 401 session expiry behave safely"
     assert.equal(reverifyCalls, 2);
   });
 });
+
+test("a failed stats refresh after publishing warns staff and recovers on retry", async t => {
+  let publishes = 0;
+  const { doc } = app(t, (url, _, method) => {
+    if (url === "/api/auth/me") return Response.json({ user: makeUsers()[1] });
+    if (url === "/api/admin/users") return Response.json(makeUsers());
+    if (url === "/api/admin/announcement" && method === "PUT") {
+      publishes++;
+      return Response.json({ ok: true });
+    }
+    if (url === "/api/stats") {
+      return publishes === 1
+        ? Response.json({ error: "Stats offline" }, { status: 503 })
+        : Response.json({ live_announcement: publishes ? "Recovered" : "Previous" });
+    }
+  });
+  await until(() => !!doc.querySelector('[aria-label="Live announcement"]') &&
+    !!doc.body.textContent?.includes("Previous"));
+  const panel = staffSection(doc);
+  buttonByText(doc, "Publish Banner", panel)!.click();
+  await until(() => !!doc.body.textContent?.includes("Server statistics unavailable: Stats offline"));
+  assert.match(panel.textContent ?? "", /Previous/);
+  buttonByText(doc, "Publish Banner", panel)!.click();
+  await until(() => !!panel.textContent?.includes("Recovered"));
+  assert.doesNotMatch(doc.body.textContent ?? "", /Stats offline/);
+});

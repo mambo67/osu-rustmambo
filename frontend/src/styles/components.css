@@ -28,11 +28,11 @@
 .hit-50 { background: #ffcc22; } .hit-miss { background: #ed1121; }
 .score-detail-meta { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
 .modal-actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 14px; }
-.rank-history { color: #ff66aa; }
+.rank-history { color: var(--accent); }
 .rank-history h3 { color: inherit; }
 .rank-history-svg { width: 100%; height: auto; display: block; }
 .rank-history-axis { fill: rgba(255,255,255,0.62); font-size: 12px; }
-.rank-history-point { fill: #ff66aa; stroke: #fff; stroke-width: 1; cursor: pointer; }
+.rank-history-point { fill: var(--accent); stroke: #fff; stroke-width: 1; cursor: pointer; }
 .rank-history-caption { margin-top: 6px; }
 .friend-actions { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-top: 8px; }
 .mutual-pill {

@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { useI18n } from "../i18n";
+import { t } from "../i18n";
 
 interface LiveScoreEvent {
   score_id?: number;
@@ -10,7 +10,6 @@ interface LiveScoreEvent {
 }
 
 export function LiveScoreFeed() {
-  const { t } = useI18n();
   const [events, setEvents] = useState<LiveScoreEvent[]>([]);
   const [state, setState] = useState("connecting");
 

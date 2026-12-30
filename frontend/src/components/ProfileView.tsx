@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { useI18n } from "../i18n";
+import { t } from "../i18n";
 import {
   avatarError,
   bannerError,
@@ -59,7 +59,6 @@ export function ProfileView({
   onProfileUpdated,
   onAccountDeleted,
 }: ProfileViewProps) {
-  const { t } = useI18n();
   const activeTab = resolveRulesetTab(mode, rx);
   // Local banner override after upload/reset, keyed to the viewed profile so
   // navigating to another player never shows the previous player's banner.
