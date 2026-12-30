@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise the generated plan only on private copies of four pinned fixtures."""
+"""Exercise the generated plan on private copies of pinned Linux binaries."""
 import argparse
 from contextlib import closing
 import json
@@ -22,6 +22,11 @@ OLD = "fc991a1ed8e56f4e73ee92a4fcbe47c19012ba6314373a08423054c9e89e9fc2"
 COMMIT = "41c61c3ba9c012376bf3896e23e1cbc2cee2d5b1"
 
 
+RELEASE_SHA = "2e70086fa7b2d5068b8981105e281bf661751f0bf4a96628686c0f20999ccae9"
+RELEASE_COMMIT = "7587336ae91587564c4ccf6a2a307afbd25daa4d"
+FALLBACK_SHA = "be6e780f98b68c1ad84dfa3756e69449604bc8b505f3c73a2398fbcbb61aa2bb"
+
+
 def fixture(path, dest, pin):
     dest.parent.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(path, dest)
@@ -31,7 +36,9 @@ def fixture(path, dest, pin):
 
 def exercise(tmp, args):
     root = tmp / "app"
-    subprocess.run([sys.executable, "-B", HERE / "prepare-recovery.py", args.site, root], check=True)
+    release = args.stable_415 is not None
+    options = ["--release", "v0.4.16"] if release else []
+    subprocess.run([sys.executable, "-B", HERE / "prepare-recovery.py", args.site, root, *options], check=True)
     subprocess.run(["sha256sum", "-c", "SHA256SUMS"], cwd=root, check=True)
     shutil.copyfile(HERE / "recovery_schema.py", root / "scripts/recovery_schema.py")
     shutil.copytree(HERE.parent / "crates/core/migrations", root / "crates/core/migrations")
@@ -39,10 +46,11 @@ def exercise(tmp, args):
     candidate = root / "candidate"
     modern = root / "rollback/modern-compat-b1"
     fixture(args.current, live, BASE)
-    fixture(args.current, root / "rollback/stable-999bb42", BASE)
-    fixture(args.previous, root / "rollback/stable-8b5b5b4", OLD)
-    fixture(args.modern, modern, MODERN)
-    fixture(args.candidate, candidate, CANDIDATE)
+    if not release:
+        fixture(args.current, root / "rollback/stable-999bb42", BASE)
+        fixture(args.previous, root / "rollback/stable-8b5b5b4", OLD)
+        fixture(args.modern, modern, MODERN)
+    fixture(args.candidate, candidate, RELEASE_SHA if release else CANDIDATE)
     for name in ("systemctl", "sudo", "journalctl"):
         shim = root / name
         shim.write_text("#!/bin/sh\ntouch forbidden\nexit 1\n")
@@ -58,7 +66,10 @@ exec /usr/bin/curl "$@"
 """)
     curl.chmod(0o700)
     if args.fault:
-        fault_drill(root, live, curl, args.fault)
+        if release:
+            candidate.replace(live)
+            fixture(args.stable_415, root / "rollback/stable-3a51868", FALLBACK_SHA)
+        fault_drill(root, live, curl, args.fault, release)
         return
     fx = auth.setup_environment(root, candidate)
 
@@ -99,6 +110,43 @@ exec /usr/bin/curl "$@"
 
     srv.__enter__()
     try:
+        if release:
+            env.update(EXPECTED_NEW_SHA=RELEASE_SHA, EXPECTED_NEW_COMMIT=RELEASE_COMMIT)
+            stable = root / "rollback/stable-3a51868"
+            run("deploy", BASE, False, "stable-3a51868")
+            fixture(args.current, stable, BASE)
+            run("deploy", BASE, False, "stable-3a51868")
+            fixture(args.stable_415, stable, FALLBACK_SHA)
+            run("rollback", BASE, False, "rollback requires v0.4.16")
+            run("check-modern", BASE, False, "MODERN_SHA")
+            run("deploy", BASE, False, "candidate commit", EXPECTED_NEW_COMMIT=COMMIT)
+            run("deploy", BASE, False, "CANDIDATE_SHA", EXPECTED_NEW_SHA=BASE)
+            staff(1)
+            run("deploy", BASE, False, "restricted staff")
+            staff(0)
+            run("check", BASE)
+            (root / "fail-health").touch()
+            run("deploy", BASE, False, "restored health")
+            require(srv.proc.wait(timeout=10) == 0, "non-graceful shutdown")
+            run("deploy", RELEASE_SHA)
+            staff(1)
+            verify()
+            run("check-current", RELEASE_SHA)
+            (root / "fail-health").touch()
+            run("rollback", RELEASE_SHA, False, "restored health")
+            verify()
+            run("rollback", FALLBACK_SHA)
+            verify()
+            run("rollback", FALLBACK_SHA, False, "already installed")
+            (root / "fail-health").touch()
+            run("deploy", FALLBACK_SHA, False, "restored health")
+            verify()
+            run("deploy", RELEASE_SHA)
+            verify()
+            run("deploy", RELEASE_SHA, False, "already installed")
+            require(not (root / "forbidden").exists(), "unexpected system tool")
+            print("RELEASE SWITCH PASS")
+            return
         run("check", BASE, False, "CANDIDATE_SHA")
         run("check-modern", BASE, False, "MODERN_SHA")
         # Only the disposable copy gets test pins. There is no CLI approval path.
@@ -139,9 +187,13 @@ exec /usr/bin/curl "$@"
         stop(live)
 
 
-def fault_drill(root, live, curl, fault):
+def fault_drill(root, live, curl, fault, release):
+    original = RELEASE_SHA if release else BASE
+    commit = RELEASE_COMMIT if release else "999bb4273670e97168f9fd924d65a6edd97f05b6"
+    target = FALLBACK_SHA if release else OLD
     # The only copy of the baseline inside the app must be the running binary.
-    (root / "rollback/stable-999bb42").unlink()
+    if not release:
+        (root / "rollback/stable-999bb42").unlink()
     curl.write_text("""#!/bin/bash
 if mkdir once 2>/dev/null; then
     if [[ "$FAULT" == corrupt ]]; then
@@ -178,16 +230,16 @@ exec /usr/bin/python3 "$@"
         paths = list(live.parent.glob(".stage.*/emergency"))
         require(len(paths) == 1 and str(paths[0]) in log, "emergency missing: " + log)
         backup = paths[0]
-        require(auth.sha256_file(backup / "original") == BASE, "wrong recovery copy")
-        require((backup / "commit").read_text().strip() == "999bb4273670e97168f9fd924d65a6edd97f05b6",
+        require(auth.sha256_file(backup / "original") == original, "wrong recovery copy")
+        require((backup / "commit").read_text().strip() == commit,
                 "wrong recovery commit")
         subprocess.run(["sha256sum", "-c", "SHA256SUMS"], cwd=backup, check=True)
-        require(auth.sha256_file(live) == (BASE if fault == "second-health" else OLD), log)
+        require(auth.sha256_file(live) == (original if fault == "second-health" else target), log)
         if fault == "denied":
             require("simulated policy refusal" in log, log)
         if fault == "corrupt":
             require((backup.parent / "fallback").read_bytes() == b"damaged", log)
-        print(f"PASS {fault} emergency sha256={BASE}")
+        print(f"PASS {fault} emergency sha256={original}")
     finally:
         if srv.proc.poll() is None:
             srv.__exit__(None, None, None)
@@ -196,9 +248,16 @@ exec /usr/bin/python3 "$@"
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    for name in ("site", "current", "previous", "modern", "candidate"):
+    for name in ("site", "current", "candidate"):
         parser.add_argument("--" + name, required=True, type=Path)
+    parser.add_argument("--previous", type=Path)
+    parser.add_argument("--modern", type=Path)
+    parser.add_argument("--stable-415", type=Path, help="test the v0.4.16 release plan with official v0.4.15")
     parser.add_argument("--fault", choices=("denied", "corrupt", "second-health"))
     options = parser.parse_args()
+    if options.stable_415 is None and not (options.previous and options.modern):
+        parser.error("archived rehearsal requires --previous and --modern")
+    if options.stable_415 and (options.previous or options.modern):
+        parser.error("release rehearsal does not accept archived fallbacks")
     with tempfile.TemporaryDirectory() as sandbox:
         exercise(Path(sandbox).resolve(), options)
