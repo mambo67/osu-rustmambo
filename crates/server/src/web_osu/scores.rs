@@ -541,6 +541,7 @@ pub async fn submit_score(
     let mut object_time_span_ms = None;
     let pp = if let Some(ref path) = osu_path {
         let pp_path = path.clone();
+        let expected_md5 = beatmap_md5.clone();
         state
             .pp_calc_count
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -557,13 +558,16 @@ pub async fn submit_score(
                 legacy_total_score: Some(score),
             };
             tokio::task::spawn_blocking(move || {
-                osu_aio_core::calculate_pp_for_mode_with_hits(
-                    &pp_path,
+                let checked =
+                    osu_aio_core::CheckedBeatmap::from_file_verified(&pp_path, &expected_md5)
+                        .map_err(|e| osu_aio_core::CoreError::Pp(e.to_string()))?;
+                let summary = checked.calculate_for_mode_with_hits(
                     mode as u8,
                     mods as u32,
                     max_combo as u32,
                     hits,
-                )
+                )?;
+                Ok::<_, osu_aio_core::CoreError>((std::sync::Arc::new(checked), summary))
             })
             .await
             .unwrap_or_else(|e| Err(osu_aio_core::CoreError::Pp(e.to_string())))
@@ -573,7 +577,7 @@ pub async fn submit_score(
             std::sync::atomic::Ordering::Relaxed,
         );
         match pp_result {
-            Ok(summary) => {
+            Ok((checked, summary)) => {
                 if summary.max_combo > 0 && max_combo > summary.max_combo as i64 + 5 {
                     warn!(
                         username = %user.username,
@@ -598,7 +602,7 @@ pub async fn submit_score(
                 if let Some(ref verified) = verified_replay {
                     let sim_result = {
                         let verified_owned = verified.clone();
-                        let sim_path = path.clone();
+                        let checked = std::sync::Arc::clone(&checked);
                         let meta_md5 = expected_meta.beatmap_md5.to_string();
                         let meta_user = expected_meta.username.to_string();
                         let (m_mode, m_score, m_combo) = (
@@ -635,9 +639,9 @@ pub async fn submit_score(
                                 mods: m_mods,
                                 passed: m_passed,
                             };
-                            simulate_replay_against_beatmap(
+                            osu_aio_core::simulate_replay_against_checked_beatmap(
                                 &verified_owned,
-                                &sim_path,
+                                &checked,
                                 &meta,
                                 summary_combo,
                             )

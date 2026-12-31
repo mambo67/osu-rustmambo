@@ -8,7 +8,7 @@ mod tests;
 
 pub use heuristics::evaluate_replay_heuristics;
 pub use osr::{encode_osr_file, verify_replay_payload};
-pub use simulate::simulate_replay_against_beatmap;
+pub use simulate::{simulate_replay_against_beatmap, simulate_replay_against_checked_beatmap};
 
 use thiserror::Error;
 
