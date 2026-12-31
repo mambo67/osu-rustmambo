@@ -754,7 +754,7 @@ pub async fn submit_score(
         }
         match state
             .db
-            .save_score_and_update_stats_with_medals_and_commit_flag(
+            .save_score_and_update_stats_with_medals_flags_and_commit_flag(
                 &NewScoreInput {
                     user_id: user.id,
                     beatmap_md5: beatmap_md5.clone(),
@@ -778,6 +778,7 @@ pub async fn submit_score(
                     replay_hash: replay_hash.clone(),
                 },
                 Some(&medal_input),
+                &heuristic_flags,
                 &commit_attempted,
             )
             .await
@@ -795,6 +796,13 @@ pub async fn submit_score(
             }
         }
     };
+
+    if outcome.flags_recorded > 0 {
+        state.score_flags_recorded_total.fetch_add(
+            outcome.flags_recorded as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
 
     if outcome.duplicate {
         if outcome.duplicate_repair_eligible {
@@ -853,39 +861,8 @@ pub async fn submit_score(
             mode,
         });
     }
-    // Anti-cheat heuristics: flag-only, never affects the score.
-    {
-        let mut all_flags = heuristic_flags;
-        if let Some(rhash) = &replay_hash {
-            if let Ok(Some((prior_id, prior_uid))) = state
-                .db
-                .find_prior_replay_hash_owner(&beatmap_md5, rhash, user.id)
-                .await
-            {
-                all_flags.push(osu_aio_core::HeuristicFlag {
-                    flag_type: "replay_stealing",
-                    severity: "high",
-                    details: format!("prior score #{prior_id} by user #{prior_uid}"),
-                });
-            }
-        }
-        for f in all_flags {
-            if let Err(e) = state
-                .db
-                .insert_score_flag(
-                    outcome.score_id,
-                    user.id,
-                    f.flag_type,
-                    f.severity,
-                    &f.details,
-                )
-                .await
-            {
-                warn!("failed to insert score flag: {e}");
-            }
-        }
-    }
-    // Medals are now evaluated and persisted atomically inside save_score_and_update_stats_with_medals.
+    // Anti-cheat heuristic and replay_stealing flags (as well as medals) are
+    // persisted atomically inside save_score_and_update_stats_with_medals_flags_and_commit_flag.
 
     // Discord score feed (non-blocking; never delays or fails the submit).
     if outcome.is_new_best && ranking_eligible && user.restricted == 0 {

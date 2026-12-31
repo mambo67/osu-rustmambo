@@ -229,6 +229,7 @@ pub struct ScoreSubmissionOutcome {
     pub stats: UserStatsRecord,
     pub duplicate: bool,
     pub duplicate_repair_eligible: bool,
+    pub flags_recorded: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow)]

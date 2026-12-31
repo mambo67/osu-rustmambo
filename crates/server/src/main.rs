@@ -70,6 +70,27 @@ async fn main() -> anyhow::Result<()> {
         Err(e) => warn!(error = %e, "startup medal reconciliation failed"),
     }
     let state = AppState::new(config, db);
+    match state.db.reconcile_missing_replay_stealing_flags().await {
+        Ok(0) => {}
+        Ok(reconciled) => {
+            state
+                .score_flags_recorded_total
+                .fetch_add(reconciled as u64, std::sync::atomic::Ordering::Relaxed);
+            info!(
+                reconciled,
+                "reconciled missing replay_stealing flags on startup"
+            );
+        }
+        Err(e) => {
+            state
+                .score_flag_reconcile_failed_total
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            warn!(
+                error = %e,
+                "startup replay_stealing flag reconciliation failed"
+            );
+        }
+    }
 
     // Background maintenance: reap stale Bancho sessions and sweep
     // expired in-memory state.

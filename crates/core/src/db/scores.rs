@@ -360,6 +360,25 @@ impl Database {
         medals: Option<&MedalScoreInput>,
         commit_attempted: &std::sync::atomic::AtomicBool,
     ) -> Result<ScoreSubmissionOutcome, CoreError> {
+        self.save_score_and_update_stats_with_medals_flags_and_commit_flag(
+            input,
+            medals,
+            &[],
+            commit_attempted,
+        )
+        .await
+    }
+
+    /// Same as [`Self::save_score_and_update_stats_with_medals_and_commit_flag`], while also
+    /// persisting heuristic and `replay_stealing` moderation flags atomically inside the same
+    /// `BEGIN IMMEDIATE` transaction (and idempotently healing missing flags on duplicate retries).
+    pub async fn save_score_and_update_stats_with_medals_flags_and_commit_flag(
+        &self,
+        input: &NewScoreInput,
+        medals: Option<&MedalScoreInput>,
+        heuristic_flags: &[crate::replay::HeuristicFlag],
+        commit_attempted: &std::sync::atomic::AtomicBool,
+    ) -> Result<ScoreSubmissionOutcome, CoreError> {
         let is_std_rx = input.mode == 0 && is_relax_mod(input.mods);
         #[cfg(test)]
         test_hooks::notify_entering_begin_immediate();
@@ -467,6 +486,20 @@ impl Database {
                     && existing.status > 0
                     && input.replay_hash.is_some()
                     && existing.replay_hash.as_deref() == input.replay_hash.as_deref();
+                let flags_for_dup = if duplicate_repair_eligible {
+                    heuristic_flags
+                } else {
+                    &[]
+                };
+                let flags_recorded = Self::persist_score_flags_on_conn(
+                    &mut tx,
+                    existing.id,
+                    input.user_id,
+                    &input.beatmap_md5,
+                    existing.replay_hash.as_deref(),
+                    flags_for_dup,
+                )
+                .await?;
                 let stats = if is_std_rx {
                     sqlx::query_as::<_, UserStatsRecord>("SELECT user_id, 0 AS mode, total_score, ranked_score, playcount, accuracy, pp FROM user_stats_rx WHERE user_id=?1").bind(input.user_id).fetch_optional(&mut *tx).await?
                 } else {
@@ -487,6 +520,7 @@ impl Database {
                     stats,
                     duplicate: true,
                     duplicate_repair_eligible,
+                    flags_recorded,
                 });
             }
 
@@ -698,6 +732,16 @@ impl Database {
                 }
             }
 
+            let flags_recorded = Self::persist_score_flags_on_conn(
+                &mut tx,
+                score_id,
+                input.user_id,
+                &input.beatmap_md5,
+                input.replay_hash.as_deref(),
+                heuristic_flags,
+            )
+            .await?;
+
             Ok(ScoreSubmissionOutcome {
                 score_id,
                 is_new_best,
@@ -713,6 +757,7 @@ impl Database {
                 stats: updated_stats,
                 duplicate: false,
                 duplicate_repair_eligible: false,
+                flags_recorded,
             })
         }
         .await;
@@ -1425,13 +1470,98 @@ impl Database {
         .fetch_all(&self.pool)
         .await?)
     }
+    pub(super) async fn find_prior_replay_hash_owner_on_conn(
+        conn: &mut sqlx::SqliteConnection,
+        md5: &str,
+        hash: &str,
+        user_id: i64,
+        before_score_id: i64,
+    ) -> Result<Option<(i64, i64)>, CoreError> {
+        if hash.is_empty() {
+            return Ok(None);
+        }
+        Ok(sqlx::query_as(
+            "SELECT id, user_id
+             FROM scores
+             WHERE beatmap_md5 = ?1
+               AND replay_hash = ?2
+               AND user_id != ?3
+               AND id < ?4
+             ORDER BY id ASC
+             LIMIT 1",
+        )
+        .bind(md5)
+        .bind(hash)
+        .bind(user_id)
+        .bind(before_score_id)
+        .fetch_optional(&mut *conn)
+        .await?)
+    }
+
     pub async fn find_prior_replay_hash_owner(
         &self,
         md5: &str,
         hash: &str,
         user_id: i64,
+        before_score_id: i64,
     ) -> Result<Option<(i64, i64)>, CoreError> {
-        Ok(sqlx::query_as("SELECT id,user_id FROM scores WHERE beatmap_md5=?1 AND replay_hash=?2 AND user_id!=?3 ORDER BY id ASC LIMIT 1").bind(md5).bind(hash).bind(user_id).fetch_optional(&self.pool).await?)
+        let mut conn = self.pool.acquire().await?;
+        Self::find_prior_replay_hash_owner_on_conn(&mut conn, md5, hash, user_id, before_score_id)
+            .await
+    }
+
+    pub(super) async fn persist_score_flags_on_conn(
+        conn: &mut sqlx::SqliteConnection,
+        score_id: i64,
+        user_id: i64,
+        beatmap_md5: &str,
+        replay_hash: Option<&str>,
+        heuristic_flags: &[crate::replay::HeuristicFlag],
+    ) -> Result<usize, CoreError> {
+        if user_id == 1 {
+            return Ok(0);
+        }
+        let mut recorded = 0usize;
+        for flag in heuristic_flags {
+            if Self::insert_score_flag_idempotent_on_conn(
+                conn,
+                score_id,
+                user_id,
+                flag.flag_type,
+                flag.severity,
+                &flag.details,
+            )
+            .await?
+            {
+                recorded += 1;
+            }
+        }
+        if let Some(rhash) = replay_hash.filter(|h| !h.is_empty()) {
+            if let Some((prior_id, prior_uid)) = Self::find_prior_replay_hash_owner_on_conn(
+                conn,
+                beatmap_md5,
+                rhash,
+                user_id,
+                score_id,
+            )
+            .await?
+            {
+                let details = format!("prior score #{prior_id} by user #{prior_uid}");
+                if Self::insert_score_flag_idempotent_on_conn(
+                    conn,
+                    score_id,
+                    user_id,
+                    "replay_stealing",
+                    "high",
+                    &details,
+                )
+                .await?
+                {
+                    recorded += 1;
+                }
+            }
+        }
+        Ok(recorded)
     }
     /// Scores on one beatmap that may need PP recomputed after ranking:
     /// Loads ranking-eligible (or RX-eligible) scores with exact hit counts
