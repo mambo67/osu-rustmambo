@@ -3,7 +3,7 @@
 
 Use only archived inputs. Refuse outputs inside the source directory or
 existing output directories. Default bundles retain the archived rehearsal routes.
-Use --release v0.4.16, v0.4.17, or v0.4.18 for the reviewed Linux pair. Modern remains disabled.
+Use --release v0.4.16, v0.4.17, v0.4.18, or v0.4.19 for the reviewed Linux pair. Modern remains disabled.
 """
 import argparse
 import hashlib
@@ -60,6 +60,13 @@ STABLE_SHA=d127d1cdf9b13e40b5c90f18ec0d8a78f96f761fd7021b8c08928030eca026e9
 STABLE_COMMIT=3377cf9c571cf00bb66179d60d7b0390e77c7d42
 STABLE_REL="rollback/stable-3377cf9"
 RELEASE_NAME="v0.4.18"
+'''
+RELEASE_PINS_0419 = '''CANDIDATE_SHA=74cc4cf14867b675ff805d16470becbeda969ba4c997bd2b0b0e8cd64b51f86c
+CANDIDATE_COMMIT=34ae3704d1d094c9df7f25bd4e6e83dfdc879c52
+STABLE_SHA=74e7108d41e87d358f9dd5cb94d14e0a9bedfd354272f35b8b87f39c9a610fe1
+STABLE_COMMIT=01e85a1b863873c30935ce7277ffd6ee89816312
+STABLE_REL="rollback/stable-01e85a1"
+RELEASE_NAME="v0.4.19"
 '''
 SELECT_ROUTE = '''
 MODERN_SHA=""
@@ -136,6 +143,8 @@ def release_routes(release: str = "v0.4.16") -> str:
         return BASE_PINS + RELEASE_PINS_0417 + SELECT_ROUTE
     if release == "v0.4.18":
         return BASE_PINS + RELEASE_PINS_0418 + SELECT_ROUTE
+    if release == "v0.4.19":
+        return BASE_PINS + RELEASE_PINS_0419 + SELECT_ROUTE
     raise PrepareError("unsupported release")
 
 
@@ -206,7 +215,7 @@ def transform_deploy_plan(raw: bytes, *, release=None) -> bytes:
             raise PrepareError(f"unexpected plan section: {start}")
         text = text[:text.index(start)] + replacement + text[text.index(end):]
 
-    if release not in (None, "v0.4.16", "v0.4.17", "v0.4.18"):
+    if release not in (None, "v0.4.16", "v0.4.17", "v0.4.18", "v0.4.19"):
         raise PrepareError("unsupported release")
     routes = release_routes(release) if release else ROUTES
     section("# A failed forward deploy", '[[ "$APP_DIR" = /*', routes)
@@ -304,7 +313,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", type=Path, help="archived site policy directory")
     parser.add_argument("output", type=Path, help="new output bundle directory")
-    parser.add_argument("--release", choices=("v0.4.16", "v0.4.17", "v0.4.18"), help="use the reviewed release and stable fallback")
+    parser.add_argument("--release", choices=("v0.4.16", "v0.4.17", "v0.4.18", "v0.4.19"), help="use the reviewed release and stable fallback")
     args = parser.parse_args()
     try:
         write_bundle(args.source, args.output, release=args.release)
