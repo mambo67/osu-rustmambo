@@ -537,9 +537,13 @@ pub async fn metrics(State(state): State<AppState>, headers: HeaderMap) -> Respo
         }
     }
     let ov = state.db.get_overview_stats().await.ok();
+    let pending_flags = state.db.count_pending_score_flags().await.unwrap_or(0);
     let body = format!(
         "# TYPE scores_submitted_total counter\nscores_submitted_total {}\n\
          # TYPE scores_rejected_total counter\nscores_rejected_total {}\n\
+         # TYPE score_flags_recorded_total counter\nscore_flags_recorded_total {}\n\
+         # TYPE score_flag_reconcile_failed_total counter\nscore_flag_reconcile_failed_total {}\n\
+         # TYPE pending_score_flags gauge\npending_score_flags {}\n\
          # TYPE auth_failed_total counter\nauth_failed_total {}\n\
          # TYPE pp_calc_count counter\npp_calc_count {}\n\
          # TYPE pp_calc_duration_ms_sum counter\npp_calc_duration_ms_sum {}\n\
@@ -552,6 +556,11 @@ pub async fn metrics(State(state): State<AppState>, headers: HeaderMap) -> Respo
          # TYPE open_multiplayer_rooms gauge\nopen_multiplayer_rooms {}\n",
         state.scores_submitted_total.load(Ordering::Relaxed),
         state.scores_rejected_total.load(Ordering::Relaxed),
+        state.score_flags_recorded_total.load(Ordering::Relaxed),
+        state
+            .score_flag_reconcile_failed_total
+            .load(Ordering::Relaxed),
+        pending_flags,
         state.auth_failed_total.load(Ordering::Relaxed),
         state.pp_calc_count.load(Ordering::Relaxed),
         state.pp_calc_duration_ms_sum.load(Ordering::Relaxed),

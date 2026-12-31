@@ -4522,3 +4522,384 @@ async fn round_a_two_phase_rank_history_displacement_ties_and_pruning() {
     let _ = std::fs::remove_file(format!("{}-wal", tmp_db.display()));
     let _ = std::fs::remove_file(format!("{}-shm", tmp_db.display()));
 }
+
+#[tokio::test]
+async fn round_b_p1_2_prior_replay_owner_strictly_uses_lower_score_id() {
+    let tmp_db = std::env::temp_dir().join(format!(
+        "osu_aio_round_b_p1_2_{}.db",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_file(&tmp_db);
+    let db = Database::connect(&format!("sqlite://{}", tmp_db.display()))
+        .await
+        .unwrap();
+
+    let u1 = db
+        .create_user("OwnA", "owna@example.org", "pw123456", "TH", false)
+        .await
+        .unwrap();
+    let u2 = db
+        .create_user("OwnB", "ownb@example.org", "pw123456", "TH", false)
+        .await
+        .unwrap();
+    let u3 = db
+        .create_user("OwnC", "ownc@example.org", "pw123456", "TH", false)
+        .await
+        .unwrap();
+
+    let md5 = "12121212121212121212121212121212";
+    let other_md5 = "34343434343434343434343434343434";
+    let hash = "replayhash-order-0001";
+    let mk = |user_id: i64, beatmap_md5: &str, replay_hash: Option<&str>| NewScoreInput {
+        user_id,
+        beatmap_md5: beatmap_md5.into(),
+        mode: 0,
+        score: 10000,
+        max_combo: 10,
+        count_300: 10,
+        count_100: 0,
+        count_50: 0,
+        count_miss: 0,
+        count_katu: 0,
+        count_geki: 0,
+        perfect: true,
+        mods: 0,
+        grade: "X".into(),
+        accuracy: 100.0,
+        pp: 10.0,
+        passed: true,
+        beatmap_ranked: true,
+        verification_status: "simulated_verified".into(),
+        replay_hash: replay_hash.map(str::to_string),
+    };
+
+    let s1 = db
+        .save_score_and_update_stats(&mk(u1.id, md5, Some(hash)))
+        .await
+        .unwrap();
+    let s2 = db
+        .save_score_and_update_stats(&mk(u2.id, md5, Some(hash)))
+        .await
+        .unwrap();
+    let s3 = db
+        .save_score_and_update_stats(&mk(u3.id, md5, Some(hash)))
+        .await
+        .unwrap();
+    let s_other = db
+        .save_score_and_update_stats(&mk(u2.id, other_md5, Some(hash)))
+        .await
+        .unwrap();
+
+    // Reverse-order queries must still agree on strict score_id ordering.
+    assert_eq!(
+        db.find_prior_replay_hash_owner(md5, hash, u3.id, s3.score_id)
+            .await
+            .unwrap(),
+        Some((s1.score_id, u1.id))
+    );
+    assert_eq!(
+        db.find_prior_replay_hash_owner(md5, hash, u2.id, s2.score_id)
+            .await
+            .unwrap(),
+        Some((s1.score_id, u1.id))
+    );
+    assert_eq!(
+        db.find_prior_replay_hash_owner(md5, hash, u1.id, s1.score_id)
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        db.find_prior_replay_hash_owner(other_md5, hash, u2.id, s_other.score_id)
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        db.find_prior_replay_hash_owner(md5, "", u3.id, s3.score_id)
+            .await
+            .unwrap(),
+        None
+    );
+
+    assert_db_integrity_and_fk(&db.pool).await;
+    drop(db);
+    let _ = std::fs::remove_file(&tmp_db);
+    let _ = std::fs::remove_file(format!("{}-wal", tmp_db.display()));
+    let _ = std::fs::remove_file(format!("{}-shm", tmp_db.display()));
+}
+
+#[tokio::test]
+async fn round_b_p1_3_score_flags_atomic_idempotent_cancel_and_reconcile() {
+    let tmp_db = std::env::temp_dir().join(format!(
+        "osu_aio_round_b_p1_3_{}.db",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_file(&tmp_db);
+    let db = Database::connect(&format!("sqlite://{}", tmp_db.display()))
+        .await
+        .unwrap();
+
+    let owner = db
+        .create_user("FlagOwn", "flagown@example.org", "pw123456", "TH", false)
+        .await
+        .unwrap();
+    db.update_user_privileges(owner.id, PRIV_FULL_OWNER)
+        .await
+        .unwrap();
+    let u1 = db
+        .create_user("FlagU1", "flagu1@example.org", "pw123456", "TH", false)
+        .await
+        .unwrap();
+    let u2 = db
+        .create_user("FlagU2", "flagu2@example.org", "pw123456", "TH", false)
+        .await
+        .unwrap();
+    let u3 = db
+        .create_user("FlagU3", "flagu3@example.org", "pw123456", "TH", false)
+        .await
+        .unwrap();
+
+    let md5 = "56565656565656565656565656565656";
+    let hash = "replayhash-flags-0001";
+    let bm = BeatmapRecord {
+        id: 8201,
+        set_id: 820,
+        md5: md5.into(),
+        title: "Flags Map".into(),
+        artist: "QA".into(),
+        version: "Insane".into(),
+        creator: "QA".into(),
+        mode: 0,
+        status: 2,
+        stars: 3.0,
+        bpm: 120.0,
+        max_combo: 10,
+    };
+    db.upsert_beatmap(&bm).await.unwrap();
+
+    let mk_input = |user_id: i64, replay_hash: &str| NewScoreInput {
+        user_id,
+        beatmap_md5: md5.into(),
+        mode: 0,
+        score: 12000,
+        max_combo: 10,
+        count_300: 10,
+        count_100: 0,
+        count_50: 0,
+        count_miss: 0,
+        count_katu: 0,
+        count_geki: 0,
+        perfect: true,
+        mods: 0,
+        grade: "X".into(),
+        accuracy: 100.0,
+        pp: 25.0,
+        passed: true,
+        beatmap_ranked: true,
+        verification_status: "simulated_verified".into(),
+        replay_hash: Some(replay_hash.into()),
+    };
+    let medal_in = crate::MedalScoreInput {
+        passed: true,
+        count_miss: 0,
+        grade: "X".into(),
+        pp: 25.0,
+        stars: Some(3.0),
+        mods: 0,
+        ranking_eligible: true,
+        verification_status: "simulated_verified".into(),
+    };
+    let heuristic = vec![crate::replay::HeuristicFlag {
+        flag_type: "cursor_teleport",
+        severity: "medium",
+        details: "3 jumps".into(),
+    }];
+
+    // First owner commits cleanly with 0 flags.
+    let s1 = db
+        .save_score_and_update_stats_with_medals(&mk_input(u1.id, hash), Some(&medal_in))
+        .await
+        .unwrap();
+    assert_eq!(s1.flags_recorded, 0);
+    assert_eq!(db.count_pending_score_flags().await.unwrap(), 0);
+
+    // Pre-commit cancellation rolls back score, medals, rank history, AND score_flags atomically.
+    let (arrived_rx, _release_tx) = crate::db::scores::test_hooks::arm_before_commit();
+    let db_c = db.clone();
+    let inp_c = mk_input(u2.id, hash);
+    let med_c = medal_in.clone();
+    let heur_c = heuristic.clone();
+    let handle = tokio::spawn(async move {
+        let flag = std::sync::atomic::AtomicBool::new(false);
+        db_c.save_score_and_update_stats_with_medals_flags_and_commit_flag(
+            &inp_c,
+            Some(&med_c),
+            &heur_c,
+            &flag,
+        )
+        .await
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(5), arrived_rx)
+        .await
+        .unwrap()
+        .unwrap();
+    handle.abort();
+    assert!(handle.await.unwrap_err().is_cancelled());
+    crate::db::scores::test_hooks::clear();
+
+    let u2_scores: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM scores WHERE user_id = ?1")
+        .bind(u2.id)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    let u2_medals: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM user_medals WHERE user_id = ?1")
+        .bind(u2.id)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    let u2_rh: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM user_rank_history WHERE user_id = ?1")
+            .bind(u2.id)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        (
+            u2_scores,
+            u2_medals,
+            u2_rh,
+            db.count_pending_score_flags().await.unwrap()
+        ),
+        (0, 0, 0, 0)
+    );
+
+    // Retry commits score + heuristic + replay_stealing atomically.
+    let commit_flag = std::sync::atomic::AtomicBool::new(false);
+    let s2 = db
+        .save_score_and_update_stats_with_medals_flags_and_commit_flag(
+            &mk_input(u2.id, hash),
+            Some(&medal_in),
+            &heuristic,
+            &commit_flag,
+        )
+        .await
+        .unwrap();
+    assert!(!s2.duplicate);
+    assert_eq!(s2.flags_recorded, 2);
+    assert_eq!(db.count_pending_score_flags().await.unwrap(), 2);
+
+    // Duplicate retry within 60s must not create duplicate flags.
+    let dup1 = db
+        .save_score_and_update_stats_with_medals_flags_and_commit_flag(
+            &mk_input(u2.id, hash),
+            Some(&medal_in),
+            &heuristic,
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+        .await
+        .unwrap();
+    assert!(dup1.duplicate);
+    assert_eq!(dup1.flags_recorded, 0);
+    assert_eq!(db.count_pending_score_flags().await.unwrap(), 2);
+
+    // Simulate a pre-upgrade missing replay_stealing flag; duplicate retry heals it once.
+    sqlx::query("DELETE FROM score_flags WHERE score_id = ?1 AND flag_type = 'replay_stealing'")
+        .bind(s2.score_id)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(db.count_pending_score_flags().await.unwrap(), 1);
+    let dup_heal = db
+        .save_score_and_update_stats_with_medals_flags_and_commit_flag(
+            &mk_input(u2.id, hash),
+            Some(&medal_in),
+            &heuristic,
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+        .await
+        .unwrap();
+    assert!(dup_heal.duplicate);
+    assert_eq!(dup_heal.flags_recorded, 1);
+    assert_eq!(db.count_pending_score_flags().await.unwrap(), 2);
+
+    // Dismissing replay_stealing prevents duplicate retries and startup reconcile from recreating it.
+    let flags = db.list_score_flags(false, 20).await.unwrap();
+    let rs_flag = flags
+        .iter()
+        .find(|f| f.score_id == s2.score_id && f.flag_type == "replay_stealing")
+        .unwrap();
+    assert_eq!(
+        rs_flag.details,
+        format!("prior score #{} by user #{}", s1.score_id, u1.id)
+    );
+    db.resolve_score_flag(rs_flag.id, owner.id, false)
+        .await
+        .unwrap();
+    assert_eq!(db.count_pending_score_flags().await.unwrap(), 1);
+
+    let dup_after_dismiss = db
+        .save_score_and_update_stats_with_medals_flags_and_commit_flag(
+            &mk_input(u2.id, hash),
+            Some(&medal_in),
+            &heuristic,
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+        .await
+        .unwrap();
+    assert_eq!(dup_after_dismiss.flags_recorded, 0);
+    assert_eq!(db.count_pending_score_flags().await.unwrap(), 1);
+
+    // Insert a legacy score directly for u3 with matching replay_hash; reconcile heals only u3.
+    let s3_id: i64 = sqlx::query_scalar(
+        "INSERT INTO scores (
+            user_id, beatmap_md5, mode, score, max_combo,
+            count_300, count_100, count_50, count_miss,
+            grade, accuracy, pp, status, verification_status, replay_hash
+         ) VALUES (?1, ?2, 0, 12000, 10, 10, 0, 0, 0, 'X', 100.0, 25.0, 2, 'simulated_verified', ?3)
+         RETURNING id",
+    )
+    .bind(u3.id)
+    .bind(md5)
+    .bind(hash)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        db.reconcile_missing_replay_stealing_flags().await.unwrap(),
+        1
+    );
+    assert_eq!(
+        db.reconcile_missing_replay_stealing_flags().await.unwrap(),
+        0
+    );
+    let all_flags = db.list_score_flags(true, 20).await.unwrap();
+    assert_eq!(
+        all_flags
+            .iter()
+            .filter(|f| f.score_id == s1.score_id)
+            .count(),
+        0
+    );
+    let u3_rs = all_flags
+        .iter()
+        .find(|f| f.score_id == s3_id && f.flag_type == "replay_stealing")
+        .unwrap();
+    assert_eq!(
+        u3_rs.details,
+        format!("prior score #{} by user #{}", s1.score_id, u1.id)
+    );
+    assert_eq!(u3_rs.status, "pending");
+
+    assert_db_integrity_and_fk(&db.pool).await;
+    drop(db);
+    let _ = std::fs::remove_file(&tmp_db);
+    let _ = std::fs::remove_file(format!("{}-wal", tmp_db.display()));
+    let _ = std::fs::remove_file(format!("{}-shm", tmp_db.display()));
+}
