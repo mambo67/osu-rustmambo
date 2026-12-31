@@ -183,10 +183,14 @@ impl Database {
             .bind(status)
             .execute(&mut *tx)
             .await?;
+        let mut affected_rulesets = std::collections::BTreeSet::new();
         for (md5, prev) in &rows {
             if *prev != status {
-                Self::refresh_map_players(&mut tx, md5).await?;
+                affected_rulesets.extend(Self::refresh_map_players_stats_only(&mut tx, md5).await?);
             }
+        }
+        for (mode, rx) in affected_rulesets {
+            Self::snapshot_ruleset_rank_history_on_conn(&mut tx, mode, rx).await?;
         }
         if let Some(actor_id) = actor_id {
             Self::insert_audit_log_on_conn(

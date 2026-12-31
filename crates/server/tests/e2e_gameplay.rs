@@ -2004,6 +2004,35 @@ async fn e2e_admin_reverify_legacy_scores() {
         );
     }
 
+    // A different map revision with identical hit objects would still simulate.
+    // Do not promote it, even when the replay itself is valid.
+    let taiko_path = env.base_dir.join("data/beatmaps/991101.osu");
+    std::fs::write(
+        &taiko_path,
+        taiko_osu.replace("Legacy Taiko", "Other Revision"),
+    )
+    .unwrap();
+    let wrong = client
+        .post(format!("{}/api/admin/scores/reverify", env.base_url))
+        .bearer_auth(&owner_token)
+        .json(&serde_json::json!({"mode": 1}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(wrong.status(), 200);
+    let wrong: Value = wrong.json().await.unwrap();
+    assert_eq!(wrong["scanned"], 2);
+    assert_eq!(wrong["promoted"], 0, "{wrong}");
+    assert_eq!(wrong["failed_simulation"], 2);
+    let unchanged: (String, f64) =
+        sqlx::query_as("SELECT verification_status, pp FROM scores WHERE id = ?1")
+            .bind(id_taiko_ok)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(unchanged, ("structural_only".into(), 0.0));
+    std::fs::write(taiko_path, taiko_osu).unwrap();
+
     // Run re-verify as Owner with an empty body.
     let res = client
         .post(format!("{}/api/admin/scores/reverify", env.base_url))

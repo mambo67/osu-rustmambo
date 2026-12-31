@@ -192,10 +192,10 @@ impl Database {
         Ok(())
     }
 
-    pub(super) async fn refresh_map_players(
+    pub(super) async fn refresh_map_players_stats_only(
         conn: &mut sqlx::SqliteConnection,
         md5: &str,
-    ) -> Result<(), CoreError> {
+    ) -> Result<std::collections::BTreeSet<(i64, bool)>, CoreError> {
         Self::reselect_personal_bests_on_conn(conn, md5).await?;
         let players: Vec<(i64, i64)> = sqlx::query_as(
             "SELECT DISTINCT user_id, mode FROM scores WHERE beatmap_md5 = ? AND status = 2",
@@ -203,11 +203,25 @@ impl Database {
         .bind(md5)
         .fetch_all(&mut *conn)
         .await?;
+        let mut affected_rulesets = std::collections::BTreeSet::new();
         for (id, mode) in players {
-            Self::recompute_user_mode_stats_on_conn(conn, id, mode, true).await?;
+            Self::recompute_user_mode_stats_on_conn(conn, id, mode).await?;
+            affected_rulesets.insert((mode, false));
             if mode == 0 {
-                Self::recompute_user_rx_stats_on_conn(conn, id, true).await?;
+                Self::recompute_user_rx_stats_on_conn(conn, id).await?;
+                affected_rulesets.insert((0, true));
             }
+        }
+        Ok(affected_rulesets)
+    }
+
+    pub(super) async fn refresh_map_players(
+        conn: &mut sqlx::SqliteConnection,
+        md5: &str,
+    ) -> Result<(), CoreError> {
+        let affected_rulesets = Self::refresh_map_players_stats_only(conn, md5).await?;
+        for (mode, rx) in affected_rulesets {
+            Self::snapshot_ruleset_rank_history_on_conn(conn, mode, rx).await?;
         }
         Ok(())
     }
@@ -609,10 +623,9 @@ impl Database {
             let score_id = insert_res.last_insert_rowid();
 
             let (weighted_pp, ranked_score_sum, new_accuracy) = if is_std_rx {
-                Self::recompute_user_rx_stats_on_conn(&mut tx, input.user_id, false).await?
+                Self::recompute_user_rx_stats_on_conn(&mut tx, input.user_id).await?
             } else {
-                Self::recompute_user_mode_stats_on_conn(&mut tx, input.user_id, input.mode, false)
-                    .await?
+                Self::recompute_user_mode_stats_on_conn(&mut tx, input.user_id, input.mode).await?
             };
 
             let new_total_score = old_stats.total_score + input.score;
@@ -1639,8 +1652,12 @@ impl Database {
                 }
             }
 
+            let mut affected_rulesets = std::collections::BTreeSet::new();
             for md5 in &affected_maps {
-                Self::refresh_map_players(&mut tx, md5).await?;
+                affected_rulesets.extend(Self::refresh_map_players_stats_only(&mut tx, md5).await?);
+            }
+            for (mode, rx) in affected_rulesets {
+                Self::snapshot_ruleset_rank_history_on_conn(&mut tx, mode, rx).await?;
             }
 
             let details = format!(

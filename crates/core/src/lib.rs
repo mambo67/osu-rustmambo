@@ -30,12 +30,13 @@ pub use pp::{
     calculate_pp_breakdown, calculate_pp_breakdown_for_mode, calculate_pp_for_mode,
     calculate_pp_for_mode_optional_combo, calculate_pp_for_mode_with_hits, calculate_pp_from_file,
     calculate_pp_from_file_with_hits, format_mods, parse_mods_str, select_pp_calculator,
-    PpBreakdown, PpCalculatorKind, PpHitResults, PpSummary,
+    BeatmapLoadError, CheckedBeatmap, PpBreakdown, PpCalculatorKind, PpHitResults, PpSummary,
 };
 pub use replay::{
     encode_osr_file, evaluate_replay_heuristics, simulate_replay_against_beatmap,
-    verify_replay_payload, ExpectedReplayMeta, HeuristicFlag, ReplayError, ReplayFrame,
-    ReplaySimulationResult, ReplayVerificationTier, VerifiedReplay,
+    simulate_replay_against_checked_beatmap, verify_replay_payload, ExpectedReplayMeta,
+    HeuristicFlag, ReplayError, ReplayFrame, ReplaySimulationResult, ReplayVerificationTier,
+    VerifiedReplay,
 };
 
 use thiserror::Error;
