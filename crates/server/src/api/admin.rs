@@ -242,70 +242,191 @@ pub(crate) fn spawn_pp_recalc(state: AppState, beatmap_md5: String) {
     });
 }
 
-async fn compute_map_pp_updates_with_state(
-    state: &AppState,
-    path: &std::path::Path,
-    scores: &[osu_aio_core::PpRecalcScoreRow],
+fn score_to_pp_hits(score: &osu_aio_core::PpRecalcScoreRow) -> osu_aio_core::PpHitResults {
+    osu_aio_core::PpHitResults {
+        n300: score.count_300.max(0) as u32,
+        n100: score.count_100.max(0) as u32,
+        n50: score.count_50.max(0) as u32,
+        n_geki: score.count_geki.max(0) as u32,
+        n_katu: score.count_katu.max(0) as u32,
+        misses: score.count_miss.max(0) as u32,
+        legacy_total_score: Some(score.score),
+    }
+}
+
+enum MapRecalcOutcome {
+    Updated(usize),
+    NoScores,
+    MissingFile,
+    StatusChanged,
+    Failed(String),
+}
+
+async fn load_checked_beatmap_for_recalc(
+    state: Option<&AppState>,
+    data_dir: &str,
+    beatmap_id: i64,
+    md5: &str,
+    fetch_missing: bool,
+) -> Result<std::sync::Arc<osu_aio_core::CheckedBeatmap>, osu_aio_core::BeatmapLoadError> {
+    let local_path = crate::beatmap_cache::cached_osu_path(data_dir, beatmap_id);
+    let expected_md5 = md5.to_string();
+    let local_res = tokio::task::spawn_blocking(move || {
+        osu_aio_core::CheckedBeatmap::from_file_verified(&local_path, &expected_md5)
+    })
+    .await
+    .map_err(|e| osu_aio_core::BeatmapLoadError::Invalid(e.to_string()))?;
+
+    match local_res {
+        Ok(checked) => Ok(std::sync::Arc::new(checked)),
+        Err(first_err) => {
+            if fetch_missing {
+                if let Some(st) = state {
+                    if let Some((_, Some(fetched))) =
+                        crate::beatmap_cache::ensure_beatmap(st, md5).await
+                    {
+                        let expected_md5 = md5.to_string();
+                        let fetched_res = tokio::task::spawn_blocking(move || {
+                            osu_aio_core::CheckedBeatmap::from_file_verified(
+                                &fetched,
+                                &expected_md5,
+                            )
+                        })
+                        .await
+                        .map_err(|e| osu_aio_core::BeatmapLoadError::Invalid(e.to_string()))?;
+                        return match fetched_res {
+                            Ok(checked) => Ok(std::sync::Arc::new(checked)),
+                            Err(osu_aio_core::BeatmapLoadError::Missing) => Err(first_err),
+                            Err(e) => Err(e),
+                        };
+                    }
+                }
+            }
+            Err(first_err)
+        }
+    }
+}
+
+async fn compute_map_pp_updates(
+    state: Option<&AppState>,
+    checked: std::sync::Arc<osu_aio_core::CheckedBeatmap>,
+    scores: Vec<osu_aio_core::PpRecalcScoreRow>,
 ) -> Result<Vec<(i64, f64)>, String> {
-    let mut updates = Vec::with_capacity(scores.len());
-    for score in scores {
-        let _cpu = state.acquire_cpu_permit().await;
-        let calc_path = path.to_path_buf();
-        let mode = score.mode.clamp(0, 3) as u8;
-        let mods = score.mods.max(0) as u32;
-        let combo = score.max_combo.max(0) as u32;
-        let hits = osu_aio_core::PpHitResults {
-            n300: score.count_300.max(0) as u32,
-            n100: score.count_100.max(0) as u32,
-            n50: score.count_50.max(0) as u32,
-            n_geki: score.count_geki.max(0) as u32,
-            n_katu: score.count_katu.max(0) as u32,
-            misses: score.count_miss.max(0) as u32,
-            legacy_total_score: Some(score.score),
-        };
-        let summary = tokio::task::spawn_blocking(move || {
-            osu_aio_core::calculate_pp_for_mode_with_hits(&calc_path, mode, mods, combo, hits)
+    match state {
+        Some(st) => {
+            let mut updates = Vec::with_capacity(scores.len());
+            for score in scores {
+                let _cpu = st.acquire_cpu_permit().await;
+                let checked = std::sync::Arc::clone(&checked);
+                let mode = score.mode.clamp(0, 3) as u8;
+                let mods = score.mods.max(0) as u32;
+                let combo = score.max_combo.max(0) as u32;
+                let hits = score_to_pp_hits(&score);
+                let score_id = score.id;
+                let summary = tokio::task::spawn_blocking(move || {
+                    checked.calculate_for_mode_with_hits(mode, mods, combo, hits)
+                })
+                .await
+                .map_err(|e| e.to_string())?
+                .map_err(|e| e.to_string())?;
+                updates.push((score_id, summary.pp));
+            }
+            Ok(updates)
+        }
+        None => tokio::task::spawn_blocking(move || {
+            let mut updates = Vec::with_capacity(scores.len());
+            for score in scores {
+                let pp = checked
+                    .calculate_for_mode_with_hits(
+                        score.mode.clamp(0, 3) as u8,
+                        score.mods.max(0) as u32,
+                        score.max_combo.max(0) as u32,
+                        score_to_pp_hits(&score),
+                    )
+                    .map_err(|e| e.to_string())?
+                    .pp;
+                updates.push((score.id, pp));
+            }
+            Ok::<Vec<(i64, f64)>, String>(updates)
         })
         .await
-        .map_err(|e| e.to_string())?
-        .map_err(|e| e.to_string())?;
-        updates.push((score.id, summary.pp));
+        .map_err(|e| e.to_string())?,
     }
-    Ok(updates)
+}
+
+async fn recalc_beatmap_pp_once(
+    state: Option<&AppState>,
+    db: &osu_aio_core::Database,
+    data_dir: &str,
+    beatmap_id: i64,
+    md5: &str,
+    fetch_missing: bool,
+) -> MapRecalcOutcome {
+    let checked = match load_checked_beatmap_for_recalc(
+        state,
+        data_dir,
+        beatmap_id,
+        md5,
+        fetch_missing,
+    )
+    .await
+    {
+        Ok(c) => c,
+        Err(osu_aio_core::BeatmapLoadError::Missing) => return MapRecalcOutcome::MissingFile,
+        Err(osu_aio_core::BeatmapLoadError::Invalid(msg)) => {
+            return MapRecalcOutcome::Failed(msg);
+        }
+    };
+
+    let scores = match db.scores_for_pp_recalc(md5).await {
+        Ok(rows) => rows,
+        Err(e) => return MapRecalcOutcome::Failed(e.to_string()),
+    };
+    if scores.is_empty() {
+        return MapRecalcOutcome::NoScores;
+    }
+
+    // Compute everything from the single verified snapshot with no DB lock held.
+    let updates = match compute_map_pp_updates(state, checked, scores).await {
+        Ok(u) => u,
+        Err(e) => return MapRecalcOutcome::Failed(e),
+    };
+    let count = updates.len();
+    match db.apply_pp_recalc(md5, &updates).await {
+        Ok(true) => MapRecalcOutcome::Updated(count),
+        Ok(false) => MapRecalcOutcome::StatusChanged,
+        Err(e) => MapRecalcOutcome::Failed(e.to_string()),
+    }
 }
 
 async fn pp_recalc_inner(state: &AppState, beatmap_md5: &str) -> Result<(), String> {
-    let bm = state
+    let cached = state
         .db
         .get_beatmap_by_md5(beatmap_md5)
         .await
-        .map_err(|e| e.to_string())?
-        .ok_or("beatmap not cached")?;
-    let ensured = crate::beatmap_cache::ensure_beatmap(state, beatmap_md5).await;
-    let path = match ensured {
-        Some((_, Some(path))) => path,
-        _ => crate::beatmap_cache::cached_osu_path(&state.config.data_dir, bm.id),
+        .map_err(|e| e.to_string())?;
+    let bm = match cached {
+        Some(bm) if bm.id > 0 && bm.title != "Unknown Title" => bm,
+        _ => match crate::beatmap_cache::ensure_beatmap(state, beatmap_md5).await {
+            Some((bm, _)) if bm.id > 0 => bm,
+            _ => return Err("beatmap not cached".to_string()),
+        },
     };
-    if !path.exists() {
-        return Err("beatmap file missing".to_string());
+    match recalc_beatmap_pp_once(
+        Some(state),
+        &state.db,
+        &state.config.data_dir,
+        bm.id,
+        beatmap_md5,
+        true,
+    )
+    .await
+    {
+        MapRecalcOutcome::Updated(_) | MapRecalcOutcome::NoScores => Ok(()),
+        MapRecalcOutcome::MissingFile => Err("beatmap file missing".to_string()),
+        MapRecalcOutcome::StatusChanged => Err("beatmap status changed during recalc".to_string()),
+        MapRecalcOutcome::Failed(msg) => Err(msg),
     }
-    let scores = state
-        .db
-        .scores_for_pp_recalc(beatmap_md5)
-        .await
-        .map_err(|e| e.to_string())?;
-    // Compute everything first (no DB transaction held); any failure aborts
-    // the whole recalculation so no half-updated PP is written.
-    let updates = compute_map_pp_updates_with_state(state, &path, &scores).await?;
-    let applied = state
-        .db
-        .apply_pp_recalc(beatmap_md5, &updates)
-        .await
-        .map_err(|e| e.to_string())?;
-    if !applied {
-        return Err("beatmap status changed during recalc".to_string());
-    }
-    Ok(())
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -348,73 +469,20 @@ pub async fn recalculate_all_ranked_pp_offline(
     };
 
     for (beatmap_id, md5) in beatmaps {
-        let path = crate::beatmap_cache::cached_osu_path(data_dir, beatmap_id);
-        let is_file = path
-            .symlink_metadata()
-            .map(|m| m.is_file())
-            .unwrap_or(false);
-        if !is_file {
-            summary.maps_skipped_missing_file += 1;
-            continue;
-        }
-
-        let scores = db.scores_for_pp_recalc(&md5).await?;
-        if scores.is_empty() {
-            continue;
-        }
-        let calc_path = path.clone();
-        let calc_result = tokio::task::spawn_blocking(move || {
-            let mut updates = Vec::with_capacity(scores.len());
-            for score in scores {
-                let hits = osu_aio_core::PpHitResults {
-                    n300: score.count_300.max(0) as u32,
-                    n100: score.count_100.max(0) as u32,
-                    n50: score.count_50.max(0) as u32,
-                    n_geki: score.count_geki.max(0) as u32,
-                    n_katu: score.count_katu.max(0) as u32,
-                    misses: score.count_miss.max(0) as u32,
-                    legacy_total_score: Some(score.score),
-                };
-                let pp = osu_aio_core::calculate_pp_for_mode_with_hits(
-                    &calc_path,
-                    score.mode.clamp(0, 3) as u8,
-                    score.mods.max(0) as u32,
-                    score.max_combo.max(0) as u32,
-                    hits,
-                )
-                .map_err(|e| e.to_string())?
-                .pp;
-                updates.push((score.id, pp));
-            }
-            Ok::<Vec<(i64, f64)>, String>(updates)
-        })
-        .await;
-
-        let updates = match calc_result {
-            Ok(Ok(u)) => u,
-            Ok(Err(e)) => {
-                tracing::warn!(beatmap_md5 = %md5, error = %e, "bulk pp recalc failed for beatmap");
-                summary.maps_failed += 1;
-                continue;
-            }
-            Err(e) => {
-                tracing::warn!(beatmap_md5 = %md5, error = %e, "bulk pp recalc join error");
-                summary.maps_failed += 1;
-                continue;
-            }
-        };
-
-        let count = updates.len();
-        match db.apply_pp_recalc(&md5, &updates).await {
-            Ok(true) => {
+        match recalc_beatmap_pp_once(None, db, data_dir, beatmap_id, &md5, false).await {
+            MapRecalcOutcome::Updated(count) => {
                 summary.maps_updated += 1;
                 summary.scores_updated += count;
             }
-            Ok(false) => {
+            MapRecalcOutcome::NoScores => {}
+            MapRecalcOutcome::MissingFile => {
+                summary.maps_skipped_missing_file += 1;
+            }
+            MapRecalcOutcome::StatusChanged => {
                 summary.maps_skipped_status_changed += 1;
             }
-            Err(e) => {
-                tracing::warn!(beatmap_md5 = %md5, error = %e, "bulk pp recalc apply failed");
+            MapRecalcOutcome::Failed(e) => {
+                tracing::warn!(beatmap_md5 = %md5, error = %e, "bulk pp recalc failed for beatmap");
                 summary.maps_failed += 1;
             }
         }
@@ -472,65 +540,29 @@ pub(crate) async fn execute_bulk_pp_recalc(
             md5: md5.clone(),
         };
 
-        let local_path = crate::beatmap_cache::cached_osu_path(&state.config.data_dir, beatmap_id);
-        let local_is_file = local_path
-            .symlink_metadata()
-            .map(|m| m.is_file())
-            .unwrap_or(false);
-        let path = if local_is_file {
-            local_path
-        } else if fetch_missing {
-            match crate::beatmap_cache::ensure_beatmap(state, &md5).await {
-                Some((_, Some(fetched)))
-                    if fetched
-                        .symlink_metadata()
-                        .map(|m| m.is_file())
-                        .unwrap_or(false) =>
-                {
-                    fetched
-                }
-                _ => {
-                    summary.maps_skipped_missing_file += 1;
-                    continue;
-                }
-            }
-        } else {
-            summary.maps_skipped_missing_file += 1;
-            continue;
-        };
-
-        let scores = match state.db.scores_for_pp_recalc(&md5).await {
-            Ok(rows) => rows,
-            Err(e) => {
-                tracing::warn!(beatmap_md5 = %md5, error = %e, "bulk pp recalc load scores failed");
-                summary.maps_failed += 1;
-                continue;
-            }
-        };
-        if scores.is_empty() {
-            continue;
-        }
-
-        let updates = match compute_map_pp_updates_with_state(state, &path, &scores).await {
-            Ok(u) => u,
-            Err(e) => {
-                tracing::warn!(beatmap_md5 = %md5, error = %e, "bulk pp recalc compute failed");
-                summary.maps_failed += 1;
-                continue;
-            }
-        };
-
-        let count = updates.len();
-        match state.db.apply_pp_recalc(&md5, &updates).await {
-            Ok(true) => {
+        match recalc_beatmap_pp_once(
+            Some(state),
+            &state.db,
+            &state.config.data_dir,
+            beatmap_id,
+            &md5,
+            fetch_missing,
+        )
+        .await
+        {
+            MapRecalcOutcome::Updated(count) => {
                 summary.maps_updated += 1;
                 summary.scores_updated += count;
             }
-            Ok(false) => {
+            MapRecalcOutcome::NoScores => {}
+            MapRecalcOutcome::MissingFile => {
+                summary.maps_skipped_missing_file += 1;
+            }
+            MapRecalcOutcome::StatusChanged => {
                 summary.maps_skipped_status_changed += 1;
             }
-            Err(e) => {
-                tracing::warn!(beatmap_md5 = %md5, error = %e, "bulk pp recalc apply failed");
+            MapRecalcOutcome::Failed(e) => {
+                tracing::warn!(beatmap_md5 = %md5, error = %e, "bulk pp recalc failed");
                 summary.maps_failed += 1;
             }
         }
@@ -1066,6 +1098,19 @@ pub async fn admin_reverify_legacy_scores(
                 return ReverifyOutcome::FailedSimulation;
             };
 
+            let checked = match osu_aio_core::CheckedBeatmap::from_file_verified(
+                &osu_path,
+                &cand.beatmap_md5,
+            ) {
+                Ok(c) => c,
+                Err(osu_aio_core::BeatmapLoadError::Missing) => {
+                    return ReverifyOutcome::MissingFiles;
+                }
+                Err(osu_aio_core::BeatmapLoadError::Invalid(_)) => {
+                    return ReverifyOutcome::FailedSimulation;
+                }
+            };
+
             let hits = osu_aio_core::PpHitResults {
                 n300: cand.count_300.max(0) as u32,
                 n100: cand.count_100.max(0) as u32,
@@ -1075,8 +1120,7 @@ pub async fn admin_reverify_legacy_scores(
                 misses: cand.count_miss.max(0) as u32,
                 legacy_total_score: Some(cand.score),
             };
-            let Ok(summary) = osu_aio_core::calculate_pp_for_mode_with_hits(
-                &osu_path,
+            let Ok(summary) = checked.calculate_for_mode_with_hits(
                 cand.mode.clamp(0, 3) as u8,
                 cand.mods.max(0) as u32,
                 cand.max_combo.max(0) as u32,
@@ -1088,9 +1132,9 @@ pub async fn admin_reverify_legacy_scores(
                 return ReverifyOutcome::FailedSimulation;
             }
 
-            match osu_aio_core::simulate_replay_against_beatmap(
+            match osu_aio_core::simulate_replay_against_checked_beatmap(
                 &verified,
-                &osu_path,
+                &checked,
                 &meta,
                 summary.max_combo,
             ) {

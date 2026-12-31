@@ -60,7 +60,6 @@ impl Database {
         conn: &mut sqlx::SqliteConnection,
         user_id: i64,
         mode: i64,
-        snapshot_history: bool,
     ) -> Result<(f64, i64, f64), CoreError> {
         let top_sql = format!(
             "SELECT s.pp, s.accuracy FROM scores s
@@ -103,25 +102,12 @@ impl Database {
         .execute(&mut *conn)
         .await?;
 
-        if snapshot_history {
-            Self::snapshot_rank_history_on_conn(
-                conn,
-                user_id,
-                mode,
-                false,
-                weighted_pp,
-                new_accuracy,
-            )
-            .await?;
-        }
-
         Ok((weighted_pp, ranked_score_sum, new_accuracy))
     }
 
     pub(super) async fn recompute_user_rx_stats_on_conn(
         conn: &mut sqlx::SqliteConnection,
         user_id: i64,
-        snapshot_history: bool,
     ) -> Result<(f64, i64, f64), CoreError> {
         let top_sql = format!(
             "SELECT s.pp, s.accuracy FROM scores s
@@ -162,12 +148,77 @@ impl Database {
         .execute(&mut *conn)
         .await?;
 
-        if snapshot_history {
-            Self::snapshot_rank_history_on_conn(conn, user_id, 0, true, weighted_pp, new_accuracy)
-                .await?;
-        }
-
         Ok((weighted_pp, ranked_score_sum, new_accuracy))
+    }
+
+    /// Upserts today's (UTC) rank/PP snapshot for every eligible player in `(mode, rx)`
+    /// using a single set-based `ROW_NUMBER()` pass over the finalized stats, and prunes
+    /// history rows older than 90 days for that ruleset.
+    pub(super) async fn snapshot_ruleset_rank_history_on_conn(
+        conn: &mut sqlx::SqliteConnection,
+        mode: i64,
+        rx: bool,
+    ) -> Result<(), CoreError> {
+        if rx && mode != 0 {
+            return Ok(());
+        }
+        let (stats_table, mode_filter, pred_es) = if rx {
+            (
+                "user_stats_rx",
+                "1 = 1",
+                competitive_predicate(LOCAL_RX_PB, "es"),
+            )
+        } else {
+            (
+                "user_stats",
+                "s.mode = ?1",
+                competitive_predicate(LOCAL_PB, "es"),
+            )
+        };
+        let upsert_sql = format!(
+            "WITH ranked AS (
+                SELECT
+                    u.id AS user_id,
+                    ROW_NUMBER() OVER (ORDER BY s.pp DESC, s.ranked_score DESC, u.id ASC) AS global_rank,
+                    s.pp,
+                    s.accuracy
+                FROM {stats_table} s
+                JOIN users u ON u.id = s.user_id
+                WHERE {mode_filter}
+                  AND u.id != 1
+                  AND u.restricted = 0
+                  AND EXISTS (
+                      SELECT 1 FROM scores es
+                      WHERE es.user_id = u.id AND es.mode = ?1 AND {pred_es}
+                  )
+            )
+            INSERT INTO user_rank_history (user_id, mode, rx, day, global_rank, pp, accuracy)
+            SELECT user_id, ?1, ?2, date('now'), global_rank, pp, accuracy
+            FROM ranked
+            WHERE 1 = 1
+            ON CONFLICT(user_id, mode, rx, day) DO UPDATE SET
+                global_rank = excluded.global_rank,
+                pp = excluded.pp,
+                accuracy = excluded.accuracy
+            WHERE user_rank_history.global_rank IS NOT excluded.global_rank
+               OR user_rank_history.pp IS NOT excluded.pp
+               OR user_rank_history.accuracy IS NOT excluded.accuracy"
+        );
+        sqlx::query(&upsert_sql)
+            .bind(mode)
+            .bind(i64::from(rx))
+            .execute(&mut *conn)
+            .await?;
+        sqlx::query(
+            "DELETE FROM user_rank_history
+             WHERE mode = ?1 AND rx = ?2
+               AND day < date('now', '-90 days')",
+        )
+        .bind(mode)
+        .bind(i64::from(rx))
+        .execute(&mut *conn)
+        .await?;
+        Ok(())
     }
 
     /// Upserts today's (UTC) rank/PP snapshot when the player is ranked and
@@ -235,15 +286,25 @@ impl Database {
                 sqlx::query_as("SELECT user_id, mode FROM user_stats WHERE user_id != 1")
                     .fetch_all(&mut *tx)
                     .await?;
+            let mut vanilla_modes = std::collections::BTreeSet::new();
             for (user_id, mode) in rows {
-                Self::recompute_user_mode_stats_on_conn(&mut tx, user_id, mode, true).await?;
+                Self::recompute_user_mode_stats_on_conn(&mut tx, user_id, mode).await?;
+                vanilla_modes.insert(mode);
             }
             let rx_users: Vec<(i64,)> =
                 sqlx::query_as("SELECT user_id FROM user_stats_rx WHERE user_id != 1")
                     .fetch_all(&mut *tx)
                     .await?;
+            let has_rx = !rx_users.is_empty();
             for (user_id,) in rx_users {
-                Self::recompute_user_rx_stats_on_conn(&mut tx, user_id, true).await?;
+                Self::recompute_user_rx_stats_on_conn(&mut tx, user_id).await?;
+            }
+            // Phase 2: snapshot ranks from the finalized stats inside the same transaction.
+            for mode in vanilla_modes {
+                Self::snapshot_ruleset_rank_history_on_conn(&mut tx, mode, false).await?;
+            }
+            if has_rx {
+                Self::snapshot_ruleset_rank_history_on_conn(&mut tx, 0, true).await?;
             }
             Ok(())
         }

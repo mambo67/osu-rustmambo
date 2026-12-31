@@ -1,4 +1,7 @@
+use std::fmt;
+use std::io::Read;
 use std::path::Path;
+use std::sync::OnceLock;
 
 use akatsuki_pp::osu_2019::OsuPP as AkatsukiOsuPP;
 use rosu_pp::any::DifficultyAttributes as RosuDifficultyAttributes;
@@ -12,6 +15,222 @@ use crate::CoreError;
 const SCORE_V2_MOD: u32 = 1 << 29;
 const LEGACY_SCORE_WRAP: i64 = 1 << 32;
 const MAX_SCORE_ESTIMATE_ERROR: f64 = 0.25;
+const MAX_OSU_FILE_BYTES: u64 = 5 * 1024 * 1024;
+
+fn is_hex_md5(s: &str) -> bool {
+    s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Failure loading and verifying a `.osu` beatmap snapshot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BeatmapLoadError {
+    /// The `.osu` file does not exist on disk.
+    Missing,
+    /// The `.osu` file failed type/size/MD5/parse/suspicion validation or I/O failed.
+    Invalid(String),
+}
+
+impl fmt::Display for BeatmapLoadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Missing => f.write_str("beatmap file missing"),
+            Self::Invalid(msg) => f.write_str(msg),
+        }
+    }
+}
+
+impl std::error::Error for BeatmapLoadError {}
+
+/// Immutable, single-read `.osu` beatmap snapshot verified against an expected MD5 digest.
+///
+/// The parsed `rosu-pp` beatmap and lazily parsed `akatsuki-pp` beatmap are both derived from
+/// the exact same in-memory byte slice, preventing disk re-reads and TOCTOU swaps between scores.
+pub struct CheckedBeatmap {
+    bytes: Vec<u8>,
+    md5: String,
+    rosu_map: RosuBeatmap,
+    akatsuki_map: OnceLock<Result<akatsuki_pp::Beatmap, String>>,
+}
+
+impl CheckedBeatmap {
+    /// Verifies `bytes` against `expected_md5`, parses with `rosu-pp`, and checks suspicion.
+    pub fn from_bytes_verified(
+        bytes: Vec<u8>,
+        expected_md5: &str,
+    ) -> Result<Self, BeatmapLoadError> {
+        let expected = expected_md5.trim();
+        if !is_hex_md5(expected) {
+            return Err(BeatmapLoadError::Invalid(format!(
+                "invalid expected beatmap MD5: {expected}"
+            )));
+        }
+        let actual_md5 = crate::auth::md5_hex(&bytes);
+        if !actual_md5.eq_ignore_ascii_case(expected) {
+            return Err(BeatmapLoadError::Invalid(format!(
+                "beatmap MD5 mismatch: expected {}, got {actual_md5}",
+                expected.to_ascii_lowercase()
+            )));
+        }
+        let rosu_map = RosuBeatmap::from_bytes(&bytes)
+            .map_err(|e| BeatmapLoadError::Invalid(e.to_string()))?;
+        rosu_map
+            .check_suspicion()
+            .map_err(|s| BeatmapLoadError::Invalid(format!("suspicious beatmap: {s:?}")))?;
+        Ok(Self {
+            bytes,
+            md5: actual_md5,
+            rosu_map,
+            akatsuki_map: OnceLock::new(),
+        })
+    }
+
+    /// Reads a regular `.osu` file once (rejecting symlinks and oversized files), closes it,
+    /// and verifies its content against `expected_md5`.
+    pub fn from_file_verified(
+        beatmap_path: impl AsRef<Path>,
+        expected_md5: &str,
+    ) -> Result<Self, BeatmapLoadError> {
+        let path = beatmap_path.as_ref();
+        let meta = path.symlink_metadata().map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                BeatmapLoadError::Missing
+            } else {
+                BeatmapLoadError::Invalid(e.to_string())
+            }
+        })?;
+        if !meta.is_file() {
+            return Err(BeatmapLoadError::Invalid(
+                "beatmap path is not a regular file".to_string(),
+            ));
+        }
+        if meta.len() > MAX_OSU_FILE_BYTES {
+            return Err(BeatmapLoadError::Invalid(format!(
+                "beatmap file exceeds size limit ({} bytes)",
+                meta.len()
+            )));
+        }
+
+        let file = std::fs::File::open(path).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                BeatmapLoadError::Missing
+            } else {
+                BeatmapLoadError::Invalid(e.to_string())
+            }
+        })?;
+        let file_meta = file
+            .metadata()
+            .map_err(|e| BeatmapLoadError::Invalid(e.to_string()))?;
+        if !file_meta.is_file() {
+            return Err(BeatmapLoadError::Invalid(
+                "beatmap path is not a regular file".to_string(),
+            ));
+        }
+
+        let mut bytes = Vec::with_capacity(file_meta.len().min(MAX_OSU_FILE_BYTES) as usize);
+        file.take(MAX_OSU_FILE_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|e| BeatmapLoadError::Invalid(e.to_string()))?;
+        if bytes.len() as u64 > MAX_OSU_FILE_BYTES {
+            return Err(BeatmapLoadError::Invalid(format!(
+                "beatmap file exceeds size limit ({} bytes)",
+                bytes.len()
+            )));
+        }
+
+        Self::from_bytes_verified(bytes, expected_md5)
+    }
+
+    fn from_path_unchecked(beatmap_path: &Path) -> Result<Self, CoreError> {
+        let bytes = std::fs::read(beatmap_path).map_err(|e| CoreError::Pp(e.to_string()))?;
+        let md5 = crate::auth::md5_hex(&bytes);
+        let rosu_map = RosuBeatmap::from_bytes(&bytes).map_err(|e| CoreError::Pp(e.to_string()))?;
+        rosu_map
+            .check_suspicion()
+            .map_err(|s| CoreError::Pp(format!("suspicious beatmap: {s:?}")))?;
+        Ok(Self {
+            bytes,
+            md5,
+            rosu_map,
+            akatsuki_map: OnceLock::new(),
+        })
+    }
+
+    /// Lowercase hex MD5 digest of the verified snapshot bytes.
+    pub fn md5(&self) -> &str {
+        &self.md5
+    }
+
+    /// Parsed `rosu-pp` beatmap corresponding to the verified snapshot bytes.
+    pub fn rosu_map(&self) -> &RosuBeatmap {
+        &self.rosu_map
+    }
+
+    fn akatsuki_map(&self) -> Result<&akatsuki_pp::Beatmap, CoreError> {
+        self.akatsuki_map
+            .get_or_init(|| {
+                akatsuki_pp::Beatmap::from_bytes(&self.bytes).map_err(|e| e.to_string())
+            })
+            .as_ref()
+            .map_err(|e| CoreError::Pp(e.clone()))
+    }
+
+    /// Calculates star rating and Akatsuki-parity PP for an explicit mode using exact hit counts.
+    pub fn calculate_for_mode_with_hits(
+        &self,
+        mode: u8,
+        mods: u32,
+        combo: u32,
+        hits: PpHitResults,
+    ) -> Result<PpSummary, CoreError> {
+        calculate_on_checked(self, Some(mode), mods, Some(combo), PpQuery::Hits(hits))
+    }
+
+    /// Calculates star rating and Akatsuki-parity PP for an explicit mode using accuracy and misses.
+    pub fn calculate_for_mode(
+        &self,
+        mode: u8,
+        mods: u32,
+        combo: u32,
+        accuracy: f64,
+        misses: u32,
+    ) -> Result<PpSummary, CoreError> {
+        calculate_on_checked(
+            self,
+            Some(mode),
+            mods,
+            Some(combo),
+            PpQuery::Accuracy { accuracy, misses },
+        )
+    }
+
+    /// Calculates star rating and Akatsuki-parity PP for an explicit mode using accuracy and
+    /// misses, treating `combo: None` as full combo instead of 0.
+    pub fn calculate_for_mode_optional_combo(
+        &self,
+        mode: u8,
+        mods: u32,
+        combo: Option<u32>,
+        accuracy: f64,
+        misses: u32,
+    ) -> Result<PpSummary, CoreError> {
+        calculate_on_checked(
+            self,
+            Some(mode),
+            mods,
+            combo,
+            PpQuery::Accuracy { accuracy, misses },
+        )
+    }
+
+    /// Calculates Star Rating and FC PP values for 100%, 99%, 98%, and 95% accuracy.
+    pub fn calculate_breakdown_for_mode(
+        &self,
+        mode: u8,
+        mods: u32,
+    ) -> Result<PpBreakdown, CoreError> {
+        calculate_breakdown_on_checked(self, Some(mode), mods)
+    }
+}
 
 /// Which Akatsuki-parity performance calculator handles a `(mode, mods)` pair.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -187,22 +406,14 @@ fn osu2019_hits_from_accuracy(
     (n300, n100, n50)
 }
 
-fn load_checked_rosu_map(beatmap_path: &Path) -> Result<(Vec<u8>, RosuBeatmap), CoreError> {
-    let bytes = std::fs::read(beatmap_path).map_err(|e| CoreError::Pp(e.to_string()))?;
-    let map = RosuBeatmap::from_bytes(&bytes).map_err(|e| CoreError::Pp(e.to_string()))?;
-    map.check_suspicion()
-        .map_err(|s| CoreError::Pp(format!("suspicious beatmap: {s:?}")))?;
-    Ok((bytes, map))
-}
-
-fn calculate_with_mode_opt(
-    beatmap_path: &Path,
+fn calculate_on_checked(
+    checked: &CheckedBeatmap,
     explicit_mode: Option<u8>,
     mods: u32,
     combo: Option<u32>,
     query: PpQuery,
 ) -> Result<PpSummary, CoreError> {
-    let (bytes, rosu_map) = load_checked_rosu_map(beatmap_path)?;
+    let rosu_map = &checked.rosu_map;
     let effective_mode = explicit_mode.unwrap_or(rosu_map.mode as u8);
     if effective_mode > 3 {
         return Err(CoreError::Pp(format!(
@@ -279,8 +490,7 @@ fn calculate_with_mode_opt(
             })
         }
         PpCalculatorKind::StandardRelax => {
-            let ak_map = akatsuki_pp::Beatmap::from_bytes(&bytes)
-                .map_err(|e| CoreError::Pp(e.to_string()))?;
+            let ak_map = checked.akatsuki_map()?;
             if ak_map.mode != akatsuki_pp::model::mode::GameMode::Osu {
                 return Err(CoreError::Pp(
                     "standard relax calculator requires an osu!standard beatmap".to_string(),
@@ -296,7 +506,7 @@ fn calculate_with_mode_opt(
                 });
             }
 
-            let mut calc = AkatsukiOsuPP::from_map(&ak_map).mods(mods);
+            let mut calc = AkatsukiOsuPP::from_map(ak_map).mods(mods);
             if let Some(c) = combo {
                 calc = calc.combo(c);
             }
@@ -327,8 +537,7 @@ fn calculate_with_mode_opt(
             })
         }
         PpCalculatorKind::RelaxOrAutopilot => {
-            let ak_map = akatsuki_pp::Beatmap::from_bytes(&bytes)
-                .map_err(|e| CoreError::Pp(e.to_string()))?;
+            let ak_map = checked.akatsuki_map()?;
             let mut perf = ak_map
                 .performance()
                 .try_mode(akatsuki_game_mode(effective_mode)?)
@@ -365,12 +574,23 @@ fn calculate_with_mode_opt(
     }
 }
 
-fn calculate_breakdown_with_mode_opt(
+fn calculate_with_mode_opt(
     beatmap_path: &Path,
     explicit_mode: Option<u8>,
     mods: u32,
+    combo: Option<u32>,
+    query: PpQuery,
+) -> Result<PpSummary, CoreError> {
+    let checked = CheckedBeatmap::from_path_unchecked(beatmap_path)?;
+    calculate_on_checked(&checked, explicit_mode, mods, combo, query)
+}
+
+fn calculate_breakdown_on_checked(
+    checked: &CheckedBeatmap,
+    explicit_mode: Option<u8>,
+    mods: u32,
 ) -> Result<PpBreakdown, CoreError> {
-    let (bytes, rosu_map) = load_checked_rosu_map(beatmap_path)?;
+    let rosu_map = &checked.rosu_map;
     let effective_mode = explicit_mode.unwrap_or(rosu_map.mode as u8);
     if effective_mode > 3 {
         return Err(CoreError::Pp(format!(
@@ -427,8 +647,7 @@ fn calculate_breakdown_with_mode_opt(
             })
         }
         PpCalculatorKind::StandardRelax => {
-            let ak_map = akatsuki_pp::Beatmap::from_bytes(&bytes)
-                .map_err(|e| CoreError::Pp(e.to_string()))?;
+            let ak_map = checked.akatsuki_map()?;
             if ak_map.mode != akatsuki_pp::model::mode::GameMode::Osu {
                 return Err(CoreError::Pp(
                     "standard relax calculator requires an osu!standard beatmap".to_string(),
@@ -446,7 +665,7 @@ fn calculate_breakdown_with_mode_opt(
 
             let (ss_300, ss_100, ss_50) =
                 osu2019_hits_from_accuracy(ak_map.hit_objects.len() as u32, 0, 100.0);
-            let p100 = AkatsukiOsuPP::from_map(&ak_map)
+            let p100 = AkatsukiOsuPP::from_map(ak_map)
                 .mods(mods)
                 .misses(0)
                 .n300(ss_300)
@@ -489,8 +708,7 @@ fn calculate_breakdown_with_mode_opt(
             })
         }
         PpCalculatorKind::RelaxOrAutopilot => {
-            let ak_map = akatsuki_pp::Beatmap::from_bytes(&bytes)
-                .map_err(|e| CoreError::Pp(e.to_string()))?;
+            let ak_map = checked.akatsuki_map()?;
             let p100 = ak_map
                 .performance()
                 .try_mode(akatsuki_game_mode(effective_mode)?)
@@ -541,6 +759,15 @@ fn calculate_breakdown_with_mode_opt(
             })
         }
     }
+}
+
+fn calculate_breakdown_with_mode_opt(
+    beatmap_path: &Path,
+    explicit_mode: Option<u8>,
+    mods: u32,
+) -> Result<PpBreakdown, CoreError> {
+    let checked = CheckedBeatmap::from_path_unchecked(beatmap_path)?;
+    calculate_breakdown_on_checked(&checked, explicit_mode, mods)
 }
 
 /// Calculates star rating and Akatsuki-parity PP for an explicit play mode using exact hit counts.
@@ -1202,5 +1429,65 @@ mod tests {
             );
         }
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn checked_beatmap_verifies_md5_rejects_bad_inputs_and_is_immutable() {
+        let valid_text = synthetic_osu_map();
+        let valid_md5 = crate::auth::md5_hex(valid_text.as_bytes());
+        let path = write_temp_osu("checked_snap", valid_text);
+
+        let missing_path = path.with_file_name("definitely_missing_checked_snap.osu");
+        assert!(matches!(
+            CheckedBeatmap::from_file_verified(&missing_path, &valid_md5),
+            Err(BeatmapLoadError::Missing)
+        ));
+        assert!(matches!(
+            CheckedBeatmap::from_file_verified(&path, "id:101"),
+            Err(BeatmapLoadError::Invalid(ref m)) if m.contains("invalid expected beatmap MD5")
+        ));
+        let wrong_md5 = "00000000000000000000000000000000";
+        assert!(matches!(
+            CheckedBeatmap::from_file_verified(&path, wrong_md5),
+            Err(BeatmapLoadError::Invalid(ref m)) if m.contains("MD5 mismatch")
+        ));
+
+        #[cfg(unix)]
+        {
+            let link_path = path.with_file_name(format!(
+                "osu_aio_pp_checked_link_{}.osu",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_file(&link_path);
+            std::os::unix::fs::symlink(&path, &link_path).unwrap();
+            let link_err = CheckedBeatmap::from_file_verified(&link_path, &valid_md5);
+            let _ = std::fs::remove_file(&link_path);
+            assert!(matches!(
+                link_err,
+                Err(BeatmapLoadError::Invalid(ref m)) if m.contains("not a regular file")
+            ));
+        }
+
+        // Uppercase hex MD5 is accepted and normalized to lowercase.
+        let checked =
+            CheckedBeatmap::from_file_verified(&path, &valid_md5.to_ascii_uppercase()).unwrap();
+        assert_eq!(checked.md5(), valid_md5);
+
+        let rx = MOD_RELAX as u32;
+        let v_before = checked.calculate_for_mode(0, 0, 22, 99.0, 0).unwrap();
+        let rx_before = checked.calculate_for_mode(0, rx, 22, 99.0, 0).unwrap();
+
+        // Overwriting the file on disk after verification must not affect the snapshot.
+        std::fs::write(
+            &path,
+            valid_text.replace("HPDrainRate: 5", "HPDrainRate: 9"),
+        )
+        .unwrap();
+        let v_after = checked.calculate_for_mode(0, 0, 22, 99.0, 0).unwrap();
+        let rx_after = checked.calculate_for_mode(0, rx, 22, 99.0, 0).unwrap();
+        let _ = std::fs::remove_file(&path);
+
+        assert!((v_before.pp - v_after.pp).abs() < 1e-12);
+        assert!((rx_before.pp - rx_after.pp).abs() < 1e-12);
     }
 }

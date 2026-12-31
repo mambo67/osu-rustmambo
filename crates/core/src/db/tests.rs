@@ -4254,3 +4254,271 @@ async fn akatsuki_command_db_helpers_work_atomically() {
     let _ = std::fs::remove_file(format!("{}-wal", tmp_db.display()));
     let _ = std::fs::remove_file(format!("{}-shm", tmp_db.display()));
 }
+
+#[tokio::test]
+async fn round_a_two_phase_rank_history_displacement_ties_and_pruning() {
+    let tmp_db = std::env::temp_dir().join(format!(
+        "osu_aio_round_a_rank_history_{}.db",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_file(&tmp_db);
+    let db = Database::connect(&format!("sqlite://{}", tmp_db.display()))
+        .await
+        .unwrap();
+
+    // Seed players: u1 (higher PP later), u2 (tie PP higher score), u3 (tie PP lower score),
+    // u4 (restricted, excluded), u5 (Loved-only, excluded).
+    let mut users = Vec::new();
+    for i in 1..=5 {
+        let u = db
+            .create_user(
+                &format!("RankHistU{i}"),
+                &format!("rh{i}@example.org"),
+                "pw123456",
+                "TH",
+                false,
+            )
+            .await
+            .unwrap();
+        users.push(u);
+    }
+    db.set_user_restricted(users[3].id, true).await.unwrap();
+
+    let bm_ranked = BeatmapRecord {
+        id: 8101,
+        set_id: 810,
+        md5: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
+        title: "Ranked RH".to_string(),
+        artist: "QA".to_string(),
+        version: "Insane".to_string(),
+        creator: "QA".to_string(),
+        mode: 0,
+        status: 2,
+        stars: 3.0,
+        bpm: 120.0,
+        max_combo: 100,
+    };
+    let bm_loved = BeatmapRecord {
+        id: 8102,
+        set_id: 811,
+        md5: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string(),
+        title: "Loved RH".to_string(),
+        artist: "QA".to_string(),
+        version: "Loved".to_string(),
+        creator: "QA".to_string(),
+        mode: 0,
+        status: 5,
+        stars: 3.0,
+        bpm: 120.0,
+        max_combo: 100,
+    };
+    let bm_taiko = BeatmapRecord {
+        id: 8103,
+        set_id: 812,
+        md5: "cccccccccccccccccccccccccccccccc".to_string(),
+        title: "Taiko RH".to_string(),
+        artist: "QA".to_string(),
+        version: "Oni".to_string(),
+        creator: "QA".to_string(),
+        mode: 1,
+        status: 2,
+        stars: 3.0,
+        bpm: 120.0,
+        max_combo: 100,
+    };
+    let bm_other = BeatmapRecord {
+        id: 8104,
+        set_id: 813,
+        md5: "dddddddddddddddddddddddddddddddd".to_string(),
+        title: "Other Ranked RH".to_string(),
+        artist: "QA".to_string(),
+        version: "Hard".to_string(),
+        creator: "QA".to_string(),
+        mode: 0,
+        status: 2,
+        stars: 2.5,
+        bpm: 120.0,
+        max_combo: 100,
+    };
+    db.upsert_beatmap(&bm_ranked).await.unwrap();
+    db.upsert_beatmap(&bm_loved).await.unwrap();
+    db.upsert_beatmap(&bm_taiko).await.unwrap();
+    db.upsert_beatmap(&bm_other).await.unwrap();
+
+    let insert_score =
+        |uid: i64, md5: &str, mode: i64, score: i64, mods: i64, pp: f64, tier: &str| {
+            let pool = db.pool.clone();
+            let md5 = md5.to_string();
+            let tier = tier.to_string();
+            async move {
+                sqlx::query_scalar::<_, i64>(
+                    "INSERT INTO scores (
+                        user_id, beatmap_md5, mode, score, max_combo,
+                        count_300, count_100, count_50, count_miss,
+                        grade, accuracy, pp, status, verification_status, mods
+                    ) VALUES (?1, ?2, ?3, ?4, 100, 100, 0, 0, 0, 'X', 100.0, ?5, 2, ?6, ?7)
+                    RETURNING id",
+                )
+                .bind(uid)
+                .bind(md5)
+                .bind(mode)
+                .bind(score)
+                .bind(pp)
+                .bind(tier)
+                .bind(mods)
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+            }
+        };
+
+    // u3 has a score on bm_other (50 PP); u1, u2, u4 play bm_ranked.
+    let _s_u3_other = insert_score(
+        users[2].id,
+        &bm_other.md5,
+        0,
+        100_000,
+        0,
+        50.0,
+        "simulated_verified",
+    )
+    .await;
+    db.refresh_beatmap_players(&bm_other.md5).await.unwrap();
+
+    // Batch update on bm_ranked with all players starting at 0 PP:
+    // u2 gets 100 PP (score 110_000), u1 gets 100 PP (score 100_000), u4 restricted gets 500 PP.
+    // Expected order after single pass: u2 (#1), u1 (#2), u3 (#3, displaced from bm_other).
+    let s_u1_r = insert_score(
+        users[0].id,
+        &bm_ranked.md5,
+        0,
+        100_000,
+        0,
+        0.0,
+        "simulated_verified",
+    )
+    .await;
+    let s_u2_r = insert_score(
+        users[1].id,
+        &bm_ranked.md5,
+        0,
+        110_000,
+        0,
+        0.0,
+        "simulated_verified",
+    )
+    .await;
+    let s_u4_r = insert_score(
+        users[3].id,
+        &bm_ranked.md5,
+        0,
+        200_000,
+        0,
+        0.0,
+        "simulated_verified",
+    )
+    .await;
+    let _s_u5_l = insert_score(
+        users[4].id,
+        &bm_loved.md5,
+        0,
+        300_000,
+        0,
+        999.0,
+        "simulated_verified",
+    )
+    .await;
+
+    assert!(db
+        .apply_pp_recalc(
+            &bm_ranked.md5,
+            &[(s_u1_r, 100.0), (s_u2_r, 100.0), (s_u4_r, 500.0)],
+        )
+        .await
+        .unwrap());
+
+    let hist_first: Vec<(i64, i64)> = sqlx::query_as(
+        "SELECT user_id, global_rank FROM user_rank_history
+         WHERE day = date('now') AND mode = 0 AND rx = 0
+         ORDER BY global_rank ASC, user_id ASC",
+    )
+    .fetch_all(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        hist_first,
+        vec![(users[1].id, 1), (users[0].id, 2), (users[2].id, 3)]
+    );
+
+    // Repeating recalc is idempotent.
+    assert!(db
+        .apply_pp_recalc(
+            &bm_ranked.md5,
+            &[(s_u1_r, 100.0), (s_u2_r, 100.0), (s_u4_r, 500.0)],
+        )
+        .await
+        .unwrap());
+    let hist_second: Vec<(i64, i64)> = sqlx::query_as(
+        "SELECT user_id, global_rank FROM user_rank_history
+         WHERE day = date('now') AND mode = 0 AND rx = 0
+         ORDER BY global_rank ASC, user_id ASC",
+    )
+    .fetch_all(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(hist_second, hist_first);
+
+    // Taiko rebuild_stats_now + 90-day pruning check (no RX rows inserted).
+    insert_score(
+        users[0].id,
+        &bm_taiko.md5,
+        1,
+        100_000,
+        0,
+        40.0,
+        "simulated_verified",
+    )
+    .await;
+    insert_score(
+        users[1].id,
+        &bm_taiko.md5,
+        1,
+        100_000,
+        0,
+        80.0,
+        "simulated_verified",
+    )
+    .await;
+    sqlx::query(
+        "INSERT INTO user_rank_history (user_id, mode, rx, day, global_rank)
+         VALUES (?1, 1, 0, date('now', '-91 days'), 9),
+                (?1, 1, 0, date('now', '-10 days'), 9)",
+    )
+    .bind(users[0].id)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+
+    db.rebuild_stats_now().await.unwrap();
+    let taiko_hist: Vec<(i64, i64)> = sqlx::query_as(
+        "SELECT user_id, global_rank FROM user_rank_history
+         WHERE mode = 1 AND rx = 0
+         ORDER BY day ASC, global_rank ASC, user_id ASC",
+    )
+    .fetch_all(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        taiko_hist,
+        vec![(users[0].id, 9), (users[1].id, 1), (users[0].id, 2)]
+    );
+
+    assert_db_integrity_and_fk(&db.pool).await;
+    drop(db);
+    let _ = std::fs::remove_file(&tmp_db);
+    let _ = std::fs::remove_file(format!("{}-wal", tmp_db.display()));
+    let _ = std::fs::remove_file(format!("{}-shm", tmp_db.display()));
+}

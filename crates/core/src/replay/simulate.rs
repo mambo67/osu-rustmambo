@@ -975,6 +975,36 @@ pub fn simulate_replay_against_beatmap(
 ) -> Result<ReplaySimulationResult, ReplayError> {
     let map = Beatmap::from_path(beatmap_path)
         .map_err(|_| ReplayError::MalformedOsr("unreadable .osu beatmap"))?;
+    simulate_replay_against_parsed_beatmap(verified, &map, expected, beatmap_max_combo)
+}
+
+/// Simulates a replay against a pre-loaded, MD5-verified [`crate::pp::CheckedBeatmap`] snapshot.
+pub fn simulate_replay_against_checked_beatmap(
+    verified: &VerifiedReplay,
+    beatmap: &crate::pp::CheckedBeatmap,
+    expected: &ExpectedReplayMeta<'_>,
+    beatmap_max_combo: u32,
+) -> Result<ReplaySimulationResult, ReplayError> {
+    if !beatmap
+        .md5()
+        .eq_ignore_ascii_case(expected.beatmap_md5.trim())
+    {
+        return Err(ReplayError::HeaderMismatch("beatmap_md5"));
+    }
+    simulate_replay_against_parsed_beatmap(
+        verified,
+        beatmap.rosu_map(),
+        expected,
+        beatmap_max_combo,
+    )
+}
+
+fn simulate_replay_against_parsed_beatmap(
+    verified: &VerifiedReplay,
+    map: &Beatmap,
+    expected: &ExpectedReplayMeta<'_>,
+    beatmap_max_combo: u32,
+) -> Result<ReplaySimulationResult, ReplayError> {
     let total_objects = map.hit_objects.len();
 
     if (expected.mods & (MOD_RELAX | MOD_AUTOPILOT)) == 0
@@ -983,13 +1013,13 @@ pub fn simulate_replay_against_beatmap(
     {
         match (map.mode, expected.mode) {
             (GameMode::Taiko, 1) => {
-                return simulate_taiko(&map, verified, expected, beatmap_max_combo);
+                return simulate_taiko(map, verified, expected, beatmap_max_combo);
             }
             (GameMode::Catch, 2) => {
-                return simulate_catch(&map, verified, expected, beatmap_max_combo);
+                return simulate_catch(map, verified, expected, beatmap_max_combo);
             }
             (GameMode::Mania, 3) => {
-                return simulate_mania(&map, verified, expected, beatmap_max_combo);
+                return simulate_mania(map, verified, expected, beatmap_max_combo);
             }
             _ => {}
         }
@@ -1079,7 +1109,7 @@ pub fn simulate_replay_against_beatmap(
         }
     }
 
-    let diff_mult = map_difficulty_multiplier(&map);
+    let diff_mult = map_difficulty_multiplier(map);
     let mod_mult = mod_score_multiplier(expected.mods);
 
     let mut sim_300 = 0usize;
@@ -1181,7 +1211,7 @@ pub fn simulate_replay_against_beatmap(
             HitObjectKind::Slider(slider) => {
                 sliders_simulated += 1;
                 let s_out = eval_slider(
-                    &map,
+                    map,
                     obj.start_time,
                     obj_origin,
                     slider,
