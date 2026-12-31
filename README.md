@@ -6,13 +6,14 @@ RustMambo runs an **osu!stable private server** and its web portal from one Rust
 
 ![RustMambo dashboard with the Autumn theme, leaderboard and sign-in panel](docs/images/dashboard.webp)
 
-## What's new in 0.4.18
+## What's new in 0.4.19
 
-- Added the full zero-migration Akatsuki (`bancho.py`) in-game Bancho command suite (~48 commands across User, Staff, `!mp`, and `!clan`), unified across public chat, `#multiplayer`, `#spectator`, and BanchoBot PM with hidden-command privacy and live DB fail-closed staff authorization.
-- Added `!with`/`!w <acc/nmiss/combo/mods ...>` (with optional-combo full-combo PP fix), `!top <mode> [user]`, `!maplink`/`!q`, `!request`/`!requests`, `!map <status> <map|set>`, `!block`/`!unblock`, `!reconnect`, `!changename` (Supporter+), `!restrict`/`!unrestrict` shorthand reasons, `!alert`/`!alertu`, `!recalc [all]`, `!addpriv`/`!rmpriv`, `!stealth`, and `!debug`.
-- Upgraded multiplayer (`!mp`) with `MatchAbort` (`106`), room referees (`addref`/`rmref`/`listref`), `randpw`, `invite`, `lock`/`unlock`, `teams`, `condition`, best-of-N scrimmage tracking (`scrim`/`endscrim`/`rematch`), ready-check/force `start`, and Admin/Owner `force`; added `!clan` (`help`, `create`, `disband`, `transfer`, `info`, `join`, `leave`, `list`).
+- Hardened PP recalculation, legacy score re-verification, and live score submission with single-read immutable `CheckedBeatmap` MD5 verification (`BeatmapLoadError`), removing unverified path fallbacks and preventing wrong-revision `.osu` files from being reported as `missing_file`.
+- Replaced per-user rank history updates with atomic two-phase set-based `ROW_NUMBER()` snapshots and 90-day pruning across `rebuild_stats`, `refresh_map_players`, legacy re-verification, and beatmapset status changes so displaced players and ties are recorded accurately.
+- Enforced strict `id < before_score_id` ordering for `replay_stealing` prior-owner checks so earlier scores are never retroactively flagged by later submissions.
+- Moved heuristic and `replay_stealing` score flags into the score submission transaction with idempotent `(score_id, flag_type)` deduplication across all statuses, startup reconciliation (`reconcile_missing_replay_stealing_flags`), and `/metrics` counters (`score_flags_recorded_total`, `score_flag_reconcile_failed_total`, `pending_score_flags`).
 
-**Upgrading from 0.4.17** — No new database migration is required (`0001`–`0010` unchanged); rollback to `v0.4.17` / `v0.4.16` remains compatible. See the [change log and verification notes](CHANGELOG.md).
+**Upgrading from 0.4.18** — No new database migration is required (`0001`–`0010` unchanged); rollback to `v0.4.18` / `v0.4.17` remains compatible. See the [change log and verification notes](CHANGELOG.md).
 
 ## Features
 

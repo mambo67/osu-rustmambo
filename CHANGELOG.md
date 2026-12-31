@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.4.19
+
+### Reliability, data integrity & anti-cheat hardening
+
+Addresses the four P1 findings from the `v0.4.18` independent audit (PR #58 and PR #59):
+
+- **PP recalculation & beatmap MD5 integrity (P1-1):** Introduced single-read immutable `CheckedBeatmap` (`BeatmapLoadError`) to verify `.osu` MD5 before parsing, PP calculation, or replay simulation. Unified single-map and bulk recalculation (`--recalc-all-pp`, `POST /api/admin/recalculate-all-pp`, `!recalc`) to remove the unverified path fallback and prevent wrong-revision beatmap files from downgrading to `missing_file`. Wired `CheckedBeatmap` into legacy score re-verification and live score submission.
+- **Atomic two-phase rank history snapshots (P1-4):** Replaced per-user rank updates with set-based SQL `ROW_NUMBER()` rank history (`snapshot_ruleset_rank_history_on_conn` with `WHERE 1 = 1` before `ON CONFLICT ... DO UPDATE`) plus 90-day pruning across `rebuild_stats`, `refresh_map_players`, legacy score re-verification, and beatmapset status changes so displaced players and ties are recorded accurately inside the same transaction.
+- **Strict prior replay ownership ordering (P1-2):** Enforced strict `id < before_score_id` ordering for `replay_stealing` prior-owner detection (`find_prior_replay_hash_owner_on_conn`) so earlier scores are never retroactively flagged by later submissions.
+- **Atomic & idempotent score flag persistence (P1-3):** Moved heuristic and `replay_stealing` flag recording inside the score submission transaction (`save_score_and_update_stats_with_medals_flags_and_commit_flag`) with idempotent `(score_id, flag_type)` deduplication across all flag statuses, startup reconciliation (`reconcile_missing_replay_stealing_flags`), and `/metrics` counters (`score_flags_recorded_total`, `score_flag_reconcile_failed_total`, `pending_score_flags`).
+
+### Upgrade notes
+
+No new SQLite migration is required (`0001`–`0010` unchanged) and no dependencies were changed. `0.4.19` remains rollback-compatible with `v0.4.18` / `v0.4.17`.
+
+### Verification
+
+Source commits for `0.4.19` (PR #58 + PR #59) passed `scripts/check-version-consistency.sh v0.4.19`, `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `276` Rust workspace unit & E2E tests (`0` failed, `0` ignored), `scripts/test-pp-recalc.py` (`7/7`), and `scripts/test-python-assert-guards.py` (`3/3`).
+
 ## 0.4.18
 
 ### Akatsuki-parity in-game Bancho command suite
