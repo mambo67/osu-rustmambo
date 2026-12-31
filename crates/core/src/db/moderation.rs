@@ -21,6 +21,32 @@ use super::{
 };
 
 impl Database {
+    pub(super) async fn insert_score_flag_idempotent_on_conn(
+        conn: &mut sqlx::SqliteConnection,
+        score_id: i64,
+        user_id: i64,
+        flag_type: &str,
+        severity: &str,
+        details: &str,
+    ) -> Result<bool, CoreError> {
+        let res = sqlx::query(
+            "INSERT INTO score_flags (score_id, user_id, flag_type, severity, details)
+             SELECT ?1, ?2, ?3, ?4, ?5
+             WHERE NOT EXISTS (
+                 SELECT 1 FROM score_flags
+                 WHERE score_id = ?1 AND flag_type = ?3
+             )",
+        )
+        .bind(score_id)
+        .bind(user_id)
+        .bind(flag_type)
+        .bind(severity)
+        .bind(details)
+        .execute(&mut *conn)
+        .await?;
+        Ok(res.rows_affected() > 0)
+    }
+
     pub async fn insert_score_flag(
         &self,
         score_id: i64,
@@ -29,8 +55,61 @@ impl Database {
         severity: &str,
         details: &str,
     ) -> Result<(), CoreError> {
-        sqlx::query("INSERT INTO score_flags(score_id,user_id,flag_type,severity,details) VALUES(?1,?2,?3,?4,?5)").bind(score_id).bind(user_id).bind(flag_type).bind(severity).bind(details).execute(&self.pool).await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        Self::insert_score_flag_idempotent_on_conn(
+            &mut tx, score_id, user_id, flag_type, severity, details,
+        )
+        .await?;
+        tx.commit().await?;
         Ok(())
+    }
+
+    /// Counts pending moderation flags awaiting staff review.
+    pub async fn count_pending_score_flags(&self) -> Result<i64, CoreError> {
+        let (count,): (i64,) =
+            sqlx::query_as("SELECT COUNT(*) FROM score_flags WHERE status = 'pending'")
+                .fetch_one(&self.pool)
+                .await?;
+        Ok(count)
+    }
+
+    /// Idempotently backfills missing `replay_stealing` flags for scores whose replay hash
+    /// matches an earlier score (`p.id < s.id`) by a different user on the same beatmap.
+    /// Existing flags in any status (`pending`, `dismissed`, `actioned`) are never duplicated.
+    pub async fn reconcile_missing_replay_stealing_flags(&self) -> Result<usize, CoreError> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let res = sqlx::query(
+            "INSERT INTO score_flags (score_id, user_id, flag_type, severity, details)
+             SELECT
+                 s.id,
+                 s.user_id,
+                 'replay_stealing',
+                 'high',
+                 'prior score #' || prior.id || ' by user #' || prior.user_id
+             FROM scores s
+             JOIN scores prior ON prior.id = (
+                 SELECT p.id
+                 FROM scores p
+                 WHERE p.beatmap_md5 = s.beatmap_md5
+                   AND p.replay_hash = s.replay_hash
+                   AND p.user_id != s.user_id
+                   AND p.id < s.id
+                 ORDER BY p.id ASC
+                 LIMIT 1
+             )
+             WHERE s.replay_hash IS NOT NULL
+               AND s.replay_hash != ''
+               AND s.user_id != 1
+               AND NOT EXISTS (
+                   SELECT 1 FROM score_flags f
+                   WHERE f.score_id = s.id AND f.flag_type = 'replay_stealing'
+               )
+             ORDER BY s.id ASC",
+        )
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(res.rows_affected() as usize)
     }
     pub async fn list_score_flags(
         &self,
