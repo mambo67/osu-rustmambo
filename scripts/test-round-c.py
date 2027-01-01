@@ -49,6 +49,7 @@ class Policy(unittest.TestCase):
             ("d127d1cdf9b13e40b5c90f18ec0d8a78f96f761fd7021b8c08928030eca026e9", "v0.4.17"),
             ("74e7108d41e87d358f9dd5cb94d14e0a9bedfd354272f35b8b87f39c9a610fe1", "v0.4.18"),
             ("74cc4cf14867b675ff805d16470becbeda969ba4c997bd2b0b0e8cd64b51f86c", "v0.4.19"),
+            ("a4f33ccdc61e53cc8c35c28fa4a3554f8b9290b86ac223579e2eeb48f16da009", "v0.4.20"),
         ):
             with self.subTest(version=version):
                 self.assertEqual(GATE["TARGETS"].get(digest), GATE["Target"](version, True, True, True, True))
@@ -253,6 +254,35 @@ class Routes(unittest.TestCase):
         fallback.chmod(0o700)
         self.assertEqual(self.select("check", 0, **args), str(candidate))
         # A rollback must never silently upgrade an older installation.
+        self.select("rollback", 2)
+        self.select("check-current", 2)
+        self.live.write_bytes(b"candidate")
+        self.assertEqual(self.select("rollback", 0), str(fallback))
+        self.select("check-modern", 2)
+        self.live.write_bytes(b"stable")
+        self.assertEqual(self.select("deploy", 0, **args), str(candidate))
+        self.select("rollback", 2)
+        fallback.unlink()
+        fallback.symlink_to(candidate)
+        self.select("deploy", 2, **args)
+
+    def test_release_rollback_uses_419(self):
+        self.routes = runpy.run_path(str(HERE / "prepare-recovery.py"))["release_routes"]("v0.4.20")
+        for data, pin in (
+            (b"base", next(iter(STABLE))),
+            (b"candidate", "a4f33ccdc61e53cc8c35c28fa4a3554f8b9290b86ac223579e2eeb48f16da009"),
+            (b"stable", "74cc4cf14867b675ff805d16470becbeda969ba4c997bd2b0b0e8cd64b51f86c"),
+        ):
+            self.routes = self.routes.replace(pin, hashlib.sha256(data).hexdigest())
+        fallback = self.root / "rollback/stable-34ae370"
+        candidate = self.root / "candidate"
+        candidate.write_bytes(b"candidate")
+        args = dict(NEW_BIN=str(candidate), EXPECTED_NEW_SHA=hashlib.sha256(b"candidate").hexdigest(),
+                    EXPECTED_NEW_COMMIT="c951c472774633873d95a4acb2f0a14de6522510")
+        self.select("check", 2, **args)
+        fallback.write_bytes(b"stable")
+        fallback.chmod(0o700)
+        self.assertEqual(self.select("check", 0, **args), str(candidate))
         self.select("rollback", 2)
         self.select("check-current", 2)
         self.live.write_bytes(b"candidate")
