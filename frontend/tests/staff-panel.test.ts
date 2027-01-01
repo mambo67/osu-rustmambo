@@ -823,3 +823,128 @@ test("PP owner dashboard confirms, polls, cancels and retries by job ID", async 
   await until(() => panel.textContent?.includes("Another job is running") ?? false);
   assert.deepEqual(posts, [{fetch_missing:false}, "cancel", {fetch_missing:false,retry:"failed",job_id:"job-1"}]);
 });
+
+test("staff user list supports >500-user pagination, search, role/restriction filters, and omits email/bio", async (t) => {
+  const allUsers = Array.from({ length: 520 }, (_, i) => {
+    const id = i + 2;
+    const role = id === 2 ? "owner" : id === 3 ? "admin" : id === 4 ? "mod" : "player";
+    const privileges = role === "owner" ? 64 : role === "admin" ? 32 : role === "mod" ? 8 : 1;
+    return {
+      id,
+      username: id === 521 ? "TailPlayer520" : `Member${String(id).padStart(3, "0")}`,
+      country: "TH",
+      privileges,
+      role,
+      restricted: id === 510 || id === 521,
+      email: `hidden${id}@secret.example.test`,
+      bio: `private-bio-${id}`,
+    };
+  });
+  const requested: string[] = [];
+
+  const { doc, window } = app(t, (url) => {
+    if (url === "/api/auth/me") return Response.json({ user: allUsers[0] });
+    if (url === "/api/admin/users" || url.startsWith("/api/admin/users?")) {
+      requested.push(url);
+      const parsed = new URL(url, "https://mock.invalid");
+      const q = (parsed.searchParams.get("q") ?? "").trim().toLowerCase();
+      const role = parsed.searchParams.get("role");
+      const restricted = parsed.searchParams.get("restricted");
+      const page = Number(parsed.searchParams.get("page") ?? "1");
+      const limit = Number(parsed.searchParams.get("limit") ?? "25");
+      let filtered = allUsers.slice();
+      if (role) filtered = filtered.filter((u) => u.role === role);
+      if (restricted === "true") filtered = filtered.filter((u) => u.restricted);
+      if (restricted === "false") filtered = filtered.filter((u) => !u.restricted);
+      if (q) {
+        const idNum = Number(q.replace(/^#/, ""));
+        filtered = filtered.filter(
+          (u) => u.username.toLowerCase().includes(q) || (Number.isInteger(idNum) && u.id === idNum),
+        );
+      }
+      const total = filtered.length;
+      const total_pages = Math.max(1, Math.ceil(total / limit));
+      const offset = (page - 1) * limit;
+      const items = filtered
+        .slice(offset, offset + limit)
+        .map(({ email: _e, bio: _b, ...summary }) => summary);
+      return Response.json({ items, total, page, limit, offset, total_pages });
+    }
+    return undefined;
+  });
+
+  await until(() => (doc.body.textContent ?? "").includes("1–25 of 520 (Page 1 / 21)"));
+  const panel = staffSection(doc);
+  assert.doesNotMatch(panel.textContent ?? "", /secret\.example\.test/);
+  assert.doesNotMatch(panel.textContent ?? "", /private-bio-/);
+
+  const search = panel.querySelector('[aria-label="Search staff users"]') as HTMLInputElement;
+  const roleSelect = panel.querySelector('[aria-label="Filter users by role"]') as HTMLSelectElement;
+  const restrictedSelect = panel.querySelector(
+    '[aria-label="Filter users by restriction"]',
+  ) as HTMLSelectElement;
+
+  setSelectValue(window as never, restrictedSelect, "true");
+  await until(() => (panel.textContent ?? "").includes("TailPlayer520"));
+  assert.match(panel.textContent ?? "", /1–2 of 2 \(Page 1 \/ 1\)/);
+
+  setSelectValue(window as never, roleSelect, "mod");
+  await until(() => (panel.textContent ?? "").includes("No players found."));
+
+  buttonByText(doc, "Reset", panel)!.click();
+  await until(() => (panel.textContent ?? "").includes("1–25 of 520 (Page 1 / 21)"));
+
+  setInputValue(window as never, search, "TailPlayer520");
+  await until(() => (panel.textContent ?? "").includes("TailPlayer520"));
+  assert.match(panel.textContent ?? "", /1–1 of 1 \(Page 1 \/ 1\)/);
+
+  buttonByText(doc, "Reset", panel)!.click();
+  await until(() => (panel.textContent ?? "").includes("1–25 of 520 (Page 1 / 21)"));
+
+  const pagination = panel.querySelector(".staff-users-pagination")!;
+  buttonByText(doc, "Next →", pagination)!.click();
+  await until(() => (panel.textContent ?? "").includes("26–50 of 520 (Page 2 / 21)"));
+  assert.ok(requested.some((u) => u.includes("page=2&limit=25")));
+});
+
+test("mid-session 403 on staff user pagination revokes panel state and reloads session", async (t) => {
+  const admin = { id: 3, username: "LiveAdmin", country: "TH", privileges: 32, role: "admin", restricted: false };
+  let restrictedNow = false;
+  let meCalls = 0;
+
+  const { doc } = app(t, (url) => {
+    if (url === "/api/auth/me") {
+      meCalls++;
+      return Response.json({ user: { ...admin, restricted: restrictedNow } });
+    }
+    if (url === "/api/admin/users" || url.startsWith("/api/admin/users?")) {
+      if (restrictedNow) return Response.json({ error: "restricted" }, { status: 403 });
+      return Response.json({
+        items: Array.from({ length: 25 }, (_, i) => ({
+          id: i + 2,
+          username: `User${i + 2}`,
+          country: "TH",
+          privileges: 1,
+          role: "player",
+          restricted: false,
+        })),
+        total: 50,
+        page: 1,
+        limit: 25,
+        offset: 0,
+        total_pages: 2,
+      });
+    }
+    return undefined;
+  });
+
+  await until(() => (doc.body.textContent ?? "").includes("1–25 of 50 (Page 1 / 2)"));
+  const beforeMe = meCalls;
+  restrictedNow = true;
+  const pagination = staffSection(doc).querySelector(".staff-users-pagination")!;
+  buttonByText(doc, "Next →", pagination)!.click();
+
+  await until(() => meCalls > beforeMe);
+  await until(() => (doc.body.textContent ?? "").includes("Access denied. Staff permissions may have changed."));
+  assert.match(staffSection(doc).textContent ?? "", /No players found\./);
+});

@@ -5225,3 +5225,116 @@ async fn round_a_history_ranks_after_all_players_are_updated() {
         }
     }
 }
+
+#[tokio::test]
+async fn round_c_paginated_role_bitmasks_and_atomic_audit_helpers() {
+    let db = Database::connect("sqlite::memory:").await.unwrap();
+    let owner = db
+        .create_user("RcOwner", "rco@example.test", "password123", "TH", false)
+        .await
+        .unwrap();
+    db.update_user_privileges(owner.id, crate::PRIV_FULL_OWNER)
+        .await
+        .unwrap();
+
+    // Create users covering overlapping privilege masks so SQL precedence matches role_from_privileges.
+    let cases = [
+        ("PrivPlayer", 1_i64),
+        ("PrivSup", 1 | 4),
+        ("PrivBat", 1 | 2),
+        ("PrivBatSup", 1 | 2 | 4),
+        ("PrivMod", 1 | 8),
+        ("PrivModBat", 1 | 8 | 2 | 4),
+        ("PrivDev", 1 | 16),
+        ("PrivAdmin", 1 | 32),
+        ("PrivAdminAll", 1 | 32 | 16 | 8 | 4 | 2),
+        ("PrivOwnerMin", 64),
+    ];
+    let mut expected_by_role = std::collections::BTreeMap::<&'static str, Vec<String>>::new();
+    expected_by_role
+        .entry("owner")
+        .or_default()
+        .push("RcOwner".to_string());
+    for (name, privs) in cases {
+        let u = db
+            .create_user(
+                name,
+                &format!("{}@example.test", name.to_lowercase()),
+                "password123",
+                "TH",
+                false,
+            )
+            .await
+            .unwrap();
+        db.update_user_privileges(u.id, privs).await.unwrap();
+        expected_by_role
+            .entry(crate::role_from_privileges(privs))
+            .or_default()
+            .push(name.to_string());
+    }
+
+    for (role, mut want) in expected_by_role {
+        let (rows, total) = db
+            .list_users_paginated(None, Some(role), None, 100, 0)
+            .await
+            .unwrap();
+        let mut got: Vec<String> = rows.into_iter().map(|u| u.username).collect();
+        got.sort();
+        want.sort();
+        assert_eq!(total as usize, want.len(), "role={role}");
+        assert_eq!(got, want, "role={role} mismatch");
+    }
+
+    // Wildcard search must be escaped safely.
+    let (wild_rows, wild_total) = db
+        .list_users_paginated(Some("%"), None, None, 100, 0)
+        .await
+        .unwrap();
+    assert_eq!(wild_total, 0);
+    assert!(wild_rows.is_empty());
+
+    // Audit ref helpers must be deterministic and exclude raw input.
+    let r1 = Database::invite_audit_ref("secret-invite-uuid");
+    let r2 = Database::invite_audit_ref("secret-invite-uuid");
+    assert_eq!(r1, r2);
+    assert!(r1.starts_with("sha256:"));
+    assert!(!r1.contains("secret-invite-uuid"));
+    let t1 = Database::token_audit_ref("secret-token-id");
+    assert!(t1.starts_with("sha256:"));
+    assert!(!t1.contains("secret-token-id"));
+
+    // Atomic helpers must roll back mutations when audit insert fails.
+    let code = "inv-atomic-rollback";
+    db.create_invite_with_audit(code, owner.id, 1, 24)
+        .await
+        .unwrap();
+    sqlx::query(
+        "CREATE TRIGGER block_audit_unit BEFORE INSERT ON admin_audit_logs
+         BEGIN SELECT RAISE(ABORT, 'blocked'); END;",
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    assert!(db
+        .create_invite_with_audit("inv-should-not-exist", owner.id, 1, 24)
+        .await
+        .is_err());
+    assert!(db.revoke_invite_with_audit(code, owner.id).await.is_err());
+    assert!(db
+        .create_reset_token_with_audit("tok-should-not-exist", "hash", owner.id, owner.id)
+        .await
+        .is_err());
+    assert!(db
+        .set_live_announcement_with_audit(owner.id, Some("blocked"))
+        .await
+        .is_err());
+
+    assert!(!db.has_valid_invite("inv-should-not-exist").await.unwrap());
+    assert!(db.has_valid_invite(code).await.unwrap());
+    assert!(db
+        .get_reset_token("tok-should-not-exist")
+        .await
+        .unwrap()
+        .is_none());
+    assert!(db.get_live_announcement().await.unwrap().is_none());
+}

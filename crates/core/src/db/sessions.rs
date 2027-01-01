@@ -21,6 +21,19 @@ use super::{
 };
 
 impl Database {
+    /// Returns a deterministic, non-secret audit identifier for an invite code.
+    pub fn invite_audit_ref(code: &str) -> String {
+        format!("sha256:{}", &crate::auth::sha256_hex(code.as_bytes())[..12])
+    }
+
+    /// Returns a deterministic, non-secret audit identifier for a password reset token ID.
+    pub fn token_audit_ref(token_id: &str) -> String {
+        format!(
+            "sha256:{}",
+            &crate::auth::sha256_hex(token_id.as_bytes())[..12]
+        )
+    }
+
     pub async fn create_invite(
         &self,
         code: &str,
@@ -41,6 +54,41 @@ impl Database {
         .bind(&expires.0)
         .execute(&self.pool)
         .await?;
+        Ok(expires.0)
+    }
+
+    /// Atomically creates an invite code and records a redacted audit log entry.
+    pub async fn create_invite_with_audit(
+        &self,
+        code: &str,
+        actor_id: i64,
+        max_uses: i64,
+        expires_hours: i64,
+    ) -> Result<String, CoreError> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let expires: (String,) = sqlx::query_as("SELECT datetime('now', ?1)")
+            .bind(format!("+{expires_hours} hours"))
+            .fetch_one(&mut *tx)
+            .await?;
+        sqlx::query(
+            "INSERT INTO invite_codes (code, created_by, max_uses, expires_at) VALUES (?1,?2,?3,?4)",
+        )
+        .bind(code)
+        .bind(actor_id)
+        .bind(max_uses)
+        .bind(&expires.0)
+        .execute(&mut *tx)
+        .await?;
+        Self::insert_audit_log_on_conn(
+            &mut tx,
+            actor_id,
+            "create_invite",
+            "invite",
+            &Self::invite_audit_ref(code),
+            &format!("max_uses={max_uses} expires_in_hours={expires_hours}"),
+        )
+        .await?;
+        tx.commit().await?;
         Ok(expires.0)
     }
     pub async fn has_valid_invite(&self, code: &str) -> Result<bool, CoreError> {
@@ -71,6 +119,34 @@ impl Database {
                 > 0,
         )
     }
+
+    /// Atomically revokes an invite code and records a redacted audit log entry.
+    pub async fn revoke_invite_with_audit(
+        &self,
+        code: &str,
+        actor_id: i64,
+    ) -> Result<bool, CoreError> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let changed = sqlx::query("UPDATE invite_codes SET revoked=1 WHERE code=?1")
+            .bind(code)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected()
+            > 0;
+        if changed {
+            Self::insert_audit_log_on_conn(
+                &mut tx,
+                actor_id,
+                "revoke_invite",
+                "invite",
+                &Self::invite_audit_ref(code),
+                "",
+            )
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(changed)
+    }
     pub async fn create_reset_token(
         &self,
         token_id: &str,
@@ -84,6 +160,49 @@ impl Database {
             .await?;
         sqlx::query("INSERT INTO password_reset_tokens (token_id, token_hash, user_id, created_by, expires_at) VALUES (?1,?2,?3,?4,?5)")
             .bind(token_id).bind(token_hash).bind(user_id).bind(created_by).bind(&expires.0).execute(&self.pool).await?;
+        Ok(expires.0)
+    }
+
+    /// Atomically invalidates prior unused reset tokens, stores the new hash, and logs a redacted audit entry.
+    pub async fn create_reset_token_with_audit(
+        &self,
+        token_id: &str,
+        token_hash: &str,
+        user_id: i64,
+        actor_id: i64,
+    ) -> Result<String, CoreError> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        sqlx::query(
+            "UPDATE password_reset_tokens SET used_at=datetime('now')
+             WHERE user_id=?1 AND used_at IS NULL",
+        )
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await?;
+        let expires: (String,) = sqlx::query_as("SELECT datetime('now','+1 hour')")
+            .fetch_one(&mut *tx)
+            .await?;
+        sqlx::query(
+            "INSERT INTO password_reset_tokens (token_id, token_hash, user_id, created_by, expires_at)
+             VALUES (?1,?2,?3,?4,?5)",
+        )
+        .bind(token_id)
+        .bind(token_hash)
+        .bind(user_id)
+        .bind(actor_id)
+        .bind(&expires.0)
+        .execute(&mut *tx)
+        .await?;
+        Self::insert_audit_log_on_conn(
+            &mut tx,
+            actor_id,
+            "create_reset_token",
+            "user",
+            &user_id.to_string(),
+            &format!("token_ref={}", Self::token_audit_ref(token_id)),
+        )
+        .await?;
+        tx.commit().await?;
         Ok(expires.0)
     }
     pub async fn get_reset_token(

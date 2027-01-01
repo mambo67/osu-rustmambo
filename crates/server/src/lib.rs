@@ -149,6 +149,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/auth/me", get(api::auth_me))
         .route("/auth/logout", post(api::auth_logout))
         .route("/admin/users", get(api::admin_list_users))
+        .route("/admin/users/{id}", get(api::admin_get_user))
         .route("/admin/users/{id}/role", patch(api::admin_update_user_role))
         .route(
             "/admin/users/{id}/restrict",

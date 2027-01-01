@@ -7,6 +7,25 @@ export interface AdminStatus {
 
 export type AdminBusy = "role" | "beatmap" | "sync" | "restrict" | "reverify" | null;
 
+export type AdminRestrictedFilter = "all" | "true" | "false";
+
+export interface AdminUsersQuery {
+  q: string;
+  role: RoleName | "all";
+  restricted: AdminRestrictedFilter;
+  page: number;
+  limit: number;
+}
+
+export interface AdminUsersPage {
+  items: AuthUser[];
+  total: number;
+  page: number;
+  limit: number;
+  offset: number;
+  total_pages: number;
+}
+
 export type VerificationStatus =
   | "simulated_verified"
   | "cursor_simulated"

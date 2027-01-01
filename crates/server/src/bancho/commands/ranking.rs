@@ -134,10 +134,26 @@ pub(super) async fn cmd_sync(ctx: &CommandCtx<'_>) -> String {
         match crate::beatmap_cache::fetch_and_store_beatmap_by_md5(ctx.state, &ctx.current_md5)
             .await
         {
-            Some((bm, _)) => format!(
-                "Synced {} - {} [{}] (status={})",
-                bm.artist, bm.title, bm.version, bm.status
-            ),
+            Some((bm, _)) => {
+                if let Err(e) = ctx
+                    .state
+                    .db
+                    .insert_audit_log(
+                        ctx.user_id as i64,
+                        "sync_beatmaps",
+                        "beatmap",
+                        &bm.md5,
+                        "synced=1",
+                    )
+                    .await
+                {
+                    tracing::warn!("failed to record !sync audit log: {e}");
+                }
+                format!(
+                    "Synced {} - {} [{}] (status={})",
+                    bm.artist, bm.title, bm.version, bm.status
+                )
+            }
             None => "Beatmap not found on Bancho mirror.".to_string(),
         }
     }
