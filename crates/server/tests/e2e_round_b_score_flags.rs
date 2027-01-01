@@ -344,3 +344,116 @@ async fn e2e_heuristic_flag_persisted_atomically_and_deduplicated_on_retry() {
     assert_eq!(env.db.get_overview_stats().await.unwrap().total_scores, 1);
     assert_eq!(env.db.list_score_flags(true, 100).await.unwrap().len(), 1);
 }
+
+#[tokio::test]
+async fn e2e_round_e_zero_dt_teleport_flagged_and_touchdevice_clean() {
+    let env = spawn_test_server("round_e_heur_flags").await;
+    let client = reqwest::Client::new();
+    let md5 = seed_fixture_beatmap(&env, 996103, 886103).await;
+
+    let pw = "password123";
+    let pass_md5 = md5_hex(pw.as_bytes());
+    let (_owner_id, owner_tok) = register_and_login(&client, &env.base_url, "ReOwnerE", pw).await;
+    let (u_zero, _tok_zero) = register_and_login(&client, &env.base_url, "ReZeroDt", pw).await;
+    let (u_td, _tok_td) = register_and_login(&client, &env.base_url, "ReTouchDev", pw).await;
+
+    let base = fixture_valid_frames()
+        .strip_suffix(",-12345|0|0|777")
+        .unwrap();
+    let build_tele_lzma = |seed: i64| {
+        let mut frames = String::from(base);
+        for i in 0..10 {
+            let (x, y) = if i % 2 == 0 { (10, 10) } else { (450, 350) };
+            frames.push_str(&format!(",0|{x}|{y}|0"));
+        }
+        frames.push_str(&format!(",-12345|0|0|{seed}"));
+        compress_lzma(&frames)
+    };
+
+    let submit = |username: &'static str, mods: u32, raw_lzma: Vec<u8>| {
+        let client = client.clone();
+        let base_url = env.base_url.clone();
+        let md5 = md5.clone();
+        let pass_md5 = pass_md5.clone();
+        async move {
+            let osr = build_full_osr_payload(
+                &md5, username, 10, 0, 0, 2, 0, 0, 12000, 10, mods, &raw_lzma,
+            );
+            let (ct, body) = build_score_multipart(
+                &md5,
+                username,
+                &pass_md5,
+                "20250101",
+                10,
+                0,
+                0,
+                2,
+                0,
+                0,
+                12000,
+                10,
+                "X",
+                mods,
+                Some(&osr),
+            );
+            let res = client
+                .post(format!("{base_url}/web/osu-submit-modular-selector.php"))
+                .header("content-type", ct)
+                .body(body)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(res.status(), 200);
+            res.text().await.unwrap()
+        }
+    };
+
+    let zero_body = submit("ReZeroDt", 0, build_tele_lzma(777)).await;
+    let zero_score_id = parse_online_score_id(&zero_body);
+    let _td_body = submit("ReTouchDev", 4, build_tele_lzma(778)).await;
+
+    // Flag-only policy: neither account is auto-restricted.
+    assert_eq!(
+        env.db
+            .get_user_by_id(u_zero)
+            .await
+            .unwrap()
+            .unwrap()
+            .restricted,
+        0
+    );
+    assert_eq!(
+        env.db
+            .get_user_by_id(u_td)
+            .await
+            .unwrap()
+            .unwrap()
+            .restricted,
+        0
+    );
+
+    let flags_res: Value = client
+        .get(format!("{}/api/admin/flags?status=all", env.base_url))
+        .bearer_auth(&owner_tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let flags = flags_res["flags"].as_array().unwrap();
+    let zero_flags: Vec<&Value> = flags.iter().filter(|f| f["user_id"] == u_zero).collect();
+    let td_flags: Vec<&Value> = flags.iter().filter(|f| f["user_id"] == u_td).collect();
+    assert_eq!(
+        zero_flags.len(),
+        1,
+        "expected 1 cursor_teleport flag for dt=0 user: {flags_res}"
+    );
+    assert_eq!(zero_flags[0]["flag_type"], "cursor_teleport");
+    assert_eq!(zero_flags[0]["score_id"], zero_score_id);
+    assert_eq!(zero_flags[0]["status"], "pending");
+    assert!(
+        td_flags.is_empty(),
+        "expected 0 flags for TouchDevice user: {flags_res}"
+    );
+}
