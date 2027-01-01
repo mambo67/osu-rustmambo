@@ -257,6 +257,7 @@ fn score_to_pp_hits(score: &osu_aio_core::PpRecalcScoreRow) -> osu_aio_core::PpH
 enum MapRecalcOutcome {
     Updated(usize),
     NoScores,
+    Md5Mismatch,
     MissingFile,
     StatusChanged,
     Failed(String),
@@ -373,6 +374,7 @@ async fn recalc_beatmap_pp_once(
     {
         Ok(c) => c,
         Err(osu_aio_core::BeatmapLoadError::Missing) => return MapRecalcOutcome::MissingFile,
+        Err(osu_aio_core::BeatmapLoadError::Md5Mismatch) => return MapRecalcOutcome::Md5Mismatch,
         Err(osu_aio_core::BeatmapLoadError::Invalid(msg)) => {
             return MapRecalcOutcome::Failed(msg);
         }
@@ -425,6 +427,7 @@ async fn pp_recalc_inner(state: &AppState, beatmap_md5: &str) -> Result<(), Stri
         MapRecalcOutcome::Updated(_) | MapRecalcOutcome::NoScores => Ok(()),
         MapRecalcOutcome::MissingFile => Err("beatmap file missing".to_string()),
         MapRecalcOutcome::StatusChanged => Err("beatmap status changed during recalc".to_string()),
+        MapRecalcOutcome::Md5Mismatch => Err("beatmap MD5 mismatch".into()),
         MapRecalcOutcome::Failed(msg) => Err(msg),
     }
 }
@@ -481,6 +484,10 @@ pub async fn recalculate_all_ranked_pp_offline(
             MapRecalcOutcome::StatusChanged => {
                 summary.maps_skipped_status_changed += 1;
             }
+            MapRecalcOutcome::Md5Mismatch => {
+                tracing::warn!(beatmap_id, "beatmap MD5 mismatch");
+                summary.maps_failed += 1;
+            }
             MapRecalcOutcome::Failed(e) => {
                 tracing::warn!(beatmap_md5 = %md5, error = %e, "bulk pp recalc failed for beatmap");
                 summary.maps_failed += 1;
@@ -491,99 +498,9 @@ pub async fn recalculate_all_ranked_pp_offline(
     Ok(summary)
 }
 
-/// Executes the server-wide PP recalculation with shared inflight guards and audit logging.
-/// Shared by `POST /api/admin/recalculate-all-pp` and the Owner-only in-game `!recalc all` command.
-pub(crate) async fn execute_bulk_pp_recalc(
-    state: &AppState,
-    actor_id: i64,
-    fetch_missing: bool,
-) -> Result<BulkPpRecalcSummary, (StatusCode, String)> {
-    use std::sync::atomic::Ordering;
-
-    if state
-        .bulk_pp_recalc_inflight
-        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-        .is_err()
-    {
-        return Err((
-            StatusCode::CONFLICT,
-            "bulk PP recalculation is already running".to_string(),
-        ));
-    }
-    let _bulk_guard = ReverifyGuard(state.bulk_pp_recalc_inflight.clone());
-
-    let beatmaps = state
-        .db
-        .list_ranked_beatmaps_for_pp_recalc()
-        .await
-        .map_err(|e| {
-            tracing::error!("bulk pp recalc list beatmaps failed: {e}");
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "request failed".to_string(),
-            )
-        })?;
-
-    let mut summary = BulkPpRecalcSummary {
-        maps_scanned: beatmaps.len(),
-        ..Default::default()
-    };
-
-    for (beatmap_id, md5) in beatmaps {
-        if !state.pp_recalc_inflight.insert(md5.clone()) {
-            tracing::warn!(beatmap_md5 = %md5, "skipping beatmap with single-map pp recalc in flight");
-            summary.maps_skipped_status_changed += 1;
-            continue;
-        }
-        let _map_guard = MapRecalcGuard {
-            inflight: state.pp_recalc_inflight.clone(),
-            md5: md5.clone(),
-        };
-
-        match recalc_beatmap_pp_once(
-            Some(state),
-            &state.db,
-            &state.config.data_dir,
-            beatmap_id,
-            &md5,
-            fetch_missing,
-        )
-        .await
-        {
-            MapRecalcOutcome::Updated(count) => {
-                summary.maps_updated += 1;
-                summary.scores_updated += count;
-            }
-            MapRecalcOutcome::NoScores => {}
-            MapRecalcOutcome::MissingFile => {
-                summary.maps_skipped_missing_file += 1;
-            }
-            MapRecalcOutcome::StatusChanged => {
-                summary.maps_skipped_status_changed += 1;
-            }
-            MapRecalcOutcome::Failed(e) => {
-                tracing::warn!(beatmap_md5 = %md5, error = %e, "bulk pp recalc failed");
-                summary.maps_failed += 1;
-            }
-        }
-    }
-
-    let details = format!(
-        "maps_scanned={} maps_updated={} scores_updated={} missing={} status_changed={} failed={} fetch_missing={fetch_missing}",
-        summary.maps_scanned,
-        summary.maps_updated,
-        summary.scores_updated,
-        summary.maps_skipped_missing_file,
-        summary.maps_skipped_status_changed,
-        summary.maps_failed,
-    );
-    let _ = state
-        .db
-        .insert_audit_log(actor_id, "recalculate_all_pp", "scores", "all", &details)
-        .await;
-
-    Ok(summary)
-}
+pub(crate) mod pp_jobs;
+pub(crate) use pp_jobs::execute_bulk_pp_recalc;
+pub use pp_jobs::{cancel_pp_job, pp_history, pp_status, start_pp_job};
 
 /// `POST /api/admin/recalculate-all-pp` (Owner only)
 /// Recomputes PP for every Ranked/Approved beatmap with eligible scores using
@@ -1106,7 +1023,10 @@ pub async fn admin_reverify_legacy_scores(
                 Err(osu_aio_core::BeatmapLoadError::Missing) => {
                     return ReverifyOutcome::MissingFiles;
                 }
-                Err(osu_aio_core::BeatmapLoadError::Invalid(_)) => {
+                Err(
+                    osu_aio_core::BeatmapLoadError::Invalid(_)
+                    | osu_aio_core::BeatmapLoadError::Md5Mismatch,
+                ) => {
                     return ReverifyOutcome::FailedSimulation;
                 }
             };

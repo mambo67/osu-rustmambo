@@ -26,6 +26,7 @@ fn is_hex_md5(s: &str) -> bool {
 pub enum BeatmapLoadError {
     /// The `.osu` file does not exist on disk.
     Missing,
+    Md5Mismatch,
     /// The `.osu` file failed type/size/MD5/parse/suspicion validation or I/O failed.
     Invalid(String),
 }
@@ -34,6 +35,7 @@ impl fmt::Display for BeatmapLoadError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Missing => f.write_str("beatmap file missing"),
+            Self::Md5Mismatch => f.write_str("beatmap MD5 mismatch"),
             Self::Invalid(msg) => f.write_str(msg),
         }
     }
@@ -66,10 +68,7 @@ impl CheckedBeatmap {
         }
         let actual_md5 = crate::auth::md5_hex(&bytes);
         if !actual_md5.eq_ignore_ascii_case(expected) {
-            return Err(BeatmapLoadError::Invalid(format!(
-                "beatmap MD5 mismatch: expected {}, got {actual_md5}",
-                expected.to_ascii_lowercase()
-            )));
+            return Err(BeatmapLoadError::Md5Mismatch);
         }
         let rosu_map = RosuBeatmap::from_bytes(&bytes)
             .map_err(|e| BeatmapLoadError::Invalid(e.to_string()))?;
@@ -1449,7 +1448,7 @@ mod tests {
         let wrong_md5 = "00000000000000000000000000000000";
         assert!(matches!(
             CheckedBeatmap::from_file_verified(&path, wrong_md5),
-            Err(BeatmapLoadError::Invalid(ref m)) if m.contains("MD5 mismatch")
+            Err(BeatmapLoadError::Md5Mismatch)
         ));
 
         #[cfg(unix)]

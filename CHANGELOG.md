@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.4.20 (unreleased)
+
+- Added a searchable command guide and an owner PP job dashboard with cancellation, retry, history and MD5 mismatch reporting.
+- Shared accuracy weights between score submission and multiplayer. Separated start countdowns from reminders and fixed interrupted scrim rounds.
+- Kept the 0.4.19 transactional flag queue, retry reconciliation and metrics. Both submission and recovery now identify the first submitter before comparing users. A skipped flag insert without matching evidence rolls back the submission.
+- No schema change. When rolling back to 0.4.19, review new replay alerts for a first submitter who played again after a copy. The older recovery logic can flag that later play. Existing staff decisions are preserved.
+
 ## 0.4.19
 
 ### Reliability, data integrity & anti-cheat hardening

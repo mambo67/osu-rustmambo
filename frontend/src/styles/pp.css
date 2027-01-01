@@ -1,0 +1,35 @@
+.pp-panel h2 { font-size: 18px; margin: 0; }
+.pp-panel p { margin: 10px 0 14px; }
+.pp-row, .pp-actions, .pp-retry, .pp-download {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+.pp-row, .pp-retry { justify-content: space-between; }
+.pp-phase {
+  text-transform: capitalize;
+  color: var(--gold);
+  background: var(--bg-elevated);
+  font-size: 13px;
+  font-weight: 700;
+  padding: 5px 12px;
+  border-radius: 20px;
+}
+.pp-panel progress { width: 100%; accent-color: var(--accent); height: 12px; margin: 6px 0; }
+.pp-counts { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; }
+.pp-counts div { background: var(--bg-elevated); border-radius: 12px; padding: 12px; }
+.pp-counts dt, .pp-history small { font-size: 12px; color: var(--muted); }
+.pp-counts dd { font-size: 21px; font-weight: 700; margin: 4px 0 0; font-variant-numeric: tabular-nums; }
+.pp-download { font-size: 13px; margin: 14px 0; cursor: pointer; }
+.pp-download input { width: 16px; height: 16px; accent-color: var(--accent); margin: 0; }
+.pp-history, .pp-actions { margin-top: 14px; }
+.pp-panel summary { cursor: pointer; color: var(--accent); font-weight: 600; }
+.pp-retry, .pp-history div { padding: 10px 0; border-top: 1px solid var(--border); }
+.pp-retry details { flex: 1 1 190px; overflow-wrap: anywhere; }
+.pp-history div { display: grid; gap: 4px; font-size: 13px; margin-top: 8px; }
+@media (max-width: 670px) {
+  .pp-counts { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .pp-download { flex-wrap: nowrap; }
+  .pp-download input { flex-shrink: 0; }
+}

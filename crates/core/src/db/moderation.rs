@@ -44,7 +44,23 @@ impl Database {
         .bind(details)
         .execute(&mut *conn)
         .await?;
-        Ok(res.rows_affected() > 0)
+        if res.rows_affected() == 1 {
+            return Ok(true);
+        }
+        // A trigger may silently ignore a write. Only a pre-existing flag
+        // (including a reviewed one) makes a zero-row insert safe to accept.
+        let exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM score_flags WHERE score_id = ?1 AND flag_type = ?2 AND user_id = ?3)",
+        )
+        .bind(score_id)
+        .bind(flag_type)
+        .bind(user_id)
+        .fetch_one(conn)
+        .await?;
+        if !exists {
+            return Err(sqlx::Error::RowNotFound.into());
+        }
+        Ok(false)
     }
 
     pub async fn insert_score_flag(
@@ -92,13 +108,13 @@ impl Database {
                  FROM scores p
                  WHERE p.beatmap_md5 = s.beatmap_md5
                    AND p.replay_hash = s.replay_hash
-                   AND p.user_id != s.user_id
                    AND p.id < s.id
                  ORDER BY p.id ASC
                  LIMIT 1
              )
              WHERE s.replay_hash IS NOT NULL
-               AND s.replay_hash != ''
+               AND trim(s.replay_hash) != ''
+               AND prior.user_id != s.user_id
                AND s.user_id != 1
                AND NOT EXISTS (
                    SELECT 1 FROM score_flags f
@@ -332,6 +348,18 @@ impl Database {
         .fetch_all(&self.pool)
         .await?;
         Ok(rows)
+    }
+
+    pub async fn pp_job_history(&self) -> Result<Vec<AdminAuditEntry>, CoreError> {
+        Ok(sqlx::query_as::<_, AdminAuditEntry>(
+            "SELECT a.id, a.actor_id, u.username AS actor_username, a.action,
+                    a.target_type, a.target_id, a.details, a.created_at
+             FROM admin_audit_logs a JOIN users u ON u.id = a.actor_id
+             WHERE a.action = 'recalculate_all_pp'
+             ORDER BY a.id DESC LIMIT 10",
+        )
+        .fetch_all(&self.pool)
+        .await?)
     }
 
     // ---- Account export helpers ----

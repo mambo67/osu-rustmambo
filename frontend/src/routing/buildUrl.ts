@@ -12,6 +12,8 @@ interface Navigation {
 export function buildUrl(href: string, target: Navigation): URL {
   const { tab, playerId, mode: targetMode, rx: targetRx, md5, country: leaderboardCountry } = target;
   const url = new URL(href);
+  if (tab === "commands") url.pathname = "/commands";
+  else if (/^\/commands\/?$/.test(url.pathname)) url.pathname = "/";
   for (const key of ["beatmap", "player", "view", "mode", "rx", "country"]) {
     url.searchParams.delete(key);
   }
