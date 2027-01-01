@@ -16,6 +16,7 @@ const MAX_DECOMPRESSED_REPLAY_BYTES: usize = 16 * 1024 * 1024; // 16 MiB zip-bom
 const MAX_REPLAY_FRAMES: usize = 500_000;
 const MOD_NF: u32 = 1 << 0;
 const MOD_EZ: u32 = 1 << 1;
+const MOD_TD: u32 = 1 << 2;
 const MOD_HD: u32 = 1 << 3;
 const MOD_HR: u32 = 1 << 4;
 const MOD_DT: u32 = 1 << 6;
