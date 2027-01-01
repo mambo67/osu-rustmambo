@@ -667,3 +667,33 @@ selects the pre-RX base. The builder checks the full migration ledger before
 export. Building a new executable does not add its digest to the trust list.
 
 Beatmap mirrors: `beatmap_mirrors` (ordered https bases), optional `beatmap_download_mirror`, and `metrics_token_file` for `/metrics` bearer token file.
+
+### Rollback Replay Flag Diagnostic (`v0.4.19` `A → B → A` Edge Case)
+
+If rolling back from `v0.4.20` to `v0.4.19`, `v0.4.19`'s startup `reconcile_missing_replay_stealing_flags()` filters `p.user_id != s.user_id` before choosing `MIN(p.id)`, which can insert a false-positive `pending` flag against an original submitter `A` who played again after `B` copied the replay (`A → B → A`). Existing flags are intentionally preserved when upgrading back to `v0.4.20`. Run this read-only query to identify candidates for manual staff review (**never auto-delete or auto-dismiss flags**):
+
+```sql
+WITH earliest AS (
+    SELECT beatmap_md5, replay_hash, MIN(id) AS first_score_id
+    FROM scores
+    WHERE replay_hash IS NOT NULL AND trim(replay_hash) != ''
+    GROUP BY beatmap_md5, replay_hash
+)
+SELECT
+    f.id AS flag_id,
+    f.status AS flag_status,
+    f.score_id AS flagged_score_id,
+    f.user_id AS flagged_user_id,
+    f.details AS recorded_details,
+    e.first_score_id AS true_earliest_score_id,
+    s0.user_id AS true_earliest_user_id
+FROM score_flags f
+JOIN scores s ON s.id = f.score_id
+JOIN earliest e
+  ON e.beatmap_md5 = s.beatmap_md5 AND e.replay_hash = s.replay_hash
+JOIN scores s0 ON s0.id = e.first_score_id
+WHERE f.flag_type = 'replay_stealing'
+  AND s0.user_id = f.user_id
+  AND e.first_score_id < f.score_id
+ORDER BY f.id ASC;
+```
