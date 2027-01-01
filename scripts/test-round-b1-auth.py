@@ -19,6 +19,7 @@ import json
 import lzma
 import os
 from pathlib import Path
+import re
 import runpy
 import secrets
 import shutil
@@ -394,7 +395,13 @@ def check_exact_audit_events(actual_rows, expected_events):
     return True, f"exact {len(norm_actual)} audit events verified (order, actor, action, target, details, 0 duplicates)"
 
 
-def expected_pair_audit_ledger(fx: dict):
+def version_at_least(version_str: str, target: tuple[int, int, int]) -> bool:
+    match = re.search(r"\b(\d+)\.(\d+)\.(\d+)\b", version_str)
+    require(match is not None, f"Could not parse version string: {version_str!r}")
+    return tuple(int(part) for part in match.groups()) >= target
+
+
+def expected_pair_audit_ledger(fx: dict, *, redacted_invite: bool = False):
     owner_id = fx["owner"][0]
     act_id = fx["active_admin"][0]
     tgt_id = fx["target_admin"][0]
@@ -403,6 +410,12 @@ def expected_pair_audit_ledger(fx: dict):
     res_norm_id = fx["res_normal"][0]
     res_subj_id = fx["res_subj"][0]
     inv = fx["invite_code"]
+    if redacted_invite:
+        inv_ref = f"sha256:{hashlib.sha256(inv.encode()).hexdigest()[:12]}"
+        inv_details = "max_uses=3 expires_in_hours=168"
+    else:
+        inv_ref = inv
+        inv_details = ""
     trans = [
         (owner_id, "unrestrict_user", "user", str(tgt_id), "restricted 1 -> 0"),
         (owner_id, "restrict_user", "user", str(tgt_id), "restricted 0 -> 1"),
@@ -419,7 +432,7 @@ def expected_pair_audit_ledger(fx: dict):
         (owner_id, "update_role", "user", str(sec_own_id), "privileges 1 -> 127"),
         (owner_id, "restrict_user", "user", str(res_norm_id), "restricted 0 -> 1: b1-fixture"),
         (owner_id, "restrict_user", "user", str(res_subj_id), "restricted 0 -> 1: b1-fixture"),
-        (owner_id, "create_invite", "invite", inv, ""),
+        (owner_id, "create_invite", "invite", inv_ref, inv_details),
         (owner_id, "restrict_user", "user", str(tgt_id), "restricted 0 -> 1: b1-auth02"),
         *trans,
         *trans,
@@ -935,11 +948,13 @@ def run_pair_mode(cand_bin: Path, fb_bin: Path, with_backup: bool, json_out: Pat
     with tempfile.TemporaryDirectory(prefix="b1-pair-") as td:
         root = Path(td).resolve()
         fx = setup_environment(root, cand_bin)
-        print(f"candidate={cand_sha} ({probe_version(cand_bin, root)})")
+        cand_version = probe_version(cand_bin, root)
+        print(f"candidate={cand_sha} ({cand_version})")
         fb_version = probe_version(fb_bin, root)
         print(f"fallback={fb_sha} ({fb_version})")
         # Only the legacy compat branch predates the replay data endpoint.
         is_compat = " 0.4.5 (" in fb_version and fb_version.endswith("-compat)")
+        redacted_invite = version_at_least(cand_version, (0, 4, 20))
 
         # AUTH01 & AUTH02 recorded from real API setup & initial admin state
         report = {
@@ -1061,7 +1076,9 @@ def run_pair_mode(cand_bin: Path, fb_bin: Path, with_backup: bool, json_out: Pat
             aud_rows = db.execute(
                 "SELECT actor_id, action, target_type, target_id, details FROM admin_audit_logs ORDER BY id"
             ).fetchall()
-        aud_ok, aud_detail = check_exact_audit_events(aud_rows, expected_pair_audit_ledger(fx))
+        aud_ok, aud_detail = check_exact_audit_events(
+            aud_rows, expected_pair_audit_ledger(fx, redacted_invite=redacted_invite)
+        )
         a40_ok = ic == [("ok",)] and fk == [] and aud_ok
         report["stages"]["reupgrade"]["AUTH40"] = {
             "status": "PASS" if a40_ok else "FAIL",
@@ -1271,6 +1288,9 @@ def run_h_suite(binary: Path, src_root: Path, fx: dict, is_compat: bool, label: 
     def bot_text(raw: bytes) -> str:
         return " | ".join(m[1] for m in decode_bot_messages(raw))
 
+    with tempfile.TemporaryDirectory(prefix=f"b11-{label}-ver-") as ver_tmp:
+        separated_timers = version_at_least(probe_version(binary, Path(ver_tmp)), (0, 4, 20))
+
     def wait_mp_room(port: int):
         rooms = get_rooms(port)
         require(len(rooms) == 1, f"expected 1 MP room, got {len(rooms)}")
@@ -1431,6 +1451,23 @@ def run_h_suite(binary: Path, src_root: Path, fx: dict, is_compat: bool, label: 
             time.sleep(0.1)
         return False
 
+    def arm_reminder(port, host):
+        # v0.4.20+ separates reminder timers (!mp timer / !mp aborttimer) from
+        # start countdowns (!mp start <sec>). Arm a 2s reminder to prove the
+        # command actually mutates timer_generation.
+        msg = bot_text(bancho_send(port, host, pkt_public_msg("#multiplayer", "!mp timer 2")))
+        require("Timer set for 2 second(s)." in msg, f"reminder timer not armed: {msg!r}")
+        return time.monotonic()
+
+    def reminder_finished(port, host, armed):
+        deadline = armed + 6
+        while time.monotonic() < deadline:
+            messages = bot_text(bancho_send(port, host, pkt(4, b"")))
+            if "Timer finished." in messages:
+                return True
+            time.sleep(0.1)
+        return False
+
     def finish_round(port, host, guest):
         bancho_send(port, host, pkt(44, b""))  # MatchStart
         require(wait_mp_room(port)["in_progress"], "rotation probe did not start")
@@ -1485,13 +1522,23 @@ def run_h_suite(binary: Path, src_root: Path, fx: dict, is_compat: bool, label: 
                 if cmd_name == "hostrotate":
                     pos_ok &= finish_round(p, ht, gt) == act_adm[0]
                 elif cmd_name in ("timer", "aborttimer"):
-                    # Prove the command changes countdown state even if the
-                    # server acknowledges it without performing the action.
-                    armed = arm_start(p, ht)
-                    bancho_send(p, gt, pkt_public_msg("#multiplayer", make_cmd(rm0)))
-                    while time.monotonic() < armed + 3:
-                        require(not wait_mp_room(p)["in_progress"], f"{tid}: countdown survived")
-                        time.sleep(0.1)
+                    if separated_timers:
+                        # v0.4.20+ separates reminder timers from start countdowns;
+                        # prove the command cancels/replaces the reminder generation.
+                        armed = arm_reminder(p, ht)
+                        bancho_send(p, gt, pkt_public_msg("#multiplayer", make_cmd(rm0)))
+                        while time.monotonic() < armed + 3:
+                            raw = bancho_send(p, ht, pkt(4, b""))
+                            require("Timer finished." not in bot_text(raw), f"{tid}: reminder survived")
+                            time.sleep(0.1)
+                    else:
+                        # Prove the command changes countdown state even if the
+                        # server acknowledges it without performing the action.
+                        armed = arm_start(p, ht)
+                        bancho_send(p, gt, pkt_public_msg("#multiplayer", make_cmd(rm0)))
+                        while time.monotonic() < armed + 3:
+                            require(not wait_mp_room(p)["in_progress"], f"{tid}: countdown survived")
+                            time.sleep(0.1)
                 require(pos_ok, f"{tid} (!mp {cmd_name}) positive control failed: msg={bot_text(pos_raw)!r} room={rm_pos}")
         finally:
             td.cleanup()
@@ -1502,7 +1549,13 @@ def run_h_suite(binary: Path, src_root: Path, fx: dict, is_compat: bool, label: 
             with Server(binary, r, f"{label}-{tid}-stale") as srv:
                 p = srv.port
                 ht, gt, rm0 = setup_mp(p, normal, act_adm, ready=need_ready)
-                armed = arm_start(p, ht) if cmd_name in ("timer", "aborttimer") else None
+                if cmd_name in ("timer", "aborttimer"):
+                    armed = arm_reminder(p, ht) if separated_timers else arm_start(p, ht)
+                    # Drain the timer-armed broadcast from the guest queue before
+                    # restricting the guest so the restricted command stays its FIRST packet.
+                    bancho_send(p, gt, pkt(4, b""))
+                else:
+                    armed = None
                 with contextlib.closing(open_db(r)) as db, db:
                     db.execute("UPDATE users SET restricted = 1 WHERE id = ?", (act_adm[0],))
                 # Include the fixture change in the baseline. No table is exempt.
@@ -1514,9 +1567,14 @@ def run_h_suite(binary: Path, src_root: Path, fx: dict, is_compat: bool, label: 
                 deny_ok = check_deny(bot_text(deny_raw), rm_after) and not db_diffs and rm_after == rm0
                 proof = ""
                 if armed is not None:
-                    started = countdown_started(p, ht, armed)
-                    deny_ok &= started
-                    proof = f" original_countdown_started={started}"
+                    if separated_timers:
+                        finished = reminder_finished(p, ht, armed)
+                        deny_ok &= finished
+                        proof = f" original_reminder_finished={finished}"
+                    else:
+                        started = countdown_started(p, ht, armed)
+                        deny_ok &= started
+                        proof = f" original_countdown_started={started}"
                 elif cmd_name == "hostrotate":
                     host_after = finish_round(p, ht, gt)
                     deny_ok &= host_after == normal[0]

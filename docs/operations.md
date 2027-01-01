@@ -95,7 +95,7 @@ sessions, rank requests, score flags and replay hashes for changes. No installed
 The trust anchor is the SHA256 allowlist in `scripts/rollback-preflight.py`.
 Keep the checkout and migration files under trusted change control. The
 reviewed Linux builds include the v0.4.11 through v0.4.14 baselines and
-the official v0.4.15 through v0.4.19 binaries. Only those releases support
+the official v0.4.15 through v0.4.20 binaries. Only those releases support
 restricted staff in this policy. Both historical v0.4.5-compat builds and v0.4.10 are revoked.
 v0.4.9, v0.4.8, v0.4.6-post-refactor and v0.3.1-compat are historical
 test artifacts. The gate rejects both groups even on an empty database or
@@ -133,6 +133,38 @@ The plan identifies the running build by SHA256 and checks the process
 and health commit before stopping it. Each switch stages the current build
 for automatic recovery if the target fails health or leaderboard checks.
 Forward-only migrations are disabled for this rehearsal.
+
+#### Linux v0.4.20 recovery rehearsal
+
+Use the reviewed preparation checkout for the gate and generator. Keep both
+release archives unchanged. Verify their outer and inner SHA256SUMS before
+staging. Use an archived policy directory and disposable data for this exercise.
+
+```bash
+python3 -B scripts/prepare-recovery.py --release v0.4.20 "$archived_site_dir" "$new_bundle_dir"
+(cd "$new_bundle_dir" && sha256sum -c SHA256SUMS && bash -n deploy-plan.sh)
+python3 -B scripts/test-round-c-switch.py --site "$archived_site_dir" \
+  --current "$baseline_0414" --candidate "$release_0420" --stable-419 "$release_0419"
+python3 -B scripts/test-round-b1-auth.py --candidate "$release_0420" \
+  --fallback "$release_0419" --with-backup-restore
+```
+
+Repeat the switch test with each of `--fault denied`, `--fault corrupt`
+and `--fault second-health`.
+
+| Role | Commit | Executable SHA-256 |
+|---|---|---|
+| Candidate v0.4.20 | `c951c472774633873d95a4acb2f0a14de6522510` | `a4f33ccdc61e53cc8c35c28fa4a3554f8b9290b86ac223579e2eeb48f16da009` |
+| Stable v0.4.19 | `34ae3704d1d094c9df7f25bd4e6e83dfdc879c52` | `74cc4cf14867b675ff805d16470becbeda969ba4c997bd2b0b0e8cd64b51f86c` |
+
+The `v0.4.20` plan requires an executable copy of `v0.4.19` at
+`rollback/stable-34ae370` before a switch. The `check` and `deploy` routes
+accept the reviewed `v0.4.14` baseline or `v0.4.19` as the starting build;
+`check-current` and `rollback` only go from `v0.4.20` to `v0.4.19`. Upgrading
+from `v0.4.19` requires no database migration and no PP recalculation. After
+any rollback to `v0.4.19`, run the read-only `A → B → A` replay flag
+diagnostic query below and manually review any flagged original owners
+(never auto-delete or auto-dismiss flags).
 
 #### Linux v0.4.19 recovery rehearsal
 
