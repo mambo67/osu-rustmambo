@@ -8,7 +8,7 @@ use rosu_map::section::hit_objects::{
 };
 use rosu_map::util::Pos;
 use rosu_pp::model::control_point::{DifficultyPoint, TimingPoint};
-use rosu_pp::model::hit_object::{HitObjectKind, Slider};
+use rosu_pp::model::hit_object::{HitObject, HitObjectKind, Slider};
 use rosu_pp::model::mode::GameMode;
 use rosu_pp::Beatmap;
 
@@ -574,10 +574,7 @@ fn simulate_mania(
         spinners_simulated: 0,
         total_objects: total,
         note: "mania column key simulation verified against .osu",
-        object_time_span_ms: match (map.hit_objects.first(), map.hit_objects.last()) {
-            (Some(f), Some(l)) => Some((f.start_time as i64, l.start_time as i64)),
-            _ => None,
-        },
+        object_time_span_ms: beatmap_object_time_span(map),
     })
 }
 
@@ -757,10 +754,7 @@ fn simulate_taiko(
         spinners_simulated,
         total_objects: map.hit_objects.len(),
         note: "taiko don/kat key and OD hit window simulation verified against .osu",
-        object_time_span_ms: match (map.hit_objects.first(), map.hit_objects.last()) {
-            (Some(f), Some(l)) => Some((f.start_time as i64, l.start_time as i64)),
-            _ => None,
-        },
+        object_time_span_ms: beatmap_object_time_span(map),
     })
 }
 
@@ -950,11 +944,59 @@ fn simulate_catch(
         spinners_simulated,
         total_objects: map.hit_objects.len(),
         note: "catch catcher position and fruit/droplet simulation verified against .osu",
-        object_time_span_ms: match (map.hit_objects.first(), map.hit_objects.last()) {
-            (Some(f), Some(l)) => Some((f.start_time as i64, l.start_time as i64)),
-            _ => None,
-        },
+        object_time_span_ms: beatmap_object_time_span(map),
     })
+}
+
+fn object_end_time_ms(map: &Beatmap, obj: &HitObject, curve_bufs: &mut CurveBuffers) -> f64 {
+    let start = obj.start_time;
+    match &obj.kind {
+        HitObjectKind::Circle => start,
+        HitObjectKind::Hold(h) => start + h.duration.clamp(0.0, 600_000.0),
+        HitObjectKind::Spinner(s) => {
+            if map.mode == GameMode::Taiko {
+                // Taiko swells can be cleared early, so conservatively use start time.
+                start
+            } else {
+                start + s.duration.clamp(0.0, 600_000.0)
+            }
+        }
+        HitObjectKind::Slider(slider) => {
+            let beat_len = find_beat_len(&map.timing_points, start);
+            let (slider_velocity, _) = find_slider_difficulty(&map.difficulty_points, start);
+            let dist = slider.expected_dist.unwrap_or_else(|| {
+                Curve::new(
+                    map.mode,
+                    slider.control_points.as_ref(),
+                    slider.expected_dist,
+                    curve_bufs,
+                )
+                .dist()
+            });
+            let velocity = 100.0 * map.slider_multiplier
+                / precision_adjusted_beat_len(slider_velocity, beat_len);
+            if velocity.is_finite() && velocity > 0.001 && dist.is_finite() && dist > 0.0 {
+                let span_duration = dist / velocity;
+                let total = (span_duration * slider.span_count() as f64).clamp(0.0, 600_000.0);
+                start + total
+            } else {
+                start
+            }
+        }
+    }
+}
+
+fn beatmap_object_time_span(map: &Beatmap) -> Option<(i64, i64)> {
+    let first = map.hit_objects.first()?;
+    let mut curve_bufs = CurveBuffers::default();
+    let mut max_end = first.start_time as i64;
+    for obj in &map.hit_objects {
+        let end = object_end_time_ms(map, obj, &mut curve_bufs) as i64;
+        if end > max_end {
+            max_end = end;
+        }
+    }
+    Some((first.start_time as i64, max_end))
 }
 
 /// Evaluates decoded replay frames against the original `.osu` beatmap for all four native modes
@@ -1367,10 +1409,7 @@ fn simulate_replay_against_parsed_beatmap(
         slider_repeats_total,
         spinners_simulated,
         total_objects,
-        object_time_span_ms: match (map.hit_objects.first(), map.hit_objects.last()) {
-            (Some(f), Some(l)) => Some((f.start_time as i64, l.start_time as i64)),
-            _ => None,
-        },
+        object_time_span_ms: beatmap_object_time_span(map),
         note: if is_relax {
             "relax cursor reachability and slider follow verified against .osu"
         } else {
