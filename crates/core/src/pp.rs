@@ -1,7 +1,8 @@
+use std::collections::HashMap;
 use std::fmt;
 use std::io::Read;
 use std::path::Path;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 use akatsuki_pp::osu_2019::OsuPP as AkatsukiOsuPP;
 use rosu_pp::any::DifficultyAttributes as RosuDifficultyAttributes;
@@ -52,6 +53,10 @@ pub struct CheckedBeatmap {
     md5: String,
     rosu_map: RosuBeatmap,
     akatsuki_map: OnceLock<Result<akatsuki_pp::Beatmap, String>>,
+    rosu_diff_cache: Mutex<HashMap<(u8, u32), RosuDifficultyAttributes>>,
+    akatsuki_osu2019_cache:
+        Mutex<HashMap<u32, akatsuki_pp::osu_2019::stars::OsuDifficultyAttributes>>,
+    akatsuki_diff_cache: Mutex<HashMap<(u8, u32), akatsuki_pp::any::DifficultyAttributes>>,
 }
 
 impl CheckedBeatmap {
@@ -80,6 +85,9 @@ impl CheckedBeatmap {
             md5: actual_md5,
             rosu_map,
             akatsuki_map: OnceLock::new(),
+            rosu_diff_cache: Mutex::new(HashMap::new()),
+            akatsuki_osu2019_cache: Mutex::new(HashMap::new()),
+            akatsuki_diff_cache: Mutex::new(HashMap::new()),
         })
     }
 
@@ -151,6 +159,9 @@ impl CheckedBeatmap {
             md5,
             rosu_map,
             akatsuki_map: OnceLock::new(),
+            rosu_diff_cache: Mutex::new(HashMap::new()),
+            akatsuki_osu2019_cache: Mutex::new(HashMap::new()),
+            akatsuki_diff_cache: Mutex::new(HashMap::new()),
         })
     }
 
@@ -171,6 +182,71 @@ impl CheckedBeatmap {
             })
             .as_ref()
             .map_err(|e| CoreError::Pp(e.clone()))
+    }
+
+    fn rosu_diff_attrs(&self, mode: u8, mods: u32) -> Result<RosuDifficultyAttributes, CoreError> {
+        if let Ok(cache) = self.rosu_diff_cache.lock() {
+            if let Some(attrs) = cache.get(&(mode, mods)) {
+                return Ok(attrs.clone());
+            }
+        }
+        let converted = self
+            .rosu_map
+            .convert_ref(rosu_game_mode(mode)?, &mods.into())
+            .map_err(|e| CoreError::Pp(format!("beatmap mode conversion failed: {e:?}")))?;
+        let attrs = RosuDifficulty::new()
+            .lazer(false)
+            .mods(mods)
+            .calculate(&converted);
+        if let Ok(mut cache) = self.rosu_diff_cache.lock() {
+            cache.entry((mode, mods)).or_insert_with(|| attrs.clone());
+        }
+        Ok(attrs)
+    }
+
+    fn akatsuki_osu2019_diff_attrs(
+        &self,
+        mods: u32,
+    ) -> Result<akatsuki_pp::osu_2019::stars::OsuDifficultyAttributes, CoreError> {
+        if let Ok(cache) = self.akatsuki_osu2019_cache.lock() {
+            if let Some(attrs) = cache.get(&mods) {
+                return Ok(attrs.clone());
+            }
+        }
+        let ak_map = self.akatsuki_map()?;
+        let attrs = akatsuki_pp::osu_2019::stars::stars(ak_map, mods.into(), None);
+        if let Ok(mut cache) = self.akatsuki_osu2019_cache.lock() {
+            cache.entry(mods).or_insert_with(|| attrs.clone());
+        }
+        Ok(attrs)
+    }
+
+    fn akatsuki_diff_attrs(
+        &self,
+        mode: u8,
+        mods: u32,
+    ) -> Result<akatsuki_pp::any::DifficultyAttributes, CoreError> {
+        if let Ok(cache) = self.akatsuki_diff_cache.lock() {
+            if let Some(attrs) = cache.get(&(mode, mods)) {
+                return Ok(attrs.clone());
+            }
+        }
+        let ak_map = self.akatsuki_map()?;
+        let converted = ak_map
+            .convert_ref(akatsuki_game_mode(mode)?, &mods.into())
+            .map_err(|_| {
+                CoreError::Pp(format!(
+                    "failed to convert beatmap to mode {mode} for relax/autopilot"
+                ))
+            })?;
+        let attrs = akatsuki_pp::Difficulty::new()
+            .mods(mods)
+            .lazer(false)
+            .calculate(&converted);
+        if let Ok(mut cache) = self.akatsuki_diff_cache.lock() {
+            cache.entry((mode, mods)).or_insert_with(|| attrs.clone());
+        }
+        Ok(attrs)
     }
 
     /// Calculates star rating and Akatsuki-parity PP for an explicit mode using exact hit counts.
@@ -423,13 +499,7 @@ fn calculate_on_checked(
 
     match select_pp_calculator(effective_mode, mods) {
         PpCalculatorKind::Vanilla => {
-            let converted = rosu_map
-                .convert_ref(rosu_game_mode(effective_mode)?, &mods.into())
-                .map_err(|e| CoreError::Pp(format!("beatmap mode conversion failed: {e:?}")))?;
-            let diff_attrs = RosuDifficulty::new()
-                .lazer(false)
-                .mods(mods)
-                .calculate(&converted);
+            let diff_attrs = checked.rosu_diff_attrs(effective_mode, mods)?;
             let stars = sanitize_finite(diff_attrs.stars());
             let max_combo = diff_attrs.max_combo();
 
@@ -505,7 +575,8 @@ fn calculate_on_checked(
                 });
             }
 
-            let mut calc = AkatsukiOsuPP::from_map(ak_map).mods(mods);
+            let diff_attrs = checked.akatsuki_osu2019_diff_attrs(mods)?;
+            let mut calc = AkatsukiOsuPP::from_attributes(diff_attrs).mods(mods);
             if let Some(c) = combo {
                 calc = calc.combo(c);
             }
@@ -536,15 +607,8 @@ fn calculate_on_checked(
             })
         }
         PpCalculatorKind::RelaxOrAutopilot => {
-            let ak_map = checked.akatsuki_map()?;
-            let mut perf = ak_map
-                .performance()
-                .try_mode(akatsuki_game_mode(effective_mode)?)
-                .map_err(|_| {
-                    CoreError::Pp(format!(
-                        "failed to convert beatmap to mode {effective_mode} for relax/autopilot"
-                    ))
-                })?
+            let diff_attrs = checked.akatsuki_diff_attrs(effective_mode, mods)?;
+            let mut perf = akatsuki_pp::Performance::new(diff_attrs)
                 .mods(mods)
                 .lazer(false);
             if let Some(c) = combo {
@@ -599,13 +663,7 @@ fn calculate_breakdown_on_checked(
 
     match select_pp_calculator(effective_mode, mods) {
         PpCalculatorKind::Vanilla => {
-            let converted = rosu_map
-                .convert_ref(rosu_game_mode(effective_mode)?, &mods.into())
-                .map_err(|e| CoreError::Pp(format!("beatmap mode conversion failed: {e:?}")))?;
-            let diff_attrs = RosuDifficulty::new()
-                .lazer(false)
-                .mods(mods)
-                .calculate(&converted);
+            let diff_attrs = checked.rosu_diff_attrs(effective_mode, mods)?;
             let stars = sanitize_finite(diff_attrs.stars());
 
             let p100 = RosuPerformance::new(diff_attrs)
@@ -662,16 +720,7 @@ fn calculate_breakdown_on_checked(
                 });
             }
 
-            let (ss_300, ss_100, ss_50) =
-                osu2019_hits_from_accuracy(ak_map.hit_objects.len() as u32, 0, 100.0);
-            let p100 = AkatsukiOsuPP::from_map(ak_map)
-                .mods(mods)
-                .misses(0)
-                .n300(ss_300)
-                .n100(ss_100)
-                .n50(ss_50)
-                .calculate();
-            let diff = p100.difficulty;
+            let diff = checked.akatsuki_osu2019_diff_attrs(mods)?;
             let n_objects = (diff.n_circles + diff.n_sliders + diff.n_spinners) as u32;
             if n_objects == 0 {
                 return Ok(PpBreakdown {
@@ -683,7 +732,6 @@ fn calculate_breakdown_on_checked(
                 });
             }
             let stars = sanitize_finite(diff.stars);
-            let pp_100 = sanitize_finite(p100.pp);
             let pp_for_acc = |acc: f64| -> f64 {
                 let (n300, n100, n50) = osu2019_hits_from_accuracy(n_objects, 0, acc);
                 sanitize_finite(
@@ -700,22 +748,15 @@ fn calculate_breakdown_on_checked(
 
             Ok(PpBreakdown {
                 stars,
-                pp_100,
+                pp_100: pp_for_acc(100.0),
                 pp_99: pp_for_acc(99.0),
                 pp_98: pp_for_acc(98.0),
                 pp_95: pp_for_acc(95.0),
             })
         }
         PpCalculatorKind::RelaxOrAutopilot => {
-            let ak_map = checked.akatsuki_map()?;
-            let p100 = ak_map
-                .performance()
-                .try_mode(akatsuki_game_mode(effective_mode)?)
-                .map_err(|_| {
-                    CoreError::Pp(format!(
-                        "failed to convert beatmap to mode {effective_mode} for relax/autopilot"
-                    ))
-                })?
+            let diff_attrs = checked.akatsuki_diff_attrs(effective_mode, mods)?;
+            let p100 = akatsuki_pp::Performance::new(diff_attrs)
                 .mods(mods)
                 .lazer(false)
                 .misses(0)
@@ -1488,5 +1529,66 @@ mod tests {
 
         assert!((v_before.pp - v_after.pp).abs() < 1e-12);
         assert!((rx_before.pp - rx_after.pp).abs() < 1e-12);
+    }
+
+    #[test]
+    fn checked_beatmap_diff_cache_matches_uncached_bit_for_bit() {
+        let bytes = synthetic_osu_map().as_bytes().to_vec();
+        let md5 = crate::auth::md5_hex(&bytes);
+        let rx = MOD_RELAX as u32;
+        let ap = MOD_AUTOPILOT as u32;
+        let key4 = 1u32 << 15; // Mania 4K mod
+        let checked = CheckedBeatmap::from_bytes_verified(bytes.clone(), &md5).unwrap();
+
+        let cases = [
+            (0u8, 0u32),
+            (0u8, 8 | 64),
+            (0u8, rx),
+            (0u8, rx | 8 | 16),
+            (0u8, ap),
+            (1u8, 0u32),
+            (1u8, rx),
+            (2u8, 0u32),
+            (2u8, 16),
+            (3u8, key4),
+            (3u8, key4 | 64),
+        ];
+
+        for (mode, mods) in cases {
+            let cold = checked.calculate_for_mode(mode, mods, 18, 98.5, 1).unwrap();
+            let warm = checked.calculate_for_mode(mode, mods, 18, 98.5, 1).unwrap();
+            let fresh = CheckedBeatmap::from_bytes_verified(bytes.clone(), &md5)
+                .unwrap()
+                .calculate_for_mode(mode, mods, 18, 98.5, 1)
+                .unwrap();
+            assert_eq!(
+                cold.stars.to_bits(),
+                warm.stars.to_bits(),
+                "mode={mode} mods={mods}"
+            );
+            assert_eq!(
+                cold.pp.to_bits(),
+                warm.pp.to_bits(),
+                "mode={mode} mods={mods}"
+            );
+            assert_eq!(cold.max_combo, warm.max_combo, "mode={mode} mods={mods}");
+            assert_eq!(
+                cold.stars.to_bits(),
+                fresh.stars.to_bits(),
+                "mode={mode} mods={mods}"
+            );
+            assert_eq!(
+                cold.pp.to_bits(),
+                fresh.pp.to_bits(),
+                "mode={mode} mods={mods}"
+            );
+
+            let bd_cold = checked.calculate_breakdown_for_mode(mode, mods).unwrap();
+            let bd_warm = checked.calculate_breakdown_for_mode(mode, mods).unwrap();
+            assert_eq!(bd_cold.pp_100.to_bits(), bd_warm.pp_100.to_bits());
+            assert_eq!(bd_cold.pp_99.to_bits(), bd_warm.pp_99.to_bits());
+            assert_eq!(bd_cold.pp_98.to_bits(), bd_warm.pp_98.to_bits());
+            assert_eq!(bd_cold.pp_95.to_bits(), bd_warm.pp_95.to_bits());
+        }
     }
 }

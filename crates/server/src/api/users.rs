@@ -68,34 +68,21 @@ pub async fn get_user(
     } else {
         state.db.get_user_stats(user.id, mode).await.ok().flatten()
     };
-    let rank_result = if rx {
-        state.db.get_global_rank_rx(user.id).await
-    } else {
-        state.db.get_global_rank(user.id, mode).await
-    };
-    let global_rank = match rank_result {
-        Ok(rank) => rank,
+    let (global_rank, country_rank) = match state
+        .db
+        .get_global_and_country_ranks(user.id, mode, rx)
+        .await
+    {
+        Ok(ranks) => ranks,
         Err(e) => {
             tracing::warn!(
                 user_id = user.id,
                 mode,
                 rx,
-                "failed to compute global_rank: {e}"
+                "failed to compute global_rank/country_rank: {e}"
             );
-            None
+            (None, None)
         }
-    };
-    // Country rank uses the same eligibility rules as the global rank and
-    // is always null for Unranked players.
-    let country_rank = if global_rank.is_some() {
-        state
-            .db
-            .get_country_rank(user.id, mode, rx)
-            .await
-            .ok()
-            .flatten()
-    } else {
-        None
     };
     let grade_counts = state
         .db

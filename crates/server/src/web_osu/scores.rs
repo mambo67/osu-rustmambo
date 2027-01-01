@@ -686,16 +686,28 @@ pub async fn submit_score(
         0.0
     };
 
-    let replay_hash = verified_replay
-        .as_ref()
-        .map(|v| osu_aio_core::auth::sha256_hex(&v.raw_lzma_bytes));
-    let heuristic_flags = verified_replay
-        .as_ref()
-        .map(|v| {
-            evaluate_replay_heuristics(v, mods as u32, mode as u8, passed, object_time_span_ms)
-        })
-        .unwrap_or_default();
-    let verified_replay_bytes = verified_replay.map(|v| v.raw_lzma_bytes);
+    let (verified_replay_bytes, replay_hash, heuristic_flags) = match verified_replay {
+        Some(v) => {
+            let mods_u32 = mods as u32;
+            let mode_u8 = mode as u8;
+            let span = object_time_span_ms;
+            let _cpu = state.acquire_cpu_permit().await;
+            match tokio::task::spawn_blocking(move || {
+                let hash = osu_aio_core::auth::sha256_hex(&v.raw_lzma_bytes);
+                let flags = evaluate_replay_heuristics(&v, mods_u32, mode_u8, passed, span);
+                (v.raw_lzma_bytes, hash, flags)
+            })
+            .await
+            {
+                Ok((raw, hash, flags)) => (Some(raw), Some(hash), flags),
+                Err(e) => {
+                    warn!(username = %user.username, "replay hash/heuristics task failed: {e}");
+                    return (StatusCode::INTERNAL_SERVER_ERROR, "error: no").into_response();
+                }
+            }
+        }
+        None => (None, None, Vec::new()),
+    };
 
     let ranking_eligible = passed
         && matches!(beatmap_status, 2 | 3)

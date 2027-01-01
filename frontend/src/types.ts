@@ -97,6 +97,9 @@ export interface MatchHistoryGame {
 
 export interface MatchHistoryDetail extends MatchHistoryEntry {
   games: MatchHistoryGame[];
+  limit?: number;
+  has_more?: boolean;
+  next_after_game_id?: number | null;
 }
 
 export interface HealthResponse {

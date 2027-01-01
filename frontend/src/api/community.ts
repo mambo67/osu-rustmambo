@@ -65,8 +65,18 @@ export function fetchMatches(fetcher?: Fetcher) {
   });
 }
 
-export function fetchMatch(matchId: number, fetcher?: Fetcher) {
-  return fetchApiJson<import("../types").MatchHistoryDetail>(`/api/matches/${matchId}`, {
-    fetcher,
-  });
+export function fetchMatch(
+  matchId: number,
+  fetcher?: Fetcher,
+  opts?: { limit?: number; afterGameId?: number; offset?: number },
+) {
+  const params = new URLSearchParams();
+  if (opts?.limit !== undefined) params.set("limit", String(opts.limit));
+  if (opts?.afterGameId !== undefined) params.set("after_game_id", String(opts.afterGameId));
+  if (opts?.offset !== undefined) params.set("offset", String(opts.offset));
+  const qs = params.toString();
+  return fetchApiJson<import("../types").MatchHistoryDetail>(
+    `/api/matches/${matchId}${qs ? `?${qs}` : ""}`,
+    { fetcher },
+  );
 }
