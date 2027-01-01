@@ -1313,3 +1313,533 @@ fn catch_simulation_verifies_fruits_juice_stream_and_rejects_idle_catcher() {
 
     let _ = std::fs::remove_file(&path);
 }
+
+fn mk_heur_replay(frames: Vec<ReplayFrame>) -> VerifiedReplay {
+    VerifiedReplay {
+        raw_lzma_bytes: vec![],
+        frame_count: frames.len(),
+        duration_ms: frames.last().map_or(0, |f| f.time_ms),
+        had_osr_header: false,
+        frames,
+    }
+}
+
+#[test]
+fn heuristics_legit_std_280bpm_dt_stream_clean() {
+    let mut frames = Vec::with_capacity(240);
+    let mut t = 0i64;
+    let mut keys = 0u32;
+    for i in 0..80 {
+        t += 25;
+        frames.push(ReplayFrame {
+            time_ms: t,
+            x: 256.0 + (i % 5) as f32,
+            y: 192.0,
+            keys,
+        });
+        t += 25;
+        frames.push(ReplayFrame {
+            time_ms: t,
+            x: 260.0 + (i % 5) as f32,
+            y: 192.0,
+            keys,
+        });
+        t += 30;
+        keys = if i % 2 == 0 { 1 } else { 2 };
+        frames.push(ReplayFrame {
+            time_ms: t,
+            x: 264.0 + (i % 5) as f32,
+            y: 192.0,
+            keys,
+        });
+    }
+    assert!(
+        evaluate_replay_heuristics(&mk_heur_replay(frames), MOD_DT, 0, true, Some((0, t)))
+            .is_empty()
+    );
+}
+
+#[test]
+fn heuristics_legit_std_spinner_and_rx_clean() {
+    let spinner: Vec<_> = (0..150)
+        .map(|i| {
+            let angle = (i as f64) * (400.0 / 60.0) * std::f64::consts::TAU * 0.016;
+            ReplayFrame {
+                time_ms: i * 16,
+                x: 256.0 + (80.0 * angle.cos()) as f32,
+                y: 192.0 + (80.0 * angle.sin()) as f32,
+                keys: 1,
+            }
+        })
+        .collect();
+    assert!(
+        evaluate_replay_heuristics(&mk_heur_replay(spinner), 0, 0, true, Some((0, 149 * 16)))
+            .is_empty()
+    );
+
+    let rx: Vec<_> = (0..150)
+        .map(|i| ReplayFrame {
+            time_ms: i * 16,
+            x: 200.0 + ((i * 11) % 120) as f32,
+            y: 150.0 + ((i * 7) % 100) as f32,
+            keys: 0,
+        })
+        .collect();
+    assert!(evaluate_replay_heuristics(
+        &mk_heur_replay(rx),
+        MOD_RELAX,
+        0,
+        true,
+        Some((0, 149 * 16))
+    )
+    .is_empty());
+}
+
+#[test]
+fn heuristics_legit_std_touchdevice_and_ht_flicks_clean() {
+    const MOD_TD: u32 = 1 << 2;
+    let mut td_frames = Vec::with_capacity(40);
+    let mut t = 0i64;
+    for i in 0..40 {
+        t += if i % 4 == 0 { 0 } else { 2 };
+        td_frames.push(ReplayFrame {
+            time_ms: t,
+            x: if i % 2 == 0 { 50.0 } else { 460.0 },
+            y: 192.0,
+            keys: if i % 2 == 0 { 1 } else { 2 },
+        });
+    }
+    assert!(
+        evaluate_replay_heuristics(&mk_heur_replay(td_frames), MOD_TD, 0, false, None).is_empty(),
+        "TouchDevice rapid alternating jumps must not trigger cursor_teleport"
+    );
+
+    let mut ht_frames = Vec::with_capacity(40);
+    let mut ht_t = 0i64;
+    for i in 0..40 {
+        let is_flick = (10..20).contains(&i) && i % 2 == 1;
+        ht_t += if is_flick { 4 } else { 16 };
+        ht_frames.push(ReplayFrame {
+            time_ms: ht_t,
+            x: if is_flick { 420.0 } else { 120.0 },
+            y: 192.0,
+            keys: 0,
+        });
+    }
+    assert!(
+        evaluate_replay_heuristics(&mk_heur_replay(ht_frames), MOD_HT, 0, false, None).is_empty(),
+        "HT dt=4ms beatmap (5.33ms wall-clock) flicks must not trigger cursor_teleport"
+    );
+}
+
+#[test]
+fn heuristics_cheat_cursor_teleport_zero_dt_and_clock_scaled() {
+    // Literal dt == 0 instant 400px teleports (>= 4) on Nomod must flag cursor_teleport.
+    let mut zero_dt = Vec::with_capacity(40);
+    let mut t = 0i64;
+    for i in 0..40 {
+        let is_jump = (10..20).contains(&i) && i % 2 == 1;
+        t += if is_jump { 0 } else { 16 };
+        zero_dt.push(ReplayFrame {
+            time_ms: t,
+            x: if is_jump { 450.0 } else { 50.0 },
+            y: 192.0,
+            keys: 0,
+        });
+    }
+    assert!(
+        evaluate_replay_heuristics(&mk_heur_replay(zero_dt), 0, 0, false, None)
+            .iter()
+            .any(|f| f.flag_type == "cursor_teleport"),
+        "dt == 0 instant teleports must be flagged"
+    );
+
+    // DT: dt=6ms beatmap == 4.0ms wall-clock -> must flag cursor_teleport.
+    let mut dt_tele = Vec::with_capacity(40);
+    let mut dt_t = 0i64;
+    for i in 0..40 {
+        let is_jump = (10..20).contains(&i) && i % 2 == 1;
+        dt_t += if is_jump { 6 } else { 24 };
+        dt_tele.push(ReplayFrame {
+            time_ms: dt_t,
+            x: if is_jump { 420.0 } else { 120.0 },
+            y: 192.0,
+            keys: 0,
+        });
+    }
+    assert!(
+        evaluate_replay_heuristics(&mk_heur_replay(dt_tele), MOD_DT, 0, false, None)
+            .iter()
+            .any(|f| f.flag_type == "cursor_teleport"),
+        "DT dt=6ms (4.0ms wall-clock) teleports must be flagged"
+    );
+
+    // HT: dt=3ms beatmap == 4.0ms wall-clock -> must flag cursor_teleport.
+    let mut ht_tele = Vec::with_capacity(40);
+    let mut ht_t = 0i64;
+    for i in 0..40 {
+        let is_jump = (10..20).contains(&i) && i % 2 == 1;
+        ht_t += if is_jump { 3 } else { 16 };
+        ht_tele.push(ReplayFrame {
+            time_ms: ht_t,
+            x: if is_jump { 420.0 } else { 120.0 },
+            y: 192.0,
+            keys: 0,
+        });
+    }
+    assert!(
+        evaluate_replay_heuristics(&mk_heur_replay(ht_tele), MOD_HT, 0, false, None)
+            .iter()
+            .any(|f| f.flag_type == "cursor_teleport"),
+        "HT dt=3ms (4.0ms wall-clock) teleports must be flagged"
+    );
+
+    // Negative dt jumps must be ignored.
+    let mut neg_dt = Vec::with_capacity(40);
+    let mut neg_t = 500i64;
+    for i in 0..40 {
+        let is_jump = (10..20).contains(&i) && i % 2 == 1;
+        neg_t += if is_jump { -2 } else { 16 };
+        neg_dt.push(ReplayFrame {
+            time_ms: neg_t,
+            x: if is_jump { 450.0 } else { 50.0 },
+            y: 192.0,
+            keys: 0,
+        });
+    }
+    assert!(evaluate_replay_heuristics(&mk_heur_replay(neg_dt), 0, 0, false, None).is_empty());
+}
+
+#[test]
+fn heuristics_legit_mania_and_taiko_dt_dense_chords_clean() {
+    for mode in [3u8, 1u8] {
+        let mut frames = Vec::with_capacity(200);
+        let mut t = 0i64;
+        let mut keys = 0u32;
+        for i in 0..200 {
+            if i % 10 < 7 {
+                t += if i % 2 == 0 { 1 } else { 2 };
+                keys = if keys == 1 { 2 } else { 1 };
+            } else {
+                t += 25;
+            }
+            frames.push(ReplayFrame {
+                time_ms: t,
+                x: 0.0,
+                y: 0.0,
+                keys,
+            });
+        }
+        let flags = evaluate_replay_heuristics(&mk_heur_replay(frames), MOD_DT, mode, false, None);
+        assert!(
+            flags.is_empty(),
+            "mode={mode} DT dense chords must not trigger timewarp_cadence: {flags:?}"
+        );
+    }
+
+    // Pure key-change chord burst (< 60 steady frames, 120 key-change frames at dt=1ms)
+    let mut burst = Vec::with_capacity(120);
+    for i in 0..120 {
+        burst.push(ReplayFrame {
+            time_ms: i,
+            x: 0.0,
+            y: 0.0,
+            keys: if i % 2 == 0 { 1 } else { 2 },
+        });
+    }
+    assert!(
+        evaluate_replay_heuristics(&mk_heur_replay(burst), MOD_DT, 3, false, None).is_empty(),
+        "Mania DT key-change chord burst must not trigger timewarp_cadence"
+    );
+}
+
+#[test]
+fn heuristics_cheat_realistic_timewarp_and_boundaries() {
+    // DT played at 1.0x speed (dt=16ms -> wall_dt=10.67ms, 150 steady frames) -> medium
+    let dt_1x: Vec<_> = (0..150)
+        .map(|i| ReplayFrame {
+            time_ms: i * 16,
+            x: 256.0,
+            y: 192.0,
+            keys: 0,
+        })
+        .collect();
+    let f_dt = evaluate_replay_heuristics(&mk_heur_replay(dt_1x), MOD_DT, 0, false, None);
+    assert!(
+        f_dt.iter()
+            .any(|f| f.flag_type == "timewarp_cadence" && f.severity == "medium"),
+        "expected medium timewarp_cadence for DT 1.0x: {f_dt:?}"
+    );
+
+    // Nomod 1.25x timewarp (dt=13ms, 150 steady frames) -> medium
+    let nm_tw: Vec<_> = (0..150)
+        .map(|i| ReplayFrame {
+            time_ms: i * 13,
+            x: 256.0,
+            y: 192.0,
+            keys: 0,
+        })
+        .collect();
+    let f_nm = evaluate_replay_heuristics(&mk_heur_replay(nm_tw), 0, 0, false, None);
+    assert!(
+        f_nm.iter()
+            .any(|f| f.flag_type == "timewarp_cadence" && f.severity == "medium"),
+        "expected medium timewarp_cadence for Nomod dt=13ms: {f_nm:?}"
+    );
+
+    // HT worst-case tick rounding (dt=11ms -> wall_dt=14.67ms, 150 steady frames) -> clean
+    let ht_ok: Vec<_> = (0..150)
+        .map(|i| ReplayFrame {
+            time_ms: i * 11,
+            x: 256.0,
+            y: 192.0,
+            keys: 0,
+        })
+        .collect();
+    assert!(evaluate_replay_heuristics(&mk_heur_replay(ht_ok), MOD_HT, 0, false, None).is_empty());
+
+    // Key-toggle spam evasion on std (dt=1ms, alternating keys=1/2, 100 frames) -> high
+    let spam: Vec<_> = (0..100)
+        .map(|i| ReplayFrame {
+            time_ms: i,
+            x: 256.0,
+            y: 192.0,
+            keys: if i % 2 == 0 { 1 } else { 2 },
+        })
+        .collect();
+    let f_spam = evaluate_replay_heuristics(&mk_heur_replay(spam), 0, 0, false, None);
+    assert!(
+        f_spam
+            .iter()
+            .any(|f| f.flag_type == "timewarp_cadence" && f.severity == "high"),
+        "expected high timewarp_cadence for std key-toggle spam: {f_spam:?}"
+    );
+}
+
+#[test]
+fn heuristics_duration_shortfall_native_modes_and_end_times() {
+    let short: Vec<_> = (0..40)
+        .map(|i| ReplayFrame {
+            time_ms: i * 125,
+            x: 256.0,
+            y: 192.0,
+            keys: 0,
+        })
+        .collect();
+    for mode in [1u8, 2u8, 3u8] {
+        let flags = evaluate_replay_heuristics(
+            &mk_heur_replay(short.clone()),
+            0,
+            mode,
+            true,
+            Some((0, 20000)),
+        );
+        assert!(
+            flags
+                .iter()
+                .any(|f| f.flag_type == "duration_shortfall" && f.severity == "high"),
+            "mode={mode} truncated replay must flag high duration_shortfall: {flags:?}"
+        );
+        assert!(
+            evaluate_replay_heuristics(&mk_heur_replay(short.clone()), 0, mode, true, None)
+                .is_empty(),
+            "mode={mode} converted beatmap (span=None) must stay clean"
+        );
+    }
+
+    let tmp_dir = std::env::temp_dir();
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+
+    // 1. Native osu!std ending with spinner (4000..10000) -> span (1000, 10000)
+    let std_path = tmp_dir.join(format!(
+        "osu_re_std_spin_{}_{nonce}.osu",
+        std::process::id()
+    ));
+    std::fs::write(
+        &std_path,
+        "osu file format v14\n\
+         [General]\nMode: 0\n\
+         [Metadata]\nTitle: Spin End\nArtist: QA\nCreator: QA\nVersion: Norm\n\
+         [Difficulty]\nHPDrainRate:5\nCircleSize:4\nOverallDifficulty:5\nApproachRate:5\nSliderMultiplier:1.4\nSliderTickRate:1\n\
+         [TimingPoints]\n0,500,4,1,0,100,1,0\n\
+         [HitObjects]\n\
+         256,192,1000,1,0,0:0:0:0:\n\
+         256,192,4000,8,0,10000,0:0:0:0:\n",
+    )
+    .unwrap();
+    let mut std_frames = vec![
+        ReplayFrame {
+            time_ms: 0,
+            x: 256.0,
+            y: 192.0,
+            keys: 0,
+        },
+        ReplayFrame {
+            time_ms: 1000,
+            x: 256.0,
+            y: 192.0,
+            keys: 1,
+        },
+        ReplayFrame {
+            time_ms: 1050,
+            x: 256.0,
+            y: 192.0,
+            keys: 0,
+        },
+    ];
+    // Fast spinner rotations from 4000..5000ms (12 full revolutions -> clears 6s OD5 spinner)
+    for step in 0..=62 {
+        let angle = (step as f64) * (12.0 / 62.0) * std::f64::consts::TAU;
+        std_frames.push(ReplayFrame {
+            time_ms: 4000 + step * 16,
+            x: 256.0 + (60.0 * angle.cos()) as f32,
+            y: 192.0 + (60.0 * angle.sin()) as f32,
+            keys: 1,
+        });
+    }
+    let std_meta = ExpectedReplayMeta {
+        beatmap_md5: "0123456789abcdef0123456789abcdef",
+        username: "SpinQA",
+        mode: 0,
+        score: 20_000,
+        max_combo: 2,
+        count_300: 2,
+        count_100: 0,
+        count_50: 0,
+        count_geki: 0,
+        count_katu: 0,
+        count_miss: 0,
+        mods: 0,
+        passed: true,
+    };
+    let std_rep = mk_heur_replay(std_frames);
+    let std_sim = simulate_replay_against_beatmap(&std_rep, &std_path, &std_meta, 2)
+        .expect("std spinner replay must simulate");
+    assert_eq!(std_sim.object_time_span_ms, Some((1000, 10000)));
+    assert!(
+        evaluate_replay_heuristics(&std_rep, 0, 0, true, std_sim.object_time_span_ms)
+            .iter()
+            .any(|f| f.flag_type == "duration_shortfall")
+    );
+    let _ = std::fs::remove_file(&std_path);
+
+    // 2. Native osu!mania ending with Hold Note (4000..10000) -> span (1000, 10000)
+    let mania_path = write_temp_mania_osu(
+        "re_hold_span",
+        "64,192,1000,1,0,0:0:0:0:\n\
+         192,192,4000,128,0,10000:0:0:0:0:",
+    );
+    let mania_frames = vec![
+        ReplayFrame {
+            time_ms: 900,
+            x: 0.0,
+            y: 0.0,
+            keys: 0,
+        },
+        ReplayFrame {
+            time_ms: 1000,
+            x: 1.0,
+            y: 0.0,
+            keys: 0,
+        },
+        ReplayFrame {
+            time_ms: 1100,
+            x: 0.0,
+            y: 0.0,
+            keys: 0,
+        },
+        ReplayFrame {
+            time_ms: 4000,
+            x: 2.0,
+            y: 0.0,
+            keys: 0,
+        },
+        ReplayFrame {
+            time_ms: 5000,
+            x: 2.0,
+            y: 0.0,
+            keys: 0,
+        },
+    ];
+    let mania_meta = ExpectedReplayMeta {
+        beatmap_md5: "0123456789abcdef0123456789abcdef",
+        username: "ManiaSpanQA",
+        mode: 3,
+        score: 500_000,
+        max_combo: 2,
+        count_300: 1,
+        count_100: 0,
+        count_50: 0,
+        count_geki: 1,
+        count_katu: 0,
+        count_miss: 0,
+        mods: 0,
+        passed: true,
+    };
+    let mania_sim =
+        simulate_replay_against_beatmap(&mk_heur_replay(mania_frames), &mania_path, &mania_meta, 2)
+            .expect("mania hold span replay must simulate");
+    assert_eq!(mania_sim.object_time_span_ms, Some((1000, 10000)));
+    let _ = std::fs::remove_file(&mania_path);
+
+    // 3. Native osu!taiko ending with swell (4000..10000) -> span (1000, 4000)
+    let taiko_path = tmp_dir.join(format!(
+        "osu_re_taiko_swell_{}_{nonce}.osu",
+        std::process::id()
+    ));
+    std::fs::write(
+        &taiko_path,
+        "osu file format v14\n\
+         [General]\nMode: 1\n\
+         [Metadata]\nTitle: Swell End\nArtist: QA\nCreator: QA\nVersion: Oni\n\
+         [Difficulty]\nHPDrainRate:5\nCircleSize:4\nOverallDifficulty:5\nApproachRate:5\nSliderMultiplier:1.4\nSliderTickRate:1\n\
+         [TimingPoints]\n0,500,4,1,0,100,1,0\n\
+         [HitObjects]\n\
+         256,192,1000,1,0,0:0:0:0:\n\
+         256,192,4000,8,0,10000,0:0:0:0:\n",
+    )
+    .unwrap();
+    let taiko_frames = vec![
+        ReplayFrame {
+            time_ms: 900,
+            x: 0.0,
+            y: 0.0,
+            keys: 0,
+        },
+        ReplayFrame {
+            time_ms: 1000,
+            x: 0.0,
+            y: 0.0,
+            keys: 1,
+        },
+        ReplayFrame {
+            time_ms: 1100,
+            x: 0.0,
+            y: 0.0,
+            keys: 0,
+        },
+    ];
+    let taiko_meta = ExpectedReplayMeta {
+        beatmap_md5: "0123456789abcdef0123456789abcdef",
+        username: "TaikoSpanQA",
+        mode: 1,
+        score: 10_000,
+        max_combo: 1,
+        count_300: 1,
+        count_100: 0,
+        count_50: 0,
+        count_geki: 0,
+        count_katu: 0,
+        count_miss: 0,
+        mods: 0,
+        passed: true,
+    };
+    let taiko_sim =
+        simulate_replay_against_beatmap(&mk_heur_replay(taiko_frames), &taiko_path, &taiko_meta, 1)
+            .expect("taiko swell span replay must simulate");
+    assert_eq!(taiko_sim.object_time_span_ms, Some((1000, 4000)));
+    let _ = std::fs::remove_file(&taiko_path);
+}
