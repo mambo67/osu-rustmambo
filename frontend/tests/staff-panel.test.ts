@@ -755,3 +755,71 @@ test("a failed stats refresh after publishing warns staff and recovers on retry"
   await until(() => !!panel.textContent?.includes("Recovered"));
   assert.doesNotMatch(doc.body.textContent ?? "", /Stats offline/);
 });
+
+test("PP controls and requests are absent for admins, restricted users and the bot", async t => {
+  const [bot, owner] = makeUsers();
+  for (const user of [bot, { ...owner, role: "admin", privileges: 32 }, { ...owner, restricted: true }]) {
+    let requests = 0;
+    const {doc} = app(t, url => {
+      if (url === "/api/auth/me") return Response.json({ user });
+      if (url.startsWith("/api/admin/pp-jobs")) requests++;
+    });
+    await until(() => !!doc.querySelector(".main-col section[aria-busy]"));
+    assert.equal(doc.querySelector(".pp-panel"), null);
+    assert.equal(requests, 0);
+  }
+});
+
+test("PP owner dashboard confirms, polls, cancels and retries by job ID", async t => {
+  const owner = makeUsers()[1];
+  const url = "/api/admin/pp-jobs";
+  const job = {
+    id: "job-1", actor_id: owner.id, started_at: 1700000000, phase: "running",
+    processed: 2, maps_scanned: 4, maps_updated: 1, scores_updated: 3,
+    maps_failed: 1, maps_skipped_missing_file: 0, maps_skipped_status_changed: 0,
+    current_map: 456 as number | null, cancellable: true,
+  };
+  const snapshot = {job: null as typeof job | null, missing: [] as number[], failed: [] as number[], mismatch_count: 0, mismatch: [] as number[], failed_count: 0, missing_count: 0};
+  const posts: unknown[] = [];
+  const { doc, window } = app(t, (path, init, method) => {
+    if (path === "/api/auth/me") return Response.json({ user: owner });
+    if (!path.startsWith(url)) return;
+    assert.equal(new Headers(init?.headers).get("Authorization"), "Bearer mock-token");
+    if (path.endsWith("/history")) return Response.json([{id:1, actor_username:"PastOwner",
+      details:"maps_scanned=3 scores_updated=9 missing=1 failed=0", created_at:"2026-01-01 12:00:00"}]);
+    if (method === "GET") return Response.json(snapshot);
+    if (path === url + "/job-1/cancel") {
+      posts.push("cancel");
+      snapshot.job = { ...job, phase: "cancelled", current_map: null };
+      snapshot.failed_count = 1;
+      snapshot.failed = [42];
+      snapshot.mismatch = [42];
+      snapshot.mismatch_count = 1;
+      return Response.json({id: job.id});
+    }
+    posts.push(JSON.parse(String(init?.body)));
+    if (posts.length > 1) return Response.json({error: "Another job is running"}, {status:409});
+    snapshot.job = job;
+    return Response.json({id: job.id}, {status:202});
+  });
+  await until(() => doc.querySelector(".pp-panel")?.textContent?.includes("PastOwner") ?? false);
+  const panel = doc.querySelector(".pp-panel")!;
+  const button = (name: string) => buttonByText(doc, name, panel);
+  const history = panel.querySelector("details.pp-history") as HTMLDetailsElement;
+  history.open = true;
+  window.confirm = () => false;
+  button("Recalculate all")!.click();
+  assert.deepEqual(posts, []);
+  window.confirm = () => true;
+  button("Recalculate all")!.click();
+  await until(() => !!button("Cancel run"));
+  assert.equal(panel.querySelector("progress")?.value, 50);
+  assert.equal(panel.querySelector("details.pp-history[open]"), history);
+  assert.equal(button("Recalculate all"), undefined);
+  button("Cancel run")!.click();
+  await until(() => !!button("Retry failed"));
+  assert.match(panel.textContent ?? "", /MD5 mismatch on 1 map.*#42.*Original PP kept/);
+  button("Retry failed")!.click();
+  await until(() => panel.textContent?.includes("Another job is running") ?? false);
+  assert.deepEqual(posts, [{fetch_missing:false}, "cancel", {fetch_missing:false,retry:"failed",job_id:"job-1"}]);
+});

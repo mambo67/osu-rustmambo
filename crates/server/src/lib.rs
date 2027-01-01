@@ -184,6 +184,12 @@ pub fn build_router(state: AppState) -> Router {
             post(api::admin_reverify_legacy_scores),
         )
         .route(
+            "/admin/pp-jobs",
+            get(api::pp_status).post(api::start_pp_job),
+        )
+        .route("/admin/pp-jobs/history", get(api::pp_history))
+        .route("/admin/pp-jobs/{id}/cancel", post(api::cancel_pp_job))
+        .route(
             "/admin/recalculate-all-pp",
             post(api::admin_recalculate_all_pp),
         )

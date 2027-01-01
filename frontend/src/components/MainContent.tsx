@@ -1,6 +1,7 @@
 import { BeatmapBrowser } from "./BeatmapBrowser";
 import { BeatmapView } from "./BeatmapView";
 import { ClansView } from "./ClansView";
+import { CommandsView } from "./CommandsView";
 import { CommunityPanel } from "./CommunityPanel";
 import { ConnectGuideCard } from "./ConnectGuideCard";
 import { LeaderboardCard } from "./LeaderboardCard";
@@ -108,6 +109,10 @@ export function MainContent({ route, dashboard, auth, profile, avatar, onAvatar,
         onOpenMap={(md5, mapMode) => openMap(md5, mapMode, false)}
       />
     );
+  }
+
+  if (activeView === "commands") {
+    return <CommandsView user={currentUser} />;
   }
 
   if (activeView === "connect") {

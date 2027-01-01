@@ -1477,25 +1477,22 @@ impl Database {
         user_id: i64,
         before_score_id: i64,
     ) -> Result<Option<(i64, i64)>, CoreError> {
-        if hash.is_empty() {
+        if hash.trim().is_empty() {
             return Ok(None);
         }
-        Ok(sqlx::query_as(
-            "SELECT id, user_id
-             FROM scores
-             WHERE beatmap_md5 = ?1
-               AND replay_hash = ?2
-               AND user_id != ?3
-               AND id < ?4
-             ORDER BY id ASC
-             LIMIT 1",
+        // Compare users only after choosing the earliest score. Otherwise a
+        // later copy can implicate the first submitter on their next play.
+        let first = sqlx::query_as::<_, (i64, i64)>(
+            "SELECT id, user_id FROM scores
+             WHERE beatmap_md5 = ?1 AND replay_hash = ?2 AND id < ?3
+             ORDER BY id LIMIT 1",
         )
         .bind(md5)
         .bind(hash)
-        .bind(user_id)
         .bind(before_score_id)
-        .fetch_optional(&mut *conn)
-        .await?)
+        .fetch_optional(conn)
+        .await?;
+        Ok(first.filter(|&(_, owner)| owner != user_id))
     }
 
     pub async fn find_prior_replay_hash_owner(

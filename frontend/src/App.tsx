@@ -7,6 +7,7 @@ import { useProfileRequests } from "./hooks/useProfileRequests";
 import { SiteHeader } from "./components/SiteHeader";
 import { MainContent } from "./components/MainContent";
 import { Sidebar } from "./components/Sidebar";
+import { PpDashboard } from "./components/PpDashboard";
 import { StaffPanel } from "./components/StaffPanel";
 import { buildDevserverCommand } from "./utils";
 
@@ -105,6 +106,12 @@ export default function App() {
             profile={profile}
             onAvatar={(id, url) => setAvatarUrls(prev => ({ ...prev, [id]: url }))}
           />
+          {isOwner && token && currentUser && !currentUser.restricted && currentUser.id !== 1 && (
+            <PpDashboard key={currentUser.id} token={token} onFinished={() => {
+              void loadStaffData(token);
+              refreshView();
+            }} />
+          )}
           {isStaff && (
             <StaffPanel
               isOwner={isOwner}

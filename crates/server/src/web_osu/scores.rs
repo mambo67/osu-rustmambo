@@ -377,9 +377,12 @@ pub async fn submit_score(
 
     // Duplicate detection is atomic inside save_score_and_update_stats.
 
-    let accuracy = compute_accuracy(
+    let accuracy = osu_aio_core::accuracy::hit_ratio(
         mode, count_300, count_100, count_50, count_miss, count_katu, count_geki,
-    );
+    )
+    .map_or(100.0, |(earned, possible)| {
+        earned as f64 / possible as f64 * 100.0
+    });
 
     let cached_map = beatmap_cache::ensure_beatmap(&state, &beatmap_md5).await;
     let (
@@ -1087,52 +1090,6 @@ fn build_score_key(osuver: &str) -> [u8; 32] {
     let len = bytes.len().min(32);
     key[..len].copy_from_slice(&bytes[..len]);
     key
-}
-
-fn compute_accuracy(
-    mode: i64,
-    c300: i64,
-    c100: i64,
-    c50: i64,
-    cmiss: i64,
-    ckatu: i64,
-    cgeki: i64,
-) -> f64 {
-    match mode {
-        1 => {
-            let total = (c300 + c100 + cmiss) as f64;
-            if total == 0.0 {
-                100.0
-            } else {
-                ((c300 as f64 + 0.5 * c100 as f64) / total) * 100.0
-            }
-        }
-        2 => {
-            let total = (c300 + c100 + c50 + ckatu + cmiss) as f64;
-            if total == 0.0 {
-                100.0
-            } else {
-                ((c300 + c100 + c50) as f64 / total) * 100.0
-            }
-        }
-        3 => {
-            let total = (cgeki + c300 + ckatu + c100 + c50 + cmiss) as f64 * 300.0;
-            if total == 0.0 {
-                100.0
-            } else {
-                ((300 * (cgeki + c300) + 200 * ckatu + 100 * c100 + 50 * c50) as f64 / total)
-                    * 100.0
-            }
-        }
-        _ => {
-            let total = (c300 + c100 + c50 + cmiss) as f64 * 300.0;
-            if total == 0.0 {
-                100.0
-            } else {
-                ((300 * c300 + 100 * c100 + 50 * c50) as f64 / total) * 100.0
-            }
-        }
-    }
 }
 
 pub(super) const MOD_EZ: u32 = 1 << 1;

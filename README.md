@@ -6,6 +6,13 @@ RustMambo runs an **osu!stable private server** and its web portal from one Rust
 
 ![RustMambo dashboard with the Autumn theme, leaderboard and sign-in panel](docs/images/dashboard.webp)
 
+## 0.4.20 development preview
+
+- See [Commands](docs/api-and-commands.md) in the portal at `/commands` for examples filtered by account permissions.
+- Owners can monitor PP recalculations, cancel a job, inspect failed maps and retry after restoring a matching file.
+- Scrims use the room's accuracy rules. Countdown cancellation and disconnect handling prevent stale starts and duplicate results.
+- Replay checks and startup recovery use the first submission on the map as the reference. Staff retain control of all review decisions.
+
 ## What's new in 0.4.19
 
 - Hardened PP recalculation, legacy score re-verification, and live score submission with single-read immutable `CheckedBeatmap` MD5 verification (`BeatmapLoadError`), removing unverified path fallbacks and preventing wrong-revision `.osu` files from being reported as `missing_file`.

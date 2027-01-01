@@ -4903,3 +4903,325 @@ async fn round_b_p1_3_score_flags_atomic_idempotent_cancel_and_reconcile() {
     let _ = std::fs::remove_file(format!("{}-wal", tmp_db.display()));
     let _ = std::fs::remove_file(format!("{}-shm", tmp_db.display()));
 }
+
+fn replay_score_input(user_id: i64) -> NewScoreInput {
+    NewScoreInput {
+        user_id,
+        beatmap_md5: "a".repeat(32),
+        mode: 0,
+        score: 12000,
+        max_combo: 10,
+        count_300: 10,
+        count_100: 0,
+        count_50: 0,
+        count_miss: 0,
+        count_katu: 0,
+        count_geki: 0,
+        perfect: false,
+        mods: 0,
+        grade: "X".into(),
+        accuracy: 100.0,
+        pp: 10.0,
+        passed: true,
+        beatmap_ranked: true,
+        verification_status: "simulated_verified".into(),
+        replay_hash: Some("hash-round-a".into()),
+    }
+}
+
+#[tokio::test]
+async fn round_b_replay_first_submitter_is_never_flagged_for_a_later_score() {
+    let temp = std::env::temp_dir().join(format!(
+        "round_b_{}.db",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let db = Database::connect(&format!("sqlite://{}", temp.display()))
+        .await
+        .unwrap();
+    let a = db
+        .create_user("OwnerA", "a@test.invalid", "password123", "TH", false)
+        .await
+        .unwrap();
+    let b = db
+        .create_user("OwnerB", "b@test.invalid", "password123", "TH", false)
+        .await
+        .unwrap();
+    let x = replay_score_input(a.id);
+    let y = replay_score_input(b.id);
+    let (one, two) = tokio::join!(
+        db.save_score_and_update_stats(&x),
+        db.save_score_and_update_stats(&y)
+    );
+    let mut rows = [(one.unwrap().score_id, x), (two.unwrap().score_id, y)];
+    rows.sort_by_key(|row| row.0);
+    let [(first, owner), (later, other)] = rows;
+    let hash = owner.replay_hash.as_deref().unwrap();
+    assert_eq!(
+        db.find_prior_replay_hash_owner(&owner.beatmap_md5, hash, owner.user_id, first)
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        db.find_prior_replay_hash_owner(&owner.beatmap_md5, hash, other.user_id, later)
+            .await
+            .unwrap(),
+        Some((first, owner.user_id))
+    );
+    assert!(
+        db.save_score_and_update_stats(&other)
+            .await
+            .unwrap()
+            .duplicate
+    );
+    let mut unrelated = other.clone();
+    unrelated.beatmap_md5 = "b".repeat(32);
+    db.save_score_and_update_stats(&unrelated).await.unwrap();
+    let mut same_owner = owner.clone();
+    same_owner.mods = 128;
+    same_owner.verification_status = "cursor_simulated".into();
+    db.save_score_and_update_stats(&same_owner).await.unwrap();
+    for hash in [None, Some(""), Some("different")] {
+        let mut control = other.clone();
+        control.replay_hash = hash.map(str::to_owned);
+        control.score += 1;
+        db.save_score_and_update_stats(&control).await.unwrap();
+    }
+    let third = db
+        .create_user("OwnerC", "c@test.invalid", "password123", "TH", false)
+        .await
+        .unwrap();
+    let third_score = db
+        .save_score_and_update_stats(&replay_score_input(third.id))
+        .await
+        .unwrap()
+        .score_id;
+    assert_eq!(
+        db.reconcile_missing_replay_stealing_flags().await.unwrap(),
+        0
+    );
+    let evidence: Vec<(i64, i64, String)> = sqlx::query_as(
+        "SELECT score_id,user_id,details FROM score_flags WHERE flag_type='replay_stealing' ORDER BY score_id",
+    )
+    .fetch_all(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        evidence,
+        vec![
+            (
+                later,
+                other.user_id,
+                format!("prior score #{first} by user #{}", owner.user_id)
+            ),
+            (
+                third_score,
+                third.id,
+                format!("prior score #{first} by user #{}", owner.user_id)
+            )
+        ]
+    );
+    close_evidence_fixture(db, temp).await;
+}
+
+async fn close_evidence_fixture(db: Database, path: std::path::PathBuf) {
+    assert_db_integrity_and_fk(&db.pool).await;
+    db.pool.close().await;
+    // A SQLite worker on Windows can briefly retain its handle after pool shutdown.
+    for _ in 0..50 {
+        match std::fs::remove_file(&path) {
+            Ok(()) => return,
+            Err(e) if cfg!(windows) && e.raw_os_error() == Some(32) => {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await
+            }
+            Err(e) => panic!("fixture cleanup failed: {e}"),
+        }
+    }
+    panic!("SQLite fixture still locked");
+}
+
+#[tokio::test]
+async fn round_b_evidence_failure_rolls_back_then_retry_survives_restart() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let path = std::env::temp_dir().join(format!(
+        "round_b_flags_{}.db",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let url = format!("sqlite://{}", path.display());
+    let db = Database::connect_with_max_connections(&url, 1)
+        .await
+        .unwrap();
+    let user = db
+        .create_user("FlagTest", "flag@test.invalid", "password123", "TH", false)
+        .await
+        .unwrap();
+    let input = replay_score_input(user.id);
+    let flags = [
+        ("timewarp_cadence", "high"),
+        ("duration_shortfall", "high"),
+        ("cursor_teleport", "medium"),
+    ]
+    .map(|(flag_type, severity)| crate::HeuristicFlag {
+        flag_type,
+        severity,
+        details: format!("evidence {flag_type}"),
+    });
+    let attempted = AtomicBool::new(false);
+    sqlx::query("CREATE TRIGGER fail_flag BEFORE INSERT ON score_flags WHEN NEW.flag_type='duration_shortfall' BEGIN SELECT RAISE(ABORT,'test evidence failure'); END").execute(&db.pool).await.unwrap();
+    let err = db
+        .save_score_and_update_stats_with_medals_flags_and_commit_flag(
+            &input, None, &flags, &attempted,
+        )
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("test evidence failure"));
+    assert!(!attempted.load(Ordering::Acquire));
+    for table in ["scores", "score_flags", "user_medals", "user_rank_history"] {
+        let count: i64 =
+            sqlx::query_scalar(&format!("SELECT COUNT(*) FROM {table} WHERE user_id=?"))
+                .bind(user.id)
+                .fetch_one(&db.pool)
+                .await
+                .unwrap();
+        assert_eq!(count, 0, "{table}");
+    }
+    sqlx::query("DROP TRIGGER fail_flag")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "CREATE TRIGGER skip_flag BEFORE INSERT ON score_flags BEGIN SELECT RAISE(IGNORE); END",
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    assert!(db
+        .save_score_and_update_stats_with_medals_flags_and_commit_flag(
+            &input, None, &flags, &attempted
+        )
+        .await
+        .is_err());
+    assert!(!attempted.load(Ordering::Acquire));
+    sqlx::query("DROP TRIGGER skip_flag")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let saved = db
+        .save_score_and_update_stats_with_medals_flags_and_commit_flag(
+            &input, None, &flags, &attempted,
+        )
+        .await
+        .unwrap();
+    assert!(attempted.load(Ordering::Acquire));
+    db.pool.close().await;
+    let db = Database::connect(&url).await.unwrap();
+    let pending = db.list_score_flags(false, 10).await.unwrap();
+    assert_eq!(pending.len(), flags.len());
+    for flag in &flags {
+        assert!(pending.iter().any(|row| row.user_id == user.id
+            && row.score_id == saved.score_id
+            && row.flag_type == flag.flag_type
+            && row.details == flag.details
+            && row.severity == flag.severity
+            && row.status == "pending"));
+    }
+    sqlx::query("UPDATE score_flags SET status='dismissed' WHERE score_id=?")
+        .bind(saved.score_id)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let retry = db
+        .save_score_and_update_stats_with_medals_flags_and_commit_flag(
+            &input, None, &flags, &attempted,
+        )
+        .await
+        .unwrap();
+    assert!(retry.duplicate);
+    assert_eq!(saved.score_id, retry.score_id);
+    assert!(db.list_score_flags(false, 10).await.unwrap().is_empty());
+    assert_eq!(db.list_score_flags(true, 10).await.unwrap().len(), 3);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT playcount FROM user_stats WHERE user_id=? AND mode=0")
+            .bind(user.id)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap(),
+        1
+    );
+    close_evidence_fixture(db, path).await;
+}
+
+#[tokio::test]
+async fn round_a_history_ranks_after_all_players_are_updated() {
+    let db = Database::connect("sqlite::memory:").await.unwrap();
+    let mut ids = vec![];
+    let mut updates = vec![];
+    for n in 0..2 {
+        let user = db
+            .create_user(
+                &format!("RankTest{n}"),
+                &format!("rank{n}@example.com"),
+                "password123",
+                "TH",
+                false,
+            )
+            .await
+            .unwrap();
+        ids.push(user.id);
+        for (mods, tier) in [(0, "simulated_verified"), (128, "cursor_simulated")] {
+            let score=sqlx::query("INSERT INTO scores (user_id,beatmap_md5,mode,score,max_combo,count_300,count_100,count_50,count_miss,mods,grade,accuracy,pp,status,verification_status) VALUES (?1,'rank-test',0,10000,10,10,0,0,0,?2,'X',100,0,2,?3)")
+                .bind(user.id).bind(mods).bind(tier).execute(&db.pool).await.unwrap();
+            updates.push((
+                score.last_insert_rowid(),
+                if n == 0 { 32.596 } else { 35.414 },
+            ));
+        }
+    }
+    sqlx::query("INSERT INTO beatmaps (id,set_id,md5,title,artist,version,creator,mode,status) VALUES (1234,1,'rank-test','QA','QA','QA','QA',0,2)").execute(&db.pool).await.unwrap();
+    for pass in 0..4 {
+        if pass == 2 {
+            sqlx::query("UPDATE user_stats SET pp=0")
+                .execute(&db.pool)
+                .await
+                .unwrap();
+            sqlx::query("UPDATE user_stats_rx SET pp=0")
+                .execute(&db.pool)
+                .await
+                .unwrap();
+            db.rebuild_stats_now().await.unwrap();
+        } else {
+            if pass == 3 {
+                for (_, pp) in &mut updates {
+                    *pp = 42.0;
+                }
+            }
+            assert!(db.apply_pp_recalc("rank-test", &updates).await.unwrap());
+        }
+        for rx in [false, true] {
+            for id in &ids {
+                let points = db.get_rank_history(*id, 0, rx).await.unwrap();
+                assert_eq!(points.len(), 1);
+                let rank = if rx {
+                    db.get_global_rank_rx(*id).await.unwrap()
+                } else {
+                    db.get_global_rank(*id, 0).await.unwrap()
+                };
+                assert_eq!(
+                    points[0].global_rank,
+                    rank.map(i64::from),
+                    "pass {pass}, rx={rx}, player={id}"
+                );
+                assert_eq!(
+                    rank,
+                    Some(if (*id == ids[0]) == (pass == 3) { 1 } else { 2 })
+                );
+            }
+        }
+    }
+}
