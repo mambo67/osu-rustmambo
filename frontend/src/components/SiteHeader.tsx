@@ -11,6 +11,7 @@ export type ViewTab =
   | "beatmaps"
   | "overview"
   | "profile"
+  | "commands"
   | "connect"
   | "clans"
   | "multiplayer";
@@ -125,6 +126,13 @@ export function SiteHeader({
               onClick={() => onNavigate("multiplayer")}
             >
               {t("multiplayer")}
+            </button>
+            <button
+              type="button"
+              className={`btn nav-btn ${activeView === "commands" ? "active" : ""}`}
+              onClick={() => onNavigate("commands")}
+            >
+              Commands
             </button>
             <button
               type="button"

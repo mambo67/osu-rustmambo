@@ -147,9 +147,10 @@ pub async fn sync_beatmaps(
     headers: HeaderMap,
     Query(q): Query<BeatmapSyncQuery>,
 ) -> Response {
-    if let Err(err_res) = require_staff(&state, &headers, false).await {
-        return err_res;
-    }
+    let actor = match require_staff(&state, &headers, false).await {
+        Ok(u) => u,
+        Err(err_res) => return err_res,
+    };
 
     if let Some(md5) = q.md5.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         if !is_valid_md5(md5) {
@@ -157,6 +158,13 @@ pub async fn sync_beatmaps(
         }
         return match crate::beatmap_cache::fetch_and_store_beatmap_by_md5(&state, md5).await {
             Some((bm, _)) => {
+                if let Err(e) = state
+                    .db
+                    .insert_audit_log(actor.id, "sync_beatmaps", "beatmap", md5, "synced=1")
+                    .await
+                {
+                    return internal_error("sync audit failed", e);
+                }
                 Json(serde_json::json!({ "synced": 1, "beatmap": bm })).into_response()
             }
             None => json_error(StatusCode::NOT_FOUND, "beatmap not found on Bancho mirror"),
@@ -176,6 +184,19 @@ pub async fn sync_beatmaps(
         {
             synced += 1;
         }
+    }
+    if let Err(e) = state
+        .db
+        .insert_audit_log(
+            actor.id,
+            "sync_beatmaps",
+            "beatmap",
+            "all",
+            &format!("synced={synced}"),
+        )
+        .await
+    {
+        return internal_error("sync audit failed", e);
     }
 
     Json(serde_json::json!({ "synced": synced })).into_response()

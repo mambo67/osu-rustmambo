@@ -36,8 +36,9 @@ pub fn evaluate_replay_heuristics(
             })
             .collect();
         if dts.len() >= 60 {
-            dts.sort_by(f64::total_cmp);
-            let med = dts[dts.len() / 2];
+            let mid = dts.len() / 2;
+            let (_, med_ref, _) = dts.select_nth_unstable_by(mid, f64::total_cmp);
+            let med = *med_ref;
             if med < 2.0 {
                 flags.push(HeuristicFlag {
                     flag_type: "timewarp_cadence",

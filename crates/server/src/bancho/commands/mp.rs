@@ -106,7 +106,7 @@ pub(super) async fn execute_mp_command(
                 Ok(()) => "Good luck!".to_string(),
                 Err(msg) => msg.to_string(),
             }),
-            Some("cancel") | Some("c") => Some(if state.mp_abort_timer(user_id, is_admin) {
+            Some("cancel") | Some("c") => Some(if state.mp_cancel_start(user_id, is_admin) {
                 "Match timer cancelled.".to_string()
             } else {
                 denied

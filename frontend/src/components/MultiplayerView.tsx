@@ -35,6 +35,7 @@ export function MultiplayerView({
   const [loaded, setLoaded] = useState(false);
   const [history, setHistory] = useState<MatchHistoryEntry[]>([]);
   const [detail, setDetail] = useState<MatchHistoryDetail | null>(null);
+  const [loadingMore, setLoadingMore] = useState(false);
 
   const load = useCallback(async () => {
     const result = await fetchMultiplayerRooms();
@@ -61,6 +62,28 @@ export function MultiplayerView({
     }
     const result = await fetchMatch(matchId);
     if (result.ok) setDetail(result.data);
+  }
+
+  async function loadMoreGames(matchId: number) {
+    if (!detail || detail.id !== matchId || !detail.has_more || detail.next_after_game_id == null || loadingMore) {
+      return;
+    }
+    setLoadingMore(true);
+    const result = await fetchMatch(matchId, undefined, {
+      limit: 50,
+      afterGameId: detail.next_after_game_id,
+    });
+    setLoadingMore(false);
+    if (!result.ok) return;
+    setDetail((prev) => {
+      if (!prev || prev.id !== matchId) return prev;
+      const seen = new Set(prev.games.map((g) => g.id));
+      const appended = result.data.games.filter((g) => !seen.has(g.id));
+      return {
+        ...result.data,
+        games: [...prev.games, ...appended],
+      };
+    });
   }
 
   useEffect(() => {
@@ -200,43 +223,58 @@ export function MultiplayerView({
                 Started {match.started_at}
                 {match.ended_at ? ` • Ended ${match.ended_at}` : " • In progress"}
               </div>
-              {detail?.id === match.id &&
-                detail.games.map((game, index) => (
-                  <div key={game.id} className="mp-history-game">
-                    <div className="muted">
-                      Game {index + 1}: {game.beatmap_name || "Unknown beatmap"} •{" "}
-                      {formatMods(game.mods)}
-                      {game.freemods ? " (Freemods)" : ""}
+              {detail?.id === match.id && (
+                <>
+                  {detail.games.map((game, index) => (
+                    <div key={game.id} className="mp-history-game">
+                      <div className="muted">
+                        Game {index + 1}: {game.beatmap_name || "Unknown beatmap"} •{" "}
+                        {formatMods(game.mods)}
+                        {game.freemods ? " (Freemods)" : ""}
+                      </div>
+                      <ul className="mp-slot-list">
+                        {game.scores.map((score) => (
+                          <li key={score.user_id} className="mp-slot">
+                            <span className="muted">#{score.slot + 1}</span>
+                            {score.country && <CountryChip code={score.country} />}
+                            {score.team === 1 && (
+                              <span className="mp-team mp-team-blue">Blue</span>
+                            )}
+                            {score.team === 2 && (
+                              <span className="mp-team mp-team-red">Red</span>
+                            )}
+                            <button
+                              type="button"
+                              className="link-btn"
+                              onClick={() => onOpenPlayer(score.user_id)}
+                            >
+                              <strong>{score.username}</strong>
+                            </button>
+                            <span className="muted">
+                              {score.score.toLocaleString()} • {score.max_combo}x •{" "}
+                              {score.count_300}/{score.count_100}/{score.count_50}/
+                              {score.count_miss}
+                              {score.passed ? "" : " • Failed"}
+                            </span>
+                          </li>
+                        ))}
+                      </ul>
                     </div>
-                    <ul className="mp-slot-list">
-                      {game.scores.map((score) => (
-                        <li key={score.user_id} className="mp-slot">
-                          <span className="muted">#{score.slot + 1}</span>
-                          {score.country && <CountryChip code={score.country} />}
-                          {score.team === 1 && (
-                            <span className="mp-team mp-team-blue">Blue</span>
-                          )}
-                          {score.team === 2 && (
-                            <span className="mp-team mp-team-red">Red</span>
-                          )}
-                          <button
-                            type="button"
-                            className="link-btn"
-                            onClick={() => onOpenPlayer(score.user_id)}
-                          >
-                            <strong>{score.username}</strong>
-                          </button>
-                          <span className="muted">
-                            {score.score.toLocaleString()} • {score.max_combo}x •{" "}
-                            {score.count_300}/{score.count_100}/{score.count_50}/
-                            {score.count_miss}
-                            {score.passed ? "" : " • Failed"}
-                          </span>
-                        </li>
-                      ))}
-                    </ul>
-                  </div>
-                ))}
+                  ))}
+                  {detail.has_more && detail.next_after_game_id != null && (
+                    <div style={{ marginTop: 8 }}>
+                      <button
+                        type="button"
+                        className="btn-secondary"
+                        disabled={loadingMore}
+                        onClick={() => void loadMoreGames(match.id)}
+                      >
+                        {loadingMore ? "Loading..." : "Load more games"}
+                      </button>
+                    </div>
+                  )}
+                </>
+              )}
             </article>
           ))}
         </div>

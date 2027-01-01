@@ -14,7 +14,7 @@ function parseCountryParam(raw: string | null): string {
   return /^[A-Z]{2}$/.test(country) ? country : "";
 }
 
-export function parseRoute(search: string): InitialRoute {
+export function parseRoute(search: string, pathname = ""): InitialRoute {
   const params = new URLSearchParams(search);
   const rawMode = Number(params.get("mode") ?? "0");
   const mode = Number.isInteger(rawMode) && rawMode >= 0 && rawMode <= 3 ? rawMode : 0;
@@ -31,6 +31,9 @@ export function parseRoute(search: string): InitialRoute {
     }
   }
   const view = params.get("view");
+  if (view === "commands" || (!view && /^\/commands\/?$/.test(pathname))) {
+    return { tab: "commands", playerId: null, mode, rx, country };
+  }
   const tab = view === "connect" || view === "beatmaps" || view === "clans" || view === "multiplayer"
     ? view : "overview";
   return { tab, playerId: null, mode, rx, country };

@@ -5,7 +5,9 @@ import { t } from "../i18n";
 import { ReplayViewerModal } from "./ReplayViewerModal";
 import type {
   AdminBusy,
+  AdminRestrictedFilter,
   AdminStatus,
+  AdminUsersQuery,
   AuditLogEntry,
   AuthUser,
   BeatmapRow,
@@ -30,6 +32,11 @@ interface StaffPanelProps {
   isOwner: boolean;
   currentUserId: number | null;
   adminUsers: AuthUser[];
+  adminUsersQuery?: AdminUsersQuery;
+  adminUsersMeta?: { total: number; page: number; limit: number; totalPages: number };
+  adminUsersLoading?: boolean;
+  onAdminUsersQueryChange?: (patch: Partial<Omit<AdminUsersQuery, "page">>) => void;
+  onAdminUsersPageChange?: (page: number) => void;
   auditLog: AuditLogEntry[];
   onRestrictChange: (userId: number, restricted: boolean) => void;
   beatmaps: BeatmapRow[];
@@ -55,6 +62,11 @@ export function StaffPanel({
   isOwner,
   currentUserId,
   adminUsers,
+  adminUsersQuery,
+  adminUsersMeta,
+  adminUsersLoading = false,
+  onAdminUsersQueryChange,
+  onAdminUsersPageChange,
   auditLog,
   onRestrictChange,
   beatmaps,
@@ -207,6 +219,58 @@ export function StaffPanel({
       )}
 
       <h3 style={{ margin: "12px 0 8px", fontSize: 15 }}>{t("usersAndRoles")}</h3>
+      {onAdminUsersQueryChange && adminUsersQuery && (
+        <div className="staff-users-toolbar">
+          <input
+            type="search"
+            aria-label="Search staff users"
+            placeholder={t("searchUsersPlaceholder")}
+            value={adminUsersQuery.q}
+            onChange={(e) => onAdminUsersQueryChange({ q: e.target.value })}
+          />
+          <select
+            aria-label="Filter users by role"
+            value={adminUsersQuery.role}
+            onChange={(e) =>
+              onAdminUsersQueryChange({ role: e.target.value as RoleName | "all" })
+            }
+          >
+            <option value="all">{t("allRoles")}</option>
+            {ROLES.map((r) => (
+              <option key={r} value={r}>
+                {r.toUpperCase()}
+              </option>
+            ))}
+          </select>
+          <select
+            aria-label="Filter users by restriction"
+            value={adminUsersQuery.restricted}
+            onChange={(e) =>
+              onAdminUsersQueryChange({
+                restricted: e.target.value as AdminRestrictedFilter,
+              })
+            }
+          >
+            <option value="all">{t("allStatuses")}</option>
+            <option value="false">{t("activeOnly")}</option>
+            <option value="true">{t("restrictedOnly")}</option>
+          </select>
+          {(adminUsersQuery.q.trim() !== "" ||
+            adminUsersQuery.role !== "all" ||
+            adminUsersQuery.restricted !== "all") && (
+            <button
+              type="button"
+              className="btn btn-sm"
+              disabled={adminUsersLoading}
+              onClick={() =>
+                onAdminUsersQueryChange({ q: "", role: "all", restricted: "all" })
+              }
+            >
+              {t("reset")}
+            </button>
+          )}
+        </div>
+      )}
       <div className="table-wrap">
         <table>
           <thead>
@@ -218,7 +282,14 @@ export function StaffPanel({
             </tr>
           </thead>
           <tbody>
-            {adminUsers.map((u) => (
+            {adminUsers.length === 0 ? (
+              <tr>
+                <td colSpan={4} className="muted">
+                  {adminUsersLoading ? t("searchingPlayers") : t("noPlayersFound")}
+                </td>
+              </tr>
+            ) : (
+              adminUsers.map((u) => (
               <tr key={u.id}>
                 <td>#{u.id}</td>
                 <td>
@@ -275,10 +346,37 @@ export function StaffPanel({
                   </div>
                 </td>
               </tr>
-            ))}
+              ))
+            )}
           </tbody>
         </table>
       </div>
+      {onAdminUsersPageChange && adminUsersMeta && adminUsersMeta.total > 0 && (
+        <div className="beatmap-pagination staff-users-pagination">
+          <button
+            type="button"
+            className="btn btn-sm"
+            disabled={adminUsersMeta.page <= 1 || adminUsersLoading}
+            onClick={() => onAdminUsersPageChange(adminUsersMeta.page - 1)}
+          >
+            {t("prev")}
+          </button>
+          <span className="muted" role="status">
+            {`${(adminUsersMeta.page - 1) * adminUsersMeta.limit + 1}–${Math.min(
+              adminUsersMeta.page * adminUsersMeta.limit,
+              adminUsersMeta.total,
+            )} of ${adminUsersMeta.total} (Page ${adminUsersMeta.page} / ${adminUsersMeta.totalPages})`}
+          </span>
+          <button
+            type="button"
+            className="btn btn-sm"
+            disabled={adminUsersMeta.page >= adminUsersMeta.totalPages || adminUsersLoading}
+            onClick={() => onAdminUsersPageChange(adminUsersMeta.page + 1)}
+          >
+            {t("next")}
+          </button>
+        </div>
+      )}
 
       <div className="header" style={{ margin: "18px 0 8px" }}>
         <h3 style={{ margin: 0, fontSize: 15 }}>{t("inviteCodes")}</h3>

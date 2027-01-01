@@ -142,52 +142,81 @@ impl Database {
         conn: &mut sqlx::SqliteConnection,
         md5: &str,
     ) -> Result<(), CoreError> {
-        let players: Vec<(i64, i64)> = sqlx::query_as(
-            "SELECT DISTINCT user_id, mode FROM scores
-             WHERE beatmap_md5 = ? AND status IN (1, 2)",
+        #[allow(clippy::type_complexity)]
+        let rows: Vec<(i64, i64, i64, i64, String, f64, i64, i64)> = sqlx::query_as(
+            "SELECT id, user_id, mode, mods, verification_status, pp, score, status
+             FROM scores
+             WHERE beatmap_md5 = ?1 AND status IN (1, 2)",
         )
         .bind(md5)
         .fetch_all(&mut *conn)
         .await?;
-        for (user_id, mode) in players {
-            for rx in [false, true] {
-                if rx && mode != 0 {
-                    continue;
-                }
-                // Candidate predicate = LOCAL_PB / LOCAL_RX_PB without the
-                // status=2 requirement (status 1 = passed non-PB).
-                let candidate = if rx {
-                    "(s.mode = 0 AND (s.mods & 128) != 0 AND (s.mods & 549464064) = 0 \
-                      AND s.verification_status = 'cursor_simulated')"
-                } else {
-                    "((s.mods & 549464192) = 0 AND (s.verification_status = 'simulated_verified' \
-                      ))"
-                };
-                let order = if rx {
-                    "s.pp DESC, s.score DESC, s.id ASC"
-                } else {
-                    "s.score DESC, s.id ASC"
-                };
-                let sql = format!(
-                    "SELECT s.id FROM scores s
-                     WHERE s.user_id = ?1 AND s.beatmap_md5 = ?2 AND s.mode = ?3
-                       AND s.status IN (1, 2) AND {candidate}
-                     ORDER BY {order}"
-                );
-                let ids: Vec<(i64,)> = sqlx::query_as(&sql)
-                    .bind(user_id)
-                    .bind(md5)
-                    .bind(mode)
-                    .fetch_all(&mut *conn)
-                    .await?;
-                for (index, (score_id,)) in ids.iter().enumerate() {
-                    sqlx::query("UPDATE scores SET status = ?2 WHERE id = ?1")
-                        .bind(score_id)
-                        .bind(if index == 0 { 2 } else { 1 })
-                        .execute(&mut *conn)
-                        .await?;
+
+        struct PbCandidate {
+            id: i64,
+            pp: f64,
+            score: i64,
+            status: i64,
+        }
+
+        // Group eligible candidates by (user_id, mode, rx).
+        let mut groups: std::collections::BTreeMap<(i64, i64, bool), Vec<PbCandidate>> =
+            std::collections::BTreeMap::new();
+        for (id, user_id, mode, mods, verification_status, pp, score, status) in rows {
+            if mode == 0
+                && (mods & MOD_RELAX) != 0
+                && (mods & UNRANKED_RX_MODS_MASK) == 0
+                && verification_status == "cursor_simulated"
+            {
+                groups
+                    .entry((user_id, mode, true))
+                    .or_default()
+                    .push(PbCandidate {
+                        id,
+                        pp,
+                        score,
+                        status,
+                    });
+            } else if (mods & UNRANKED_MODS_MASK) == 0
+                && verification_status == "simulated_verified"
+            {
+                groups
+                    .entry((user_id, mode, false))
+                    .or_default()
+                    .push(PbCandidate {
+                        id,
+                        pp,
+                        score,
+                        status,
+                    });
+            }
+        }
+
+        let mut updates: Vec<(i64, i64)> = Vec::new();
+        for ((_, _, rx), mut items) in groups {
+            if rx {
+                items.sort_by(|a, b| {
+                    b.pp.total_cmp(&a.pp)
+                        .then_with(|| b.score.cmp(&a.score))
+                        .then_with(|| a.id.cmp(&b.id))
+                });
+            } else {
+                items.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.id.cmp(&b.id)));
+            }
+            for (index, item) in items.into_iter().enumerate() {
+                let desired_status = if index == 0 { 2 } else { 1 };
+                if item.status != desired_status {
+                    updates.push((item.id, desired_status));
                 }
             }
+        }
+
+        for (score_id, desired_status) in updates {
+            sqlx::query("UPDATE scores SET status = ?2 WHERE id = ?1")
+                .bind(score_id)
+                .bind(desired_status)
+                .execute(&mut *conn)
+                .await?;
         }
         Ok(())
     }
@@ -765,19 +794,20 @@ impl Database {
         match result {
             Ok(mut outcome) => {
                 if !outcome.duplicate {
-                    outcome.new_rank = Self::compute_global_rank_for_ruleset_on_conn(
+                    let computed_rank = Self::compute_global_rank_for_ruleset_on_conn(
                         &mut tx,
                         input.user_id,
                         input.mode,
                         is_std_rx,
                     )
-                    .await?
-                    .unwrap_or(0);
-                    Self::snapshot_rank_history_on_conn(
+                    .await?;
+                    outcome.new_rank = computed_rank.unwrap_or(0);
+                    Self::snapshot_rank_history_with_rank_on_conn(
                         &mut tx,
                         input.user_id,
                         input.mode,
                         is_std_rx,
+                        computed_rank,
                         outcome.new_pp,
                         outcome.new_accuracy,
                     )
@@ -1477,25 +1507,22 @@ impl Database {
         user_id: i64,
         before_score_id: i64,
     ) -> Result<Option<(i64, i64)>, CoreError> {
-        if hash.is_empty() {
+        if hash.trim().is_empty() {
             return Ok(None);
         }
-        Ok(sqlx::query_as(
-            "SELECT id, user_id
-             FROM scores
-             WHERE beatmap_md5 = ?1
-               AND replay_hash = ?2
-               AND user_id != ?3
-               AND id < ?4
-             ORDER BY id ASC
-             LIMIT 1",
+        // Compare users only after choosing the earliest score. Otherwise a
+        // later copy can implicate the first submitter on their next play.
+        let first = sqlx::query_as::<_, (i64, i64)>(
+            "SELECT id, user_id FROM scores
+             WHERE beatmap_md5 = ?1 AND replay_hash = ?2 AND id < ?3
+             ORDER BY id LIMIT 1",
         )
         .bind(md5)
         .bind(hash)
-        .bind(user_id)
         .bind(before_score_id)
-        .fetch_optional(&mut *conn)
-        .await?)
+        .fetch_optional(conn)
+        .await?;
+        Ok(first.filter(|&(_, owner)| owner != user_id))
     }
 
     pub async fn find_prior_replay_hash_owner(

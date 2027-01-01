@@ -5,8 +5,10 @@
 mod history;
 mod referee;
 mod room;
+mod scrim;
 #[cfg(test)]
 mod tests;
+mod timer;
 use bancho_protocol::{MatchData, SLOT_HAS_USER_MASK};
 
 /// Maximum simultaneous multiplayer rooms.
@@ -18,6 +20,8 @@ pub struct ParsedScoreFrame {
     pub count_300: i64,
     pub count_100: i64,
     pub count_50: i64,
+    pub count_geki: i64,
+    pub count_katu: i64,
     pub count_miss: i64,
     pub score: i64,
     pub max_combo: i64,
@@ -33,6 +37,8 @@ pub fn parse_score_frame(raw: &[u8]) -> Option<ParsedScoreFrame> {
         count_300: u16_at(5),
         count_100: u16_at(7),
         count_50: u16_at(9),
+        count_geki: u16_at(11),
+        count_katu: u16_at(13),
         count_miss: u16_at(15),
         score: i64::from(i32::from_le_bytes([raw[17], raw[18], raw[19], raw[20]])),
         max_combo: u16_at(21),
@@ -146,6 +152,7 @@ pub struct MultiplayerMatch {
     /// Frames tagged with the sender so a slot change cannot inherit them.
     pub last_frames: [Option<(i32, ParsedScoreFrame)>; 16],
     pub timer_generation: u64,
+    pub countdown_generation: u64,
     pub round_participants: Vec<RoundParticipant>,
     pub round_id: u64,
     pub persisted_round: u64,
@@ -168,12 +175,20 @@ impl MultiplayerMatch {
             db_match_id: None,
             last_frames: [None; 16],
             timer_generation: 0,
+            countdown_generation: 0,
             round_participants: Vec::new(),
             round_id: 0,
             persisted_round: 0,
             generation: 0,
             referees: std::collections::HashSet::new(),
             scrim: None,
+        }
+    }
+
+    fn change_host(&mut self, host: i32) {
+        if self.data.host_id != host {
+            self.countdown_generation += 1;
+            self.data.host_id = host;
         }
     }
 

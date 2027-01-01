@@ -4,6 +4,8 @@ Back to [README](../README.md).
 
 ## In-Game Commands
 
+Open **Commands** or visit `/commands` for a searchable reference. Search by command, alias or example, then copy the example and edit it before sending it in game. The guide uses the signed-in account's privileges. Bancho checks permissions again when a command runs, including room and clan roles.
+
 Send commands in `#osu` (public channels), `#multiplayer`, `#spectator`, or via PM to **BanchoBot** (Akatsuki `bancho.py` command parity, zero DB migration):
 
 ### User Commands
@@ -63,6 +65,12 @@ Spectator mode uses the standard Bancho packets (`StartSpectating`/`StopSpectati
 
 ### Multiplayer Lobby
 
+A scheduled start (`!mp start 30`) and a reminder (`!mp timer 30`) can run independently. Cancel the start with `!mp start cancel` and the reminder with `!mp aborttimer`. Starting a game immediately or transferring the host cancels a pending start. An aborted round cannot restart from its old countdown.
+
+For `!mp condition acc`, scrims use the room's ruleset and the same hit weights as submitted scores. Failed players and missing judgements contribute zero. If a player disconnects before finishing an active scrim, their partial score does not count. When the last unfinished player leaves, the remaining room gets one round result.
+
+The existing `!mp condition pp` flag does not calculate PP for scrim results. Use score, accuracy, combo or ScoreV2 for now.
+
 Full osu!stable multiplayer (Bancho v19) runs in memory on the server: lobby listing with masked room passwords (`""` = open, `" "` = protected; the real password is only sent to room members), create/join/part, slot move/lock (locking an occupied slot kicks), ready/not-ready/no-map, team switching, host settings/password changes (resetting Ready), freemods with speed mods on the match, host transfer, invites via `osump://` PM links, and the full gameplay lifecycle (start → load complete → all loaded → skip → score frames with the slot byte forced to the sender's real slot → failed → complete → back to lobby). `#multiplayer` chat is isolated per room and supports the full Akatsuki `!mp` referee command set (host, room referee, or active Admin/Owner): `!mp help` (`h`), `!mp settings`, `!mp map <beatmap_id>`, `!mp mods <mods|freemod>`, `!mp freemods <on|off>` (`freemod`, `fm`, `fmods`), `!mp start [seconds|force|cancel]` (`st`, `f`, `c`), `!mp abort` (`a`, sends `MatchAbort`), `!mp timer <seconds>`, `!mp aborttimer`, `!mp host <username>`, `!mp kick <username>`, `!mp hostrotate <on|off>`, `!mp randpw`, `!mp invite <username>` (`inv`), `!mp addref <username>`, `!mp rmref <username>`, `!mp listref`, `!mp lock`, `!mp unlock`, `!mp teams <ffa|tag|teams|tag-teams>`, `!mp condition <score|acc|combo|scorev2|pp>` (`cond`), `!mp scrim <bo#>` (`autoref`), `!mp endscrim` (`end`), `!mp rematch` (`rm`), and Admin/Owner-only `!mp force <username>` (`f`, hidden). Finished games are persisted as **Match History** (`GET /api/matches`, `GET /api/matches/{id}` — scores per game, never room passwords or emails) and shown under the live rooms on the web **Multiplayer** tab.
 
 ## Ranking Policy, Anti-Cheat & osu!standard (RX)
@@ -90,13 +98,23 @@ Full osu!stable multiplayer (Bancho v19) runs in memory on the server: lobby lis
 - `Autopilot` and converted `osu!standard` beatmaps played in another mode are not frame-simulated; `structural_only` plays remain in score history as unranked (excluded from competitive leaderboards and global rank).
 - In `osu!catch`, tiny droplets (`count_50`) and banana showers are not simulated; anti-tamper checks compare caught fruits and droplets (`count_300 + count_100`) and combo.
 - In `osu!taiko`, drumrolls and swells do not contribute to simulated `300`/`100`/`miss` or combo.
-- Behavioral heuristics v1 (`timewarp_cadence`, `duration_shortfall`, `cursor_teleport`, and `replay_stealing` via SHA-256 `replay_hash`) run **flag-only** and feed the Staff Review Queue (`GET /api/admin/flags`) for manual review (download `.osr`, Dismiss, or Restrict User). Scores are never auto-rejected or auto-restricted.
+- Behavioral heuristics v1 (`timewarp_cadence`, `duration_shortfall`, `cursor_teleport`, and `replay_stealing` via SHA-256 `replay_hash`) run **flag-only** and feed the Staff Review Queue (`GET /api/admin/flags`) for manual review (download `.osr`, Dismiss, or Restrict User). Flags never trigger automatic rejection or restriction. The first score ID for the same map and nonempty replay hash identifies the original submitter across Vanilla and RX. Only later submissions by other users receive a replay reuse flag. The score, statistics, medals and pending flags commit together. If evidence storage fails, the request returns HTTP 500 and the transaction rolls back. Retrying a committed submission restores missing evidence without duplicating flags or reopening reviewed cases. Startup recovery applies the same first-submitter rule to missing replay flags. Existing flags remain available for staff review.
 
 #### Detection coverage & staff policy
 
 - Frame simulation blocks clearly invalid or impossible plays (mismatched hit counts, impossible combos, missing inputs, or forged replay metadata).
 - Heuristics v1 are **triage signals, not proof**: subtle human-like aim assist, small timing manipulations within tolerance, or external hardware assists cannot be reliably detected automatically.
 - A flag does not prove cheating, and the absence of flags does not guarantee a score is legitimate. Staff should review the actual replay (starting from `high` severity flags) and use human judgment before restricting an account. Automatic banning is intentionally disabled.
+
+### Owner PP dashboard
+
+Open **PP recalculation** above the Owner Control Panel. Confirm **Recalculate all** to rebuild eligible scores. Downloading missing beatmap files from configured mirrors is opt-in. Cancelling stops before the next beatmap and keeps committed updates. Closing the browser does not stop a dashboard job.
+
+The dashboard, in-game `!recalc all` and synchronous bulk endpoint share one server-wide guard. A second bulk start returns `409`. Only dashboard jobs can be cancelled from the web. Offline maintenance is separate.
+
+Each map is checked against its stored MD5 before recalculation. A mismatch leaves PP unchanged and counts as a failed map. The job status includes mismatch_count and mismatch (up to 50 map IDs). Restore the matching file before retrying. Daily rank history is refreshed after all affected player statistics have been updated.
+
+**Retry failed** and **Retry missing** use the server's pending map lists and recheck ranking eligibility. The page shows up to 50 IDs per list. A retry considers the full list and preserves the other category. A new full run or a server restart resets the lists. Run summaries remain in the audit log. An interrupted process does not resume unfinished work automatically.
 
 ## Web API
 
@@ -122,7 +140,7 @@ All JSON error responses use the shape `{ "error": "..." }`. Public endpoints ne
 | `GET /api/clans/{id}` | Clan detail + members (`clan_role`, `pp`, `online`; never `email`) |
 | `GET /api/multiplayer` | Live multiplayer rooms (`has_password` only — never the room `password` or `email`), slots with status/team/user/mods |
 | `GET /api/matches` | Recent multiplayer match history (public summary; never room passwords or emails) |
-| `GET /api/matches/{id}` | Single multiplayer match detail including per-game scores (never room passwords or emails; `404` if unknown) |
+| `GET /api/matches/{id}` | Single multiplayer match detail including paginated per-game scores (`?limit=50&after_game_id=&offset=0`, `limit` clamped to `1..=100`). Returns existing match fields plus `limit`, `has_more`, and `next_after_game_id` (`game_count` is always the total games in the match; never room passwords or emails; `404` if unknown) |
 | `GET /api/beatmaps` | Cached beatmap list (used by the Staff panel) |
 | `GET /api/beatmaps/search?q=&mode=&status=&min_stars=&max_stars=&sort=&has_scores=&limit=&offset=` | Beatmap browser search over locally cached metadata only (never queries a mirror). `q` matches title/artist/version/creator as a case-insensitive substring (LIKE wildcards are escaped); `mode` is `0..=3`; `status` is `2`=Ranked, `3`=Approved, `4`=Qualified, `5`=Loved, `0`=Pending; `sort` is `default` (scores first, then Ranked → Approved → Qualified → Loved → Pending, then stars), `stars_desc`, `stars_asc`, `bpm_desc`, or `title_asc`; `has_scores=1` (or `true`) keeps only maps with real player scores on this server; `limit` defaults to 24 (clamped to `1..=50`), `offset` defaults to 0. Returns `{ "items": [...], "total": n, "limit": n, "offset": n }`, where each item has the public map fields plus `score_count` (scores stored on this server, excluding BanchoBot) |
 | `GET /api/beatmaps/{md5}?mode=0..3&rx=1&limit=` | Beatmap metadata plus its local leaderboard and `difficulties` (all cached difficulties of the same `set_id`, ordered by mode then stars, for the difficulty switcher; `[]` when `set_id <= 0`). Returns `404` when the map is not cached locally (never synced or unsubmitted); this public endpoint deliberately does not fetch from a mirror on demand |
@@ -158,20 +176,25 @@ Send the web session token as `Authorization: Bearer <token>`.
 | `POST /api/beatmaps/{md5}/rank-request` | User | Request Ranked (`2`) or Loved (`5`) status for a cached beatmap (`note` ≤ 140 chars; rate-limited 5/min/user; `409` if already pending) |
 | `POST /api/beatmaps/sync?md5=` | Admin/Owner | Re-sync one beatmap (with `md5`) or all cached beatmaps from the Bancho mirrors |
 | `POST /api/admin/scores/reverify` | Admin/Owner | Re-simulate legacy passed `structural_only` native Taiko/Catch/Mania scores against locally cached `.osu` and stored `.osr` files, promoting passing scores to `simulated_verified`, recomputing Ranked/Approved PP, refreshing PBs/stats, and recording an audit row. Optional JSON `{mode: 1|2|3, limit: 1..=2000}`; returns `409` while another run is active |
-| `POST /api/admin/recalculate-all-pp` | Owner | Recompute PP across all Ranked/Approved beatmaps with eligible scores using the Akatsuki-parity calculators (Vanilla `rosu-pp` v4 classic stable with `legacy_total_score` + mode conversion, Standard Relax `akatsuki-pp` `osu_2019`, other Relax/Autopilot `akatsuki-pp`). Optional JSON `{fetch_missing: false\|true}`; updates each beatmap atomically without holding DB write locks during CPU calculation, records an audit row, and returns `409` while another bulk run is active. Also available offline via `--recalc-all-pp` |
+| `GET /api/admin/pp-jobs` | Owner | Latest online run, processed and total counts, active beatmap ID, outcome totals and pending retry lists. Returns `job: null` before the first run. |
+| `POST /api/admin/pp-jobs` | Owner | Start a background run with `{}`. Returns `202` with the job ID. Optional `fetch_missing` defaults to false. To retry a subset, send `{"job_id":"…","retry":"failed"}` or use `"missing"`. |
+| `POST /api/admin/pp-jobs/{id}/cancel` | Owner | Stop a dashboard run after the current beatmap. A stale ID, a finished job or a non-dashboard run returns `409`. |
+| `GET /api/admin/pp-jobs/history` | Owner | Last ten bulk run summaries from the database audit log, newest first. |
+| `POST /api/admin/recalculate-all-pp` | Owner | Recompute PP across all Ranked/Approved beatmaps with eligible scores using the Akatsuki-parity calculators (Vanilla `rosu-pp` v4 classic stable with `legacy_total_score` + mode conversion, Standard Relax `akatsuki-pp` `osu_2019`, other Relax/Autopilot `akatsuki-pp`). Optional JSON `{fetch_missing: false\|true}`; fails closed if the start audit log write fails, updates each beatmap atomically without holding DB write locks during CPU calculation, separates `maps_skipped_inflight` from `maps_skipped_status_changed`, records a completion audit row, and returns `409` while another bulk run is active. Also available offline via `--recalc-all-pp` |
 | `GET /api/admin/rank-requests` | Admin/Owner | List beatmap rank requests (`status=pending` or `all`, `limit` 1..=100) |
 | `POST /api/admin/rank-requests/{id}/resolve` | Admin/Owner | Approve (updates map status, records audit log, triggers PP recalc for Ranked/Approved) or reject a rank request |
 | `GET /api/admin/flags` | Admin/Owner | List flag-only anti-cheat heuristic flags (`status=pending` or `all`, `limit` 1..=100) for manual review |
 | `POST /api/admin/flags/{id}/resolve` | Admin/Owner | Dismiss a flag or restrict the flagged player (blocks BanchoBot/self/Owner; audited; kicks active sessions) |
-| `GET /api/admin/users` | Admin/Owner | List accounts for the Staff panel |
+| `GET /api/admin/users` | Admin/Owner | Paginated user listing (`{items, total, page, limit, offset, total_pages}`) for the Staff panel with optional `q` (username or `#id`), `role`, `restricted`, `page`, `limit` (`1..=100`, default `25`), and `offset` filters; omits `email` and `bio` and returns `Cache-Control: private, no-store` |
+| `GET /api/admin/users/{id}` | Admin/Owner | Private detail lookup for a single non-bot account including `email` and `bio` with `Cache-Control: private, no-store` |
 | `PATCH /api/admin/users/{id}/role` | Owner | Change a user's role |
 | `PATCH /api/admin/users/{id}/restrict` | Admin/Owner | Restrict or unrestrict a player (cannot target BanchoBot, yourself, or Owners); kicks active Bancho/multiplayer/spectator sessions |
-| `GET /api/admin/audit` | Admin/Owner | List recent admin audit log entries (role changes, restrict/unrestrict, beatmap status overrides) |
-| `POST /api/admin/users/{id}/reset-token` | Admin/Owner | Issue a single-use 1-hour password reset token for a user (disallows BanchoBot; Admins cannot reset Admins/Owners; audited) |
-| `PUT /api/admin/announcement` | Admin/Owner | Set (`message`) or clear (`null`/empty) the live homepage announcement banner and broadcast via Bancho (audited) |
-| `POST /api/admin/invites` | Admin/Owner | Create an invite code (`max_uses` 1..=100, `expires_in_hours` 1..=720; audited) |
-| `GET /api/admin/invites` | Admin/Owner | List invite codes and their usage/revocation status |
-| `DELETE /api/admin/invites/{code}` | Admin/Owner | Revoke an invite code (audited) |
+| `GET /api/admin/audit` | Admin/Owner | List recent admin audit log entries (`Cache-Control: private, no-store`; invite codes and reset tokens are redacted to deterministic `sha256:<12>` refs) |
+| `POST /api/admin/users/{id}/reset-token` | Admin/Owner | Issue a single-use 1-hour password reset token for a user (disallows BanchoBot; Admins cannot reset Admins/Owners; atomic with redacted audit log; `private, no-store`) |
+| `PUT /api/admin/announcement` | Admin/Owner | Set (`message`) or clear (`null`/empty) the live homepage announcement banner and broadcast via Bancho only after atomic DB + audit commit |
+| `POST /api/admin/invites` | Admin/Owner | Create an invite code (`max_uses` 1..=100, `expires_in_hours` 1..=720; atomic with redacted `sha256:<12>` audit ref; `private, no-store`) |
+| `GET /api/admin/invites` | Admin/Owner | List invite codes and their usage/revocation status (`Cache-Control: private, no-store`) |
+| `DELETE /api/admin/invites/{code}` | Admin/Owner | Revoke an invite code (atomic with redacted `sha256:<12>` audit ref) |
 | `PATCH /api/admin/beatmaps/{md5}/status` | Admin/Owner | Override a cached beatmap's ranked status |
 
 ### PP calculation (Akatsuki parity)

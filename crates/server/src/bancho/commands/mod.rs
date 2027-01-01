@@ -1,12 +1,17 @@
+mod beatmaps;
 mod clan;
 mod mp;
+mod ranking;
+mod scores;
 mod staff;
 mod user;
 
 use super::*;
 
 #[cfg(test)]
-pub(super) use user::{parse_top_mode, parse_with_args, TopModeChoice};
+pub(super) use beatmaps::parse_with_args;
+#[cfg(test)]
+pub(super) use scores::{parse_top_mode, TopModeChoice};
 
 pub(super) struct CommandReply {
     pub text: Option<String>,
@@ -186,7 +191,7 @@ async fn dispatch_command(
         "!np" | "!pp" => {
             let mods_override = args.first().map(|s| parse_mods_str(s));
             Some(CommandReply::public(
-                user::build_np_reply(ctx.state, ctx.token, None, mods_override).await,
+                beatmaps::build_np_reply(ctx.state, ctx.token, None, mods_override).await,
             ))
         }
         "!roll" => Some(CommandReply::public(user::cmd_roll(ctx.username, args))),
@@ -195,20 +200,20 @@ async fn dispatch_command(
         "!reconnect" => user::cmd_reconnect(ctx, args).await,
         "!changename" => Some(CommandReply::hidden(user::cmd_changename(ctx, args).await)),
         "!maplink" | "!bloodcat" | "!beatconnect" | "!chimu" | "!q" => {
-            Some(CommandReply::public(user::cmd_maplink(ctx).await))
+            Some(CommandReply::public(beatmaps::cmd_maplink(ctx).await))
         }
         "!rs" | "!recent" | "!last" | "!r" => {
-            Some(CommandReply::public(user::cmd_recent(ctx, args).await))
+            Some(CommandReply::public(scores::cmd_recent(ctx, args).await))
         }
-        "!top" => Some(CommandReply::public(user::cmd_top(ctx, args).await)),
-        "!stats" => Some(CommandReply::public(user::cmd_stats(ctx, args).await)),
-        "!with" | "!w" => Some(CommandReply::public(user::cmd_with(ctx, args).await)),
-        "!request" | "!req" => Some(CommandReply::public(user::cmd_request(ctx, args).await)),
+        "!top" => Some(CommandReply::public(scores::cmd_top(ctx, args).await)),
+        "!stats" => Some(CommandReply::public(scores::cmd_stats(ctx, args).await)),
+        "!with" | "!w" => Some(CommandReply::public(beatmaps::cmd_with(ctx, args).await)),
+        "!request" | "!req" => Some(CommandReply::public(beatmaps::cmd_request(ctx, args).await)),
         "!server" => Some(CommandReply::public(user::cmd_server(ctx).await)),
-        "!requests" | "!reqs" => Some(CommandReply::hidden(staff::cmd_requests(ctx, args).await)),
-        "!map" => Some(CommandReply::public(staff::cmd_map(ctx, args).await)),
-        "!sync" => Some(CommandReply::public(staff::cmd_sync(ctx).await)),
-        "!rank" => Some(CommandReply::public(staff::cmd_rank(ctx, args).await)),
+        "!requests" | "!reqs" => Some(CommandReply::hidden(ranking::cmd_requests(ctx, args).await)),
+        "!map" => Some(CommandReply::public(ranking::cmd_map(ctx, args).await)),
+        "!sync" => Some(CommandReply::public(ranking::cmd_sync(ctx).await)),
+        "!rank" => Some(CommandReply::public(ranking::cmd_rank(ctx, args).await)),
         "!user" | "!u" => Some(CommandReply::hidden(staff::cmd_user(ctx, args).await)),
         "!restrict" => Some(CommandReply::hidden(staff::cmd_restrict(ctx, args).await)),
         "!unrestrict" => Some(CommandReply::hidden(staff::cmd_unrestrict(ctx, args).await)),
@@ -219,7 +224,7 @@ async fn dispatch_command(
         "!announce" => Some(CommandReply::hidden(
             staff::cmd_announce(ctx, raw_content).await,
         )),
-        "!recalc" => Some(CommandReply::hidden(staff::cmd_recalc(ctx, args).await)),
+        "!recalc" => Some(CommandReply::hidden(ranking::cmd_recalc(ctx, args).await)),
         "!addpriv" => Some(CommandReply::hidden(staff::cmd_addpriv(ctx, args).await)),
         "!rmpriv" => Some(CommandReply::hidden(staff::cmd_rmpriv(ctx, args).await)),
         "!setrole" => Some(CommandReply::hidden(staff::cmd_setrole(ctx, args).await)),
@@ -310,7 +315,7 @@ pub(super) async fn handle_bot_pm(
 ) {
     let trimmed = content.trim();
     let reply = if let Some((beatmap_id, mods_from_msg)) = parse_np_message(trimmed) {
-        Some(user::build_np_reply(state, token, Some(beatmap_id), mods_from_msg).await)
+        Some(beatmaps::build_np_reply(state, token, Some(beatmap_id), mods_from_msg).await)
     } else if is_mp_command_prefix(trimmed) {
         let live_user = live_bancho_user(state, token, user_id).await;
         if state.mp_members(user_id).is_some() {
