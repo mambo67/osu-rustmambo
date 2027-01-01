@@ -1,11 +1,23 @@
 # Changelog
 
-## 0.4.20 (unreleased)
+## 0.4.20
+
+### Features, hardening, audit integrity & performance
 
 - Added a searchable command guide and an owner PP job dashboard with cancellation, retry, history and MD5 mismatch reporting.
 - Shared accuracy weights between score submission and multiplayer. Separated start countdowns from reminders and fixed interrupted scrim rounds.
 - Kept the 0.4.19 transactional flag queue, retry reconciliation and metrics. Both submission and recovery now identify the first submitter before comparing users. A skipped flag insert without matching evidence rolls back the submission.
-- No schema change. When rolling back to 0.4.19, review new replay alerts for a first submitter who played again after a copy. The older recovery logic can flag that later play. Existing staff decisions are preserved.
+- **Round C (admin audit, staff pagination & CI security):** Redacted `sha256:<12>` references for invites and reset tokens; added atomic `BEGIN IMMEDIATE` `*_with_audit` helpers, fail-closed `start_pp_job` and `sync_beatmaps` audits, `MapRecalcOutcome::AlreadyInflight`, and `Cache-Control: private, no-store` on sensitive admin endpoints; added snapshot-consistent paginated `GET /api/admin/users` (minimal payload without `email`/`bio`), `GET /api/admin/users/{id}`, and responsive Staff Panel pagination/filtering UI; added `npm audit` gates to CI.
+- **Round D (performance & database):** Removed repeated per-row scalar subqueries from rank calculation and added `s.pp >= ?3` index-range seek (`idx_user_stats_mode_pp` / `idx_user_stats_rx_pp`), added single-pass `get_global_and_country_ranks`, reused `computed_rank` in rank-history snapshots, skipped idle zero-score rows in `rebuild_stats`, and rewrote `reselect_personal_bests_on_conn` to 1 SELECT + diff-only UPDATE; added per-instance `CheckedBeatmap` difficulty attribute caches (**21.3×** faster on 200-score benchmark with exact bit-for-bit PP SHA-256 parity); switched replay heuristics median calculation to `select_nth_unstable_by` and moved replay SHA-256 + heuristics into zero-clone `spawn_blocking`; added single-snapshot keyset-paginated `GET /api/matches/{id}` (`limit=50` default, `O(G+S)` grouping, **24.4×** faster and **-95.0%** smaller payload on 1,000-game match) with a `"Load more games"` deduplicating UI button.
+- **Round E (read-only audit) & CI hygiene:** Completed FP/FN audit of `evaluate_replay_heuristics` (documented `cursor_teleport` `dt == 0` FN gap, TD/HT considerations, and `timewarp_cadence` Mania/Taiko DT sensitivity for a post-`0.4.20` tuning PR) and added a read-only SQL diagnostic for the `v0.4.19` `A → B → A` rollback flag edge case in `docs/operations.md`. Bumped the CI `recovery` job timeout from `5` to `15` minutes.
+
+### Upgrade notes
+
+No schema migration is required (`0001`–`0010` unchanged), no external dependencies were upgraded, and `frontend/src/api.ts` runtime exports are unchanged. `0.4.20` remains rollback-compatible with `v0.4.19`. When rolling back to `0.4.19`, review new replay alerts for a first submitter who played again after a copy using the read-only SQL query in `docs/operations.md` (existing staff decisions are preserved and must not be auto-deleted).
+
+### Verification
+
+Passed `scripts/check-version-consistency.sh v0.4.20`, `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked --offline -j1 -- -D warnings`, `293` Rust workspace unit & E2E tests (`0` failed, `0` ignored), `106` frontend tests + production build, and `8/8` runtime/QA/rollback checks (`ci-integration.sh` `2/2`, `test-pp-recalc.py` `7/7`, `test-seed-beatmaps.py` `9/9`, `test-replay-availability.py` `6/6`, `b-evidence.py` `2/2`, `swap.py` `204` scores/`changed=0`, `live.py` `18/18`, and `v0.4.19 ↔ v0.4.20` rollback drill).
 
 ## 0.4.19
 
