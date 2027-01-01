@@ -47,6 +47,7 @@ HISTORICAL = frozenset({
 # Both historical v0.4.5-compat builds and v0.4.10 are explicitly revoked.
 # Test-only pins for the privacy backport do not grant operational approval.
 TARGETS = {
+    "a4f33ccdc61e53cc8c35c28fa4a3554f8b9290b86ac223579e2eeb48f16da009": Target("v0.4.20", True, True, restricted_staff=True, replay_privacy=True),
     "74cc4cf14867b675ff805d16470becbeda969ba4c997bd2b0b0e8cd64b51f86c": Target("v0.4.19", True, True, restricted_staff=True, replay_privacy=True),
     "74e7108d41e87d358f9dd5cb94d14e0a9bedfd354272f35b8b87f39c9a610fe1": Target("v0.4.18", True, True, restricted_staff=True, replay_privacy=True),
     "d127d1cdf9b13e40b5c90f18ec0d8a78f96f761fd7021b8c08928030eca026e9": Target("v0.4.17", True, True, restricted_staff=True, replay_privacy=True),
