@@ -1,0 +1,26 @@
+.command-guide h2 { margin: 0; }
+.command-guide input { width: 100%; padding: 12px 14px; }
+.command-tabs, .command-line, .command-example {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.command-tabs { margin-top: 12px; }
+.command-tabs [aria-pressed="true"] { background: var(--accent); color: var(--bg); }
+.command-list { list-style: none; padding: 0; margin: 0; }
+.command-row { border-top: 1px solid var(--border); padding: 18px 0; }
+.command-row:last-child { padding-bottom: 0; }
+.command-line, .command-example { justify-content: space-between; }
+.command-line code { font-weight: 700; font-size: 15px; color: var(--gold); }
+.command-line span { margin-left: auto; font-size: 12px; color: var(--accent-rx); }
+.command-row p { margin: 8px 0; }
+.command-example {
+  margin-top: 10px;
+  padding: 6px 6px 6px 12px;
+  background: var(--bg-elevated);
+  border-radius: 10px;
+}
+.command-row code { overflow-wrap: anywhere; white-space: normal; background: none; padding: 0; user-select: all; }
+.command-example code { flex: 1; min-width: 100px; }
+.command-row [role="status"]:not(:empty) { margin-top: 6px; font-size: 13px; color: var(--accent); }

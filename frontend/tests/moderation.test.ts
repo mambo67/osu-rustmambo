@@ -89,6 +89,75 @@ test("multiplayer view shows match history and expands games", async (t) => {
   assert.doesNotMatch(text, /example\.com/);
 });
 
+test("multiplayer view loads more paginated match games without duplicates", async (t) => {
+  const seenUrls: string[] = [];
+  const { doc } = app(t, "view=multiplayer", (url) => {
+    seenUrls.push(url);
+    if (url === "/api/multiplayer") return [];
+    if (url.startsWith("/api/matches?")) {
+      return [
+        {
+          id: 9, name: "Long Room", mode: 0, team_type: 0, win_condition: 0,
+          game_count: 2, started_at: "2026-12-31 10:00:00", ended_at: "2026-12-31 11:00:00",
+        },
+      ];
+    }
+    if (url === "/api/matches/9") {
+      return {
+        id: 9, name: "Long Room", mode: 0, team_type: 0, win_condition: 0,
+        game_count: 2, started_at: "2026-12-31 10:00:00", ended_at: "2026-12-31 11:00:00",
+        limit: 50, has_more: true, next_after_game_id: 101,
+        games: [
+          {
+            id: 101, beatmap_id: 1, beatmap_md5: "a".repeat(32),
+            beatmap_name: "Artist - First [Hard]", mode: 0, mods: 0,
+            freemods: false, played_at: "2026-12-31 10:05:00", scores: [],
+          },
+        ],
+      };
+    }
+    if (url === "/api/matches/9?limit=50&after_game_id=101") {
+      return {
+        id: 9, name: "Long Room", mode: 0, team_type: 0, win_condition: 0,
+        game_count: 2, started_at: "2026-12-31 10:00:00", ended_at: "2026-12-31 11:00:00",
+        limit: 50, has_more: false, next_after_game_id: null,
+        games: [
+          {
+            id: 101, beatmap_id: 1, beatmap_md5: "a".repeat(32),
+            beatmap_name: "Artist - First [Hard]", mode: 0, mods: 0,
+            freemods: false, played_at: "2026-12-31 10:05:00", scores: [],
+          },
+          {
+            id: 102, beatmap_id: 2, beatmap_md5: "b".repeat(32),
+            beatmap_name: "Artist - Second [Insane]", mode: 0, mods: 8,
+            freemods: false, played_at: "2026-12-31 10:10:00", scores: [],
+          },
+        ],
+      };
+    }
+    if (url === "/api/auth/me") {
+      return { user: { id: 2, username: "ThaiOne", country: "TH", bio: "", privileges: 1, role: "player" } };
+    }
+    return undefined;
+  });
+  await until(() => (doc.body.textContent ?? "").includes("Long Room"));
+  const roomBtn = [...doc.querySelectorAll("button")].find((b) =>
+    (b.textContent ?? "").includes("Long Room"),
+  );
+  assert.ok(roomBtn);
+  roomBtn.click();
+  await until(() => (doc.body.textContent ?? "").includes("Load more games"));
+  const loadMoreBtn = [...doc.querySelectorAll("button")].find((b) =>
+    (b.textContent ?? "").includes("Load more games"),
+  );
+  assert.ok(loadMoreBtn);
+  loadMoreBtn.click();
+  await until(() => (doc.body.textContent ?? "").includes("Artist - Second [Insane]"));
+  assert.ok(seenUrls.includes("/api/matches/9?limit=50&after_game_id=101"));
+  assert.equal(doc.querySelectorAll(".mp-history-game").length, 2, "duplicate game id must be filtered");
+  assert.ok(!(doc.body.textContent ?? "").includes("Load more games"));
+});
+
 test("admin panel shows restrict controls, badge and audit log", async (t) => {
   const { doc } = app(t, "", (url) => {
     if (url === "/api/auth/me") {

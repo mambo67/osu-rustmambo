@@ -377,9 +377,12 @@ pub async fn submit_score(
 
     // Duplicate detection is atomic inside save_score_and_update_stats.
 
-    let accuracy = compute_accuracy(
+    let accuracy = osu_aio_core::accuracy::hit_ratio(
         mode, count_300, count_100, count_50, count_miss, count_katu, count_geki,
-    );
+    )
+    .map_or(100.0, |(earned, possible)| {
+        earned as f64 / possible as f64 * 100.0
+    });
 
     let cached_map = beatmap_cache::ensure_beatmap(&state, &beatmap_md5).await;
     let (
@@ -683,16 +686,28 @@ pub async fn submit_score(
         0.0
     };
 
-    let replay_hash = verified_replay
-        .as_ref()
-        .map(|v| osu_aio_core::auth::sha256_hex(&v.raw_lzma_bytes));
-    let heuristic_flags = verified_replay
-        .as_ref()
-        .map(|v| {
-            evaluate_replay_heuristics(v, mods as u32, mode as u8, passed, object_time_span_ms)
-        })
-        .unwrap_or_default();
-    let verified_replay_bytes = verified_replay.map(|v| v.raw_lzma_bytes);
+    let (verified_replay_bytes, replay_hash, heuristic_flags) = match verified_replay {
+        Some(v) => {
+            let mods_u32 = mods as u32;
+            let mode_u8 = mode as u8;
+            let span = object_time_span_ms;
+            let _cpu = state.acquire_cpu_permit().await;
+            match tokio::task::spawn_blocking(move || {
+                let hash = osu_aio_core::auth::sha256_hex(&v.raw_lzma_bytes);
+                let flags = evaluate_replay_heuristics(&v, mods_u32, mode_u8, passed, span);
+                (v.raw_lzma_bytes, hash, flags)
+            })
+            .await
+            {
+                Ok((raw, hash, flags)) => (Some(raw), Some(hash), flags),
+                Err(e) => {
+                    warn!(username = %user.username, "replay hash/heuristics task failed: {e}");
+                    return (StatusCode::INTERNAL_SERVER_ERROR, "error: no").into_response();
+                }
+            }
+        }
+        None => (None, None, Vec::new()),
+    };
 
     let ranking_eligible = passed
         && matches!(beatmap_status, 2 | 3)
@@ -1087,52 +1102,6 @@ fn build_score_key(osuver: &str) -> [u8; 32] {
     let len = bytes.len().min(32);
     key[..len].copy_from_slice(&bytes[..len]);
     key
-}
-
-fn compute_accuracy(
-    mode: i64,
-    c300: i64,
-    c100: i64,
-    c50: i64,
-    cmiss: i64,
-    ckatu: i64,
-    cgeki: i64,
-) -> f64 {
-    match mode {
-        1 => {
-            let total = (c300 + c100 + cmiss) as f64;
-            if total == 0.0 {
-                100.0
-            } else {
-                ((c300 as f64 + 0.5 * c100 as f64) / total) * 100.0
-            }
-        }
-        2 => {
-            let total = (c300 + c100 + c50 + ckatu + cmiss) as f64;
-            if total == 0.0 {
-                100.0
-            } else {
-                ((c300 + c100 + c50) as f64 / total) * 100.0
-            }
-        }
-        3 => {
-            let total = (cgeki + c300 + ckatu + c100 + c50 + cmiss) as f64 * 300.0;
-            if total == 0.0 {
-                100.0
-            } else {
-                ((300 * (cgeki + c300) + 200 * ckatu + 100 * c100 + 50 * c50) as f64 / total)
-                    * 100.0
-            }
-        }
-        _ => {
-            let total = (c300 + c100 + c50 + cmiss) as f64 * 300.0;
-            if total == 0.0 {
-                100.0
-            } else {
-                ((300 * c300 + 100 * c100 + 50 * c50) as f64 / total) * 100.0
-            }
-        }
-    }
 }
 
 pub(super) const MOD_EZ: u32 = 1 << 1;

@@ -1,4 +1,5 @@
 mod admin;
+pub(crate) use admin::pp_jobs::Tracker as PpTracker;
 mod auth;
 mod beatmaps;
 mod community;
@@ -108,6 +109,20 @@ fn serialize_private_user(user: &UserRecord) -> serde_json::Value {
         "role": role_from_privileges(user.privileges),
         "country": user.country,
         "bio": user.bio,
+        "restricted": user.restricted != 0,
+        "created_at": user.created_at,
+    })
+}
+
+/// Minimal staff-list user projection (omits `email` and `bio`).
+fn serialize_admin_user_summary(user: &UserRecord) -> serde_json::Value {
+    serde_json::json!({
+        "id": user.id,
+        "username": user.username,
+        "safe_name": user.safe_name,
+        "privileges": user.privileges,
+        "role": role_from_privileges(user.privileges),
+        "country": user.country,
         "restricted": user.restricted != 0,
         "created_at": user.created_at,
     })

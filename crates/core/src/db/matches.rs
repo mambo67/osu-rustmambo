@@ -130,6 +130,7 @@ impl Database {
         match_id: i64,
     ) -> Result<Option<(MatchHistoryEntry, Vec<MatchGameEntry>, Vec<MatchScoreEntry>)>, CoreError>
     {
+        let mut tx = self.pool.begin().await?;
         let entry = sqlx::query_as::<_, MatchHistoryEntry>(
             "SELECT m.id, m.room_id, m.name, m.mode, m.team_type, m.win_condition,
                     (SELECT COUNT(*) FROM multiplayer_match_games g WHERE g.match_id = m.id)
@@ -138,16 +139,17 @@ impl Database {
              FROM multiplayer_matches m WHERE m.id = ?1",
         )
         .bind(match_id)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *tx)
         .await?;
         let Some(entry) = entry else {
+            tx.commit().await?;
             return Ok(None);
         };
         let games = sqlx::query_as::<_, MatchGameEntry>(
             "SELECT * FROM multiplayer_match_games WHERE match_id = ?1 ORDER BY id ASC",
         )
         .bind(match_id)
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *tx)
         .await?;
         let scores = sqlx::query_as::<_, MatchScoreEntry>(
             "SELECT ms.id, ms.game_id, ms.user_id, u.username, u.country, ms.slot,
@@ -160,9 +162,101 @@ impl Database {
              ORDER BY ms.game_id ASC, ms.score DESC, ms.slot ASC",
         )
         .bind(match_id)
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *tx)
         .await?;
+        tx.commit().await?;
         Ok(Some((entry, games, scores)))
+    }
+
+    /// Reads one paginated slice of match games and their scores from a single SQLite read snapshot.
+    /// Returns `(entry, games, scores, has_more)`.
+    #[allow(clippy::type_complexity)]
+    pub async fn get_match_history_paginated(
+        &self,
+        match_id: i64,
+        limit: i64,
+        after_game_id: Option<i64>,
+        offset: i64,
+    ) -> Result<
+        Option<(
+            MatchHistoryEntry,
+            Vec<MatchGameEntry>,
+            Vec<MatchScoreEntry>,
+            bool,
+        )>,
+        CoreError,
+    > {
+        let limit = limit.clamp(1, 100);
+        let fetch_limit = limit + 1;
+        let offset = offset.max(0);
+        let mut tx = self.pool.begin().await?;
+        let entry = sqlx::query_as::<_, MatchHistoryEntry>(
+            "SELECT m.id, m.room_id, m.name, m.mode, m.team_type, m.win_condition,
+                    (SELECT COUNT(*) FROM multiplayer_match_games g WHERE g.match_id = m.id)
+                        AS game_count,
+                    m.started_at, m.ended_at
+             FROM multiplayer_matches m WHERE m.id = ?1",
+        )
+        .bind(match_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(entry) = entry else {
+            tx.commit().await?;
+            return Ok(None);
+        };
+        let mut games = match after_game_id {
+            Some(after) => {
+                sqlx::query_as::<_, MatchGameEntry>(
+                    "SELECT * FROM multiplayer_match_games
+                     WHERE match_id = ?1 AND id > ?2
+                     ORDER BY id ASC
+                     LIMIT ?3",
+                )
+                .bind(match_id)
+                .bind(after)
+                .bind(fetch_limit)
+                .fetch_all(&mut *tx)
+                .await?
+            }
+            None => {
+                sqlx::query_as::<_, MatchGameEntry>(
+                    "SELECT * FROM multiplayer_match_games
+                     WHERE match_id = ?1
+                     ORDER BY id ASC
+                     LIMIT ?2 OFFSET ?3",
+                )
+                .bind(match_id)
+                .bind(fetch_limit)
+                .bind(offset)
+                .fetch_all(&mut *tx)
+                .await?
+            }
+        };
+        let has_more = games.len() > limit as usize;
+        if has_more {
+            games.truncate(limit as usize);
+        }
+        let scores = if let (Some(first), Some(last)) = (games.first(), games.last()) {
+            sqlx::query_as::<_, MatchScoreEntry>(
+                "SELECT ms.id, ms.game_id, ms.user_id, u.username, u.country, ms.slot,
+                        ms.team, ms.mods, ms.score, ms.max_combo, ms.count_300,
+                        ms.count_100, ms.count_50, ms.count_miss, ms.passed
+                 FROM multiplayer_match_scores ms
+                 JOIN multiplayer_match_games g ON g.id = ms.game_id
+                 JOIN users u ON u.id = ms.user_id
+                 WHERE g.match_id = ?1 AND g.id >= ?2 AND g.id <= ?3
+                 ORDER BY ms.game_id ASC, ms.score DESC, ms.slot ASC",
+            )
+            .bind(match_id)
+            .bind(first.id)
+            .bind(last.id)
+            .fetch_all(&mut *tx)
+            .await?
+        } else {
+            Vec::new()
+        };
+        tx.commit().await?;
+        Ok(Some((entry, games, scores, has_more)))
     }
 
     pub async fn list_user_match_scores(

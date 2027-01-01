@@ -230,6 +230,7 @@ impl AppState {
         let mut all_loaded_now = false;
         let mut all_skipped_now = false;
         let mut leave_history = None;
+        let mut scrim_announcement = None;
         let snapshot = {
             let Some(mut room) = self.matches.get_mut(&match_id) else {
                 return;
@@ -262,10 +263,20 @@ impl AppState {
                 None
             } else {
                 if was_host {
-                    room.data.host_id = members[0];
+                    room.change_host(members[0]);
                     new_host = Some(members[0]);
                 }
                 if room.data.in_progress {
+                    // A disconnect before completion cannot win on a partial score.
+                    if was_playing && room.scrim.as_ref().is_some_and(|s| s.active) {
+                        if let Some(player) = room
+                            .round_participants
+                            .iter_mut()
+                            .find(|p| p.user_id == user_id)
+                        {
+                            player.failed = true;
+                        }
+                    }
                     let remaining_playing = Self::mp_playing_slots(&room);
                     if remaining_playing.is_empty()
                         || remaining_playing
@@ -283,6 +294,7 @@ impl AppState {
                         room.failed = [false; 16];
                         match_finished = true;
                         leave_history = Some(Self::history_snapshot(&room));
+                        scrim_announcement = self.record_scrim_round(&mut room);
                         rotated_host = Self::rotate_host(&mut room);
                     } else if was_playing {
                         if !was_loaded && remaining_playing.iter().all(|&s| room.loaded[s]) {
@@ -332,6 +344,9 @@ impl AppState {
                 let bytes = w.finish();
                 for member in members {
                     self.enqueue_for_user(member, &bytes);
+                }
+                if let Some(message) = scrim_announcement {
+                    self.mp_announce(match_id, &message);
                 }
             } else if all_loaded_now || all_skipped_now {
                 let mut w = PacketWriter::new();
@@ -548,7 +563,7 @@ impl AppState {
             if room.data.slots_status[target_slot] & SLOT_HAS_USER_MASK == 0 || occupant <= 0 {
                 return;
             }
-            room.data.host_id = occupant;
+            room.change_host(occupant);
             new_host = Some(occupant);
             room.data.clone()
         };
@@ -585,14 +600,21 @@ impl AppState {
     }
 
     pub fn mp_start(&self, user_id: i32) {
+        if let Some(match_id) = self.mp_room_of(user_id) {
+            self.start_round(match_id, user_id, None);
+        }
+    }
+
+    pub(super) fn start_round(&self, match_id: i32, user_id: i32, countdown: Option<(u64, u64)>) {
         let snapshot = {
-            let Some(match_id) = self.mp_room_of(user_id) else {
-                return;
-            };
             let Some(mut room) = self.matches.get_mut(&match_id) else {
                 return;
             };
             if room.data.host_id != user_id || room.data.in_progress {
+                return;
+            }
+            // Check and consume the countdown while holding the same room lock.
+            if countdown.is_some_and(|key| key != (room.generation, room.countdown_generation)) {
                 return;
             }
             let any_ready = (0..16).any(|slot| {
@@ -609,6 +631,7 @@ impl AppState {
             room.failed = [false; 16];
             room.last_frames = [None; 16];
             room.round_id += 1;
+            room.countdown_generation += 1;
             room.round_participants.clear();
             for slot in 0..16 {
                 let status = room.data.slots_status[slot];
@@ -637,6 +660,14 @@ impl AppState {
         };
         let members = members_of(&snapshot);
         let mut w = PacketWriter::new();
+        if countdown.is_some() {
+            w.write_send_message(
+                &self.config.bot_name,
+                "Timer finished. Starting match!",
+                "#multiplayer",
+                self.config.bot_id,
+            );
+        }
         w.write_match_start(&snapshot);
         let bytes = w.finish();
         for member in members {

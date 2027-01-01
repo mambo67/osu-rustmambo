@@ -4,7 +4,7 @@ import { parseRoute } from "../routing/parseRoute";
 import { buildUrl } from "../routing/buildUrl";
 
 function readInitialRoute() {
-  return parseRoute(typeof window === "undefined" ? "" : window.location.search);
+  return typeof window === "undefined" ? parseRoute("") : parseRoute(window.location.search, window.location.pathname);
 }
 
 export function useRouting() {

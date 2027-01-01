@@ -1,5 +1,6 @@
 //! Core domain models, configuration, authentication, SQLite storage, and PP calculation.
 
+pub mod accuracy;
 pub mod auth;
 pub mod config;
 pub mod db;

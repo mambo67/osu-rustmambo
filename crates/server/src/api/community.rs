@@ -276,34 +276,58 @@ pub async fn list_matches(
     }
 }
 
-/// `GET /api/matches/{id}` — match + games + per-game scores.
-pub async fn get_match(State(state): State<AppState>, Path(id): Path<i64>) -> Response {
-    match state.db.get_match_history(id).await {
-        Ok(Some((entry, games, scores))) => {
+#[derive(Debug, Deserialize)]
+pub struct MatchDetailQuery {
+    pub limit: Option<i64>,
+    pub after_game_id: Option<i64>,
+    pub offset: Option<i64>,
+}
+
+/// `GET /api/matches/{id}?limit=50&after_game_id=&offset=0` — match + paginated games + per-game scores.
+pub async fn get_match(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    Query(q): Query<MatchDetailQuery>,
+) -> Response {
+    let limit = q.limit.unwrap_or(50).clamp(1, 100);
+    let offset = q.offset.unwrap_or(0).max(0);
+    match state
+        .db
+        .get_match_history_paginated(id, limit, q.after_game_id, offset)
+        .await
+    {
+        Ok(Some((entry, games, scores, has_more))) => {
+            let mut scores_by_game: std::collections::HashMap<i64, Vec<serde_json::Value>> =
+                std::collections::HashMap::with_capacity(games.len());
+            for s in scores {
+                scores_by_game
+                    .entry(s.game_id)
+                    .or_default()
+                    .push(serde_json::json!({
+                        "user_id": s.user_id,
+                        "username": s.username,
+                        "country": s.country,
+                        "slot": s.slot,
+                        "team": s.team,
+                        "mods": s.mods,
+                        "score": s.score,
+                        "max_combo": s.max_combo,
+                        "count_300": s.count_300,
+                        "count_100": s.count_100,
+                        "count_50": s.count_50,
+                        "count_miss": s.count_miss,
+                        "passed": s.passed != 0,
+                    }));
+            }
+            let next_after_game_id = if has_more {
+                games.last().map(|g| g.id)
+            } else {
+                None
+            };
             let games_json: Vec<serde_json::Value> = games
                 .iter()
                 .map(|game| {
-                    let game_scores: Vec<serde_json::Value> = scores
-                        .iter()
-                        .filter(|s| s.game_id == game.id)
-                        .map(|s| {
-                            serde_json::json!({
-                                "user_id": s.user_id,
-                                "username": s.username,
-                                "country": s.country,
-                                "slot": s.slot,
-                                "team": s.team,
-                                "mods": s.mods,
-                                "score": s.score,
-                                "max_combo": s.max_combo,
-                                "count_300": s.count_300,
-                                "count_100": s.count_100,
-                                "count_50": s.count_50,
-                                "count_miss": s.count_miss,
-                                "passed": s.passed != 0,
-                            })
-                        })
-                        .collect();
+                    let game_scores = scores_by_game.remove(&game.id).unwrap_or_default();
                     serde_json::json!({
                         "id": game.id,
                         "beatmap_id": game.beatmap_id,
@@ -326,6 +350,9 @@ pub async fn get_match(State(state): State<AppState>, Path(id): Path<i64>) -> Re
                 "game_count": entry.game_count,
                 "started_at": entry.started_at,
                 "ended_at": entry.ended_at,
+                "limit": limit,
+                "has_more": has_more,
+                "next_after_game_id": next_after_game_id,
                 "games": games_json,
             }))
             .into_response()

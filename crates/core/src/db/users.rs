@@ -360,6 +360,107 @@ impl Database {
         Ok(rows)
     }
 
+    /// Server-side paginated and filtered staff user listing inside a single read snapshot.
+    /// Role predicates match `crate::models::role_from_privileges` bit precedence.
+    pub async fn list_users_paginated(
+        &self,
+        query: Option<&str>,
+        role: Option<&str>,
+        restricted: Option<bool>,
+        limit: i64,
+        offset: i64,
+    ) -> Result<(Vec<UserRecord>, i64), CoreError> {
+        use sqlx::QueryBuilder;
+
+        let limit = limit.clamp(1, 100);
+        let offset = offset.max(0);
+        let role_clause = match role {
+            Some("owner") => Some("(privileges & 64) != 0"),
+            Some("admin") => Some("(privileges & 64) = 0 AND (privileges & 48) != 0"),
+            Some("mod") => Some("(privileges & 112) = 0 AND (privileges & 8) != 0"),
+            Some("bat") => Some("(privileges & 120) = 0 AND (privileges & 2) != 0"),
+            Some("supporter") => Some("(privileges & 122) = 0 AND (privileges & 4) != 0"),
+            Some("player") => Some("(privileges & 126) = 0"),
+            Some(_) => return Err(CoreError::Validation("invalid role filter".to_string())),
+            None => None,
+        };
+
+        let trimmed_q = query.map(str::trim).filter(|s| !s.is_empty());
+        let like_pattern = trimmed_q.map(|q| {
+            let escaped = q
+                .replace('\\', r"\\")
+                .replace('%', r"\%")
+                .replace('_', r"\_");
+            format!("%{escaped}%")
+        });
+        let id_query = trimmed_q
+            .and_then(|q| q.strip_prefix('#').unwrap_or(q).parse::<i64>().ok())
+            .filter(|id| *id > 0);
+
+        let mut tx = self.pool.begin().await?;
+
+        let mut count_qb =
+            QueryBuilder::<sqlx::Sqlite>::new("SELECT COUNT(*) FROM users WHERE id != 1");
+        let mut data_qb = QueryBuilder::<sqlx::Sqlite>::new("SELECT * FROM users WHERE id != 1");
+
+        if let Some(clause) = role_clause {
+            count_qb.push(" AND ").push(clause);
+            data_qb.push(" AND ").push(clause);
+        }
+        if let Some(flag) = restricted {
+            let clause = if flag {
+                " AND restricted != 0"
+            } else {
+                " AND restricted = 0"
+            };
+            count_qb.push(clause);
+            data_qb.push(clause);
+        }
+        if let Some(pattern) = &like_pattern {
+            if let Some(id) = id_query {
+                count_qb
+                    .push(" AND (id = ")
+                    .push_bind(id)
+                    .push(" OR username LIKE ")
+                    .push_bind(pattern.as_str())
+                    .push(" ESCAPE '\\' OR safe_name LIKE ")
+                    .push_bind(pattern.as_str())
+                    .push(" ESCAPE '\\')");
+                data_qb
+                    .push(" AND (id = ")
+                    .push_bind(id)
+                    .push(" OR username LIKE ")
+                    .push_bind(pattern.as_str())
+                    .push(" ESCAPE '\\' OR safe_name LIKE ")
+                    .push_bind(pattern.as_str())
+                    .push(" ESCAPE '\\')");
+            } else {
+                count_qb
+                    .push(" AND (username LIKE ")
+                    .push_bind(pattern.as_str())
+                    .push(" ESCAPE '\\' OR safe_name LIKE ")
+                    .push_bind(pattern.as_str())
+                    .push(" ESCAPE '\\')");
+                data_qb
+                    .push(" AND (username LIKE ")
+                    .push_bind(pattern.as_str())
+                    .push(" ESCAPE '\\' OR safe_name LIKE ")
+                    .push_bind(pattern.as_str())
+                    .push(" ESCAPE '\\')");
+            }
+        }
+
+        let total: i64 = count_qb.build_query_scalar().fetch_one(&mut *tx).await?;
+        data_qb
+            .push(" ORDER BY id ASC LIMIT ")
+            .push_bind(limit)
+            .push(" OFFSET ")
+            .push_bind(offset);
+        let rows: Vec<UserRecord> = data_qb.build_query_as().fetch_all(&mut *tx).await?;
+        tx.commit().await?;
+        Ok((rows, total))
+    }
+
     /// Updates a user's privilege bitmask unconditionally (used by CLI bootstrap).
     pub async fn update_user_privileges(
         &self,

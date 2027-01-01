@@ -228,4 +228,50 @@ impl Database {
         }
         Ok(())
     }
+
+    /// Atomically updates or clears the live announcement banner and records an audit entry.
+    pub async fn set_live_announcement_with_audit(
+        &self,
+        actor_id: i64,
+        text: Option<&str>,
+    ) -> Result<(), CoreError> {
+        let trimmed = text.map(str::trim).filter(|s| !s.is_empty());
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        match trimmed {
+            Some(msg) => {
+                sqlx::query(
+                    "INSERT INTO server_meta (key, value) VALUES ('live_announcement', ?1)
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                )
+                .bind(msg)
+                .execute(&mut *tx)
+                .await?;
+                Self::insert_audit_log_on_conn(
+                    &mut tx,
+                    actor_id,
+                    "set_announcement",
+                    "server",
+                    "live_announcement",
+                    msg,
+                )
+                .await?;
+            }
+            None => {
+                sqlx::query("DELETE FROM server_meta WHERE key = 'live_announcement'")
+                    .execute(&mut *tx)
+                    .await?;
+                Self::insert_audit_log_on_conn(
+                    &mut tx,
+                    actor_id,
+                    "clear_announcement",
+                    "server",
+                    "live_announcement",
+                    "",
+                )
+                .await?;
+            }
+        }
+        tx.commit().await?;
+        Ok(())
+    }
 }

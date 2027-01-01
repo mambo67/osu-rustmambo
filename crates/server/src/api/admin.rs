@@ -26,20 +26,123 @@ use crate::state::AppState;
 use super::{
     extract_bearer_token, extract_client_ip, hash_password_blocking, internal_error, is_valid_md5,
     json_error, parse_country_filter, parse_rx_flag, require_auth_user, require_staff,
-    serialize_private_user, serialize_public_user, serialize_user_score, verify_password_blocking,
+    serialize_admin_user_summary, serialize_private_user, serialize_public_user,
+    serialize_user_score, verify_password_blocking, with_private_no_store,
 };
 
-/// `GET /api/admin/users` (Admin/Owner only)
-pub async fn admin_list_users(State(state): State<AppState>, headers: HeaderMap) -> Response {
+#[derive(Debug, Default, Deserialize)]
+pub struct AdminUsersQuery {
+    pub q: Option<String>,
+    pub role: Option<String>,
+    pub restricted: Option<String>,
+    pub page: Option<i64>,
+    pub limit: Option<i64>,
+    pub offset: Option<i64>,
+}
+
+/// `GET /api/admin/users` (Admin/Owner only) — paginated, minimal payload (no email/bio).
+pub async fn admin_list_users(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<AdminUsersQuery>,
+) -> Response {
     if let Err(err_res) = require_staff(&state, &headers, false).await {
         return err_res;
     }
 
-    match state.db.list_users(500).await {
-        Ok(users) => {
-            let list: Vec<serde_json::Value> = users.iter().map(serialize_private_user).collect();
-            Json(list).into_response()
+    let role = match q.role.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        None | Some("all") => None,
+        Some(r) => {
+            let lower = r.to_ascii_lowercase();
+            if !matches!(
+                lower.as_str(),
+                "owner" | "admin" | "mod" | "bat" | "supporter" | "player"
+            ) {
+                return json_error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid role filter (expected: owner, admin, mod, bat, supporter, player)",
+                );
+            }
+            Some(lower)
         }
+    };
+
+    let restricted = match q
+        .restricted
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        None | Some("all") => None,
+        Some(v) if v.eq_ignore_ascii_case("true") || v == "1" => Some(true),
+        Some(v) if v.eq_ignore_ascii_case("false") || v == "0" => Some(false),
+        Some(_) => {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                "invalid restricted filter (expected: true, false, 1, 0, or all)",
+            );
+        }
+    };
+
+    let limit = q.limit.unwrap_or(25).clamp(1, 100);
+    let (page, offset) = match q.offset {
+        Some(off) => {
+            let clamped = off.max(0);
+            ((clamped / limit) + 1, clamped)
+        }
+        None => {
+            let p = q.page.unwrap_or(1).max(1);
+            (p, (p - 1).saturating_mul(limit))
+        }
+    };
+
+    match state
+        .db
+        .list_users_paginated(q.q.as_deref(), role.as_deref(), restricted, limit, offset)
+        .await
+    {
+        Ok((users, total)) => {
+            let list: Vec<serde_json::Value> =
+                users.iter().map(serialize_admin_user_summary).collect();
+            let total_pages = if total == 0 {
+                1
+            } else {
+                (total + limit - 1) / limit
+            };
+            with_private_no_store(
+                Json(serde_json::json!({
+                    "items": list,
+                    "total": total,
+                    "page": page,
+                    "limit": limit,
+                    "offset": offset,
+                    "total_pages": total_pages,
+                }))
+                .into_response(),
+            )
+        }
+        Err(CoreError::Validation(msg)) => json_error(StatusCode::BAD_REQUEST, msg),
+        Err(e) => internal_error("request failed", e),
+    }
+}
+
+/// `GET /api/admin/users/{id}` (Admin/Owner only) — full private user detail including email.
+pub async fn admin_get_user(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> Response {
+    if let Err(err_res) = require_staff(&state, &headers, false).await {
+        return err_res;
+    }
+    if id <= 1 {
+        return json_error(StatusCode::NOT_FOUND, "user not found");
+    }
+    match state.db.get_user_by_id(id).await {
+        Ok(Some(user)) => with_private_no_store(
+            Json(serde_json::json!({ "user": serialize_private_user(&user) })).into_response(),
+        ),
+        Ok(None) => json_error(StatusCode::NOT_FOUND, "user not found"),
         Err(e) => internal_error("request failed", e),
     }
 }
@@ -221,7 +324,7 @@ pub async fn admin_audit_log(
         return err_res;
     }
     match state.db.list_audit_logs(q.limit.unwrap_or(50)).await {
-        Ok(rows) => Json(rows).into_response(),
+        Ok(rows) => with_private_no_store(Json(rows).into_response()),
         Err(e) => internal_error("request failed", e),
     }
 }
@@ -257,8 +360,10 @@ fn score_to_pp_hits(score: &osu_aio_core::PpRecalcScoreRow) -> osu_aio_core::PpH
 enum MapRecalcOutcome {
     Updated(usize),
     NoScores,
+    Md5Mismatch,
     MissingFile,
     StatusChanged,
+    AlreadyInflight,
     Failed(String),
 }
 
@@ -373,6 +478,7 @@ async fn recalc_beatmap_pp_once(
     {
         Ok(c) => c,
         Err(osu_aio_core::BeatmapLoadError::Missing) => return MapRecalcOutcome::MissingFile,
+        Err(osu_aio_core::BeatmapLoadError::Md5Mismatch) => return MapRecalcOutcome::Md5Mismatch,
         Err(osu_aio_core::BeatmapLoadError::Invalid(msg)) => {
             return MapRecalcOutcome::Failed(msg);
         }
@@ -425,6 +531,8 @@ async fn pp_recalc_inner(state: &AppState, beatmap_md5: &str) -> Result<(), Stri
         MapRecalcOutcome::Updated(_) | MapRecalcOutcome::NoScores => Ok(()),
         MapRecalcOutcome::MissingFile => Err("beatmap file missing".to_string()),
         MapRecalcOutcome::StatusChanged => Err("beatmap status changed during recalc".to_string()),
+        MapRecalcOutcome::AlreadyInflight => Err("beatmap recalculation already in flight".into()),
+        MapRecalcOutcome::Md5Mismatch => Err("beatmap MD5 mismatch".into()),
         MapRecalcOutcome::Failed(msg) => Err(msg),
     }
 }
@@ -442,6 +550,8 @@ pub struct BulkPpRecalcSummary {
     pub scores_updated: usize,
     pub maps_skipped_missing_file: usize,
     pub maps_skipped_status_changed: usize,
+    #[serde(default)]
+    pub maps_skipped_inflight: usize,
     pub maps_failed: usize,
 }
 
@@ -481,6 +591,13 @@ pub async fn recalculate_all_ranked_pp_offline(
             MapRecalcOutcome::StatusChanged => {
                 summary.maps_skipped_status_changed += 1;
             }
+            MapRecalcOutcome::AlreadyInflight => {
+                summary.maps_skipped_inflight += 1;
+            }
+            MapRecalcOutcome::Md5Mismatch => {
+                tracing::warn!(beatmap_id, "beatmap MD5 mismatch");
+                summary.maps_failed += 1;
+            }
             MapRecalcOutcome::Failed(e) => {
                 tracing::warn!(beatmap_md5 = %md5, error = %e, "bulk pp recalc failed for beatmap");
                 summary.maps_failed += 1;
@@ -491,99 +608,9 @@ pub async fn recalculate_all_ranked_pp_offline(
     Ok(summary)
 }
 
-/// Executes the server-wide PP recalculation with shared inflight guards and audit logging.
-/// Shared by `POST /api/admin/recalculate-all-pp` and the Owner-only in-game `!recalc all` command.
-pub(crate) async fn execute_bulk_pp_recalc(
-    state: &AppState,
-    actor_id: i64,
-    fetch_missing: bool,
-) -> Result<BulkPpRecalcSummary, (StatusCode, String)> {
-    use std::sync::atomic::Ordering;
-
-    if state
-        .bulk_pp_recalc_inflight
-        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-        .is_err()
-    {
-        return Err((
-            StatusCode::CONFLICT,
-            "bulk PP recalculation is already running".to_string(),
-        ));
-    }
-    let _bulk_guard = ReverifyGuard(state.bulk_pp_recalc_inflight.clone());
-
-    let beatmaps = state
-        .db
-        .list_ranked_beatmaps_for_pp_recalc()
-        .await
-        .map_err(|e| {
-            tracing::error!("bulk pp recalc list beatmaps failed: {e}");
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "request failed".to_string(),
-            )
-        })?;
-
-    let mut summary = BulkPpRecalcSummary {
-        maps_scanned: beatmaps.len(),
-        ..Default::default()
-    };
-
-    for (beatmap_id, md5) in beatmaps {
-        if !state.pp_recalc_inflight.insert(md5.clone()) {
-            tracing::warn!(beatmap_md5 = %md5, "skipping beatmap with single-map pp recalc in flight");
-            summary.maps_skipped_status_changed += 1;
-            continue;
-        }
-        let _map_guard = MapRecalcGuard {
-            inflight: state.pp_recalc_inflight.clone(),
-            md5: md5.clone(),
-        };
-
-        match recalc_beatmap_pp_once(
-            Some(state),
-            &state.db,
-            &state.config.data_dir,
-            beatmap_id,
-            &md5,
-            fetch_missing,
-        )
-        .await
-        {
-            MapRecalcOutcome::Updated(count) => {
-                summary.maps_updated += 1;
-                summary.scores_updated += count;
-            }
-            MapRecalcOutcome::NoScores => {}
-            MapRecalcOutcome::MissingFile => {
-                summary.maps_skipped_missing_file += 1;
-            }
-            MapRecalcOutcome::StatusChanged => {
-                summary.maps_skipped_status_changed += 1;
-            }
-            MapRecalcOutcome::Failed(e) => {
-                tracing::warn!(beatmap_md5 = %md5, error = %e, "bulk pp recalc failed");
-                summary.maps_failed += 1;
-            }
-        }
-    }
-
-    let details = format!(
-        "maps_scanned={} maps_updated={} scores_updated={} missing={} status_changed={} failed={} fetch_missing={fetch_missing}",
-        summary.maps_scanned,
-        summary.maps_updated,
-        summary.scores_updated,
-        summary.maps_skipped_missing_file,
-        summary.maps_skipped_status_changed,
-        summary.maps_failed,
-    );
-    let _ = state
-        .db
-        .insert_audit_log(actor_id, "recalculate_all_pp", "scores", "all", &details)
-        .await;
-
-    Ok(summary)
-}
+pub(crate) mod pp_jobs;
+pub(crate) use pp_jobs::execute_bulk_pp_recalc;
+pub use pp_jobs::{cancel_pp_job, pp_history, pp_status, start_pp_job};
 
 /// `POST /api/admin/recalculate-all-pp` (Owner only)
 /// Recomputes PP for every Ranked/Approved beatmap with eligible scores using
@@ -639,21 +666,17 @@ pub async fn admin_create_invite(
     let code = uuid::Uuid::new_v4().to_string();
     match state
         .db
-        .create_invite(&code, actor.id, max_uses, hours)
+        .create_invite_with_audit(&code, actor.id, max_uses, hours)
         .await
     {
-        Ok(expires_at) => {
-            let _ = state
-                .db
-                .insert_audit_log(actor.id, "create_invite", "invite", &code, "")
-                .await;
+        Ok(expires_at) => with_private_no_store(
             Json(serde_json::json!({
                 "code": code,
                 "max_uses": max_uses,
                 "expires_at": expires_at,
             }))
-            .into_response()
-        }
+            .into_response(),
+        ),
         Err(e) => internal_error("create invite failed", e),
     }
 }
@@ -663,7 +686,7 @@ pub async fn admin_list_invites(State(state): State<AppState>, headers: HeaderMa
         return r;
     }
     match state.db.list_invites().await {
-        Ok(rows) => Json(serde_json::json!({"invites": rows.iter().map(|r| serde_json::json!({"code":r.0,"max_uses":r.1,"uses":r.2,"expires_at":r.3,"revoked":r.4!=0,"created_at":r.5})).collect::<Vec<_>>()})).into_response(),
+        Ok(rows) => with_private_no_store(Json(serde_json::json!({"invites": rows.iter().map(|r| serde_json::json!({"code":r.0,"max_uses":r.1,"uses":r.2,"expires_at":r.3,"revoked":r.4!=0,"created_at":r.5})).collect::<Vec<_>>()})).into_response()),
         Err(e) => internal_error("list invites failed", e),
     }
 }
@@ -677,14 +700,8 @@ pub async fn admin_revoke_invite(
         Ok(u) => u,
         Err(r) => return r,
     };
-    match state.db.revoke_invite(&code).await {
-        Ok(true) => {
-            let _ = state
-                .db
-                .insert_audit_log(actor.id, "revoke_invite", "invite", &code, "")
-                .await;
-            Json(serde_json::json!({"ok":true})).into_response()
-        }
+    match state.db.revoke_invite_with_audit(&code, actor.id).await {
+        Ok(true) => Json(serde_json::json!({"ok":true})).into_response(),
         Ok(false) => json_error(StatusCode::NOT_FOUND, "invite not found"),
         Err(e) => internal_error("revoke invite failed", e),
     }
@@ -717,16 +734,13 @@ pub async fn admin_reset_token(
     };
     match state
         .db
-        .create_reset_token(&token_id, &hash, id, actor.id)
+        .create_reset_token_with_audit(&token_id, &hash, id, actor.id)
         .await
     {
-        Ok(expires_at) => {
-            let _ = state
-                .db
-                .insert_audit_log(actor.id, "create_reset_token", "user", &id.to_string(), "")
-                .await;
-            Json(serde_json::json!({"token": format!("{token_id}.{secret}"), "expires_at": expires_at})).into_response()
-        }
+        Ok(expires_at) => with_private_no_store(
+            Json(serde_json::json!({"token": format!("{token_id}.{secret}"), "expires_at": expires_at}))
+                .into_response(),
+        ),
         Err(e) => internal_error("create reset token failed", e),
     }
 }
@@ -759,37 +773,17 @@ pub async fn admin_set_announcement(
             );
         }
     }
-    if let Err(e) = state.db.set_live_announcement(trimmed).await {
+    if let Err(e) = state
+        .db
+        .set_live_announcement_with_audit(actor.id, trimmed)
+        .await
+    {
         return internal_error("failed to update announcement", e);
     }
-    match trimmed {
-        Some(msg) => {
-            let _ = state
-                .db
-                .insert_audit_log(
-                    actor.id,
-                    "set_announcement",
-                    "server",
-                    "live_announcement",
-                    msg,
-                )
-                .await;
-            let mut nw = bancho_protocol::PacketWriter::new();
-            nw.write_notification(&format!("[Announcement] {msg}"));
-            state.broadcast_except(None, &nw.finish());
-        }
-        None => {
-            let _ = state
-                .db
-                .insert_audit_log(
-                    actor.id,
-                    "clear_announcement",
-                    "server",
-                    "live_announcement",
-                    "",
-                )
-                .await;
-        }
+    if let Some(msg) = trimmed {
+        let mut nw = bancho_protocol::PacketWriter::new();
+        nw.write_notification(&format!("[Announcement] {msg}"));
+        state.broadcast_except(None, &nw.finish());
     }
     Json(serde_json::json!({ "ok": true, "live_announcement": trimmed })).into_response()
 }
@@ -812,7 +806,9 @@ pub async fn admin_list_rank_requests(
         .list_rank_requests(q.status.as_deref() == Some("all"), q.limit.unwrap_or(50))
         .await
     {
-        Ok(rows) => Json(serde_json::json!({"requests":rows})).into_response(),
+        Ok(rows) => {
+            with_private_no_store(Json(serde_json::json!({"requests":rows})).into_response())
+        }
         Err(e) => internal_error("request failed", e),
     }
 }
@@ -883,7 +879,7 @@ pub async fn admin_list_flags(
             for f in &mut rows {
                 f.has_replay = available.contains(&f.score_id);
             }
-            Json(serde_json::json!({"flags":rows})).into_response()
+            with_private_no_store(Json(serde_json::json!({"flags":rows})).into_response())
         }
         Err(e) => internal_error("request failed", e),
     }
@@ -1106,7 +1102,10 @@ pub async fn admin_reverify_legacy_scores(
                 Err(osu_aio_core::BeatmapLoadError::Missing) => {
                     return ReverifyOutcome::MissingFiles;
                 }
-                Err(osu_aio_core::BeatmapLoadError::Invalid(_)) => {
+                Err(
+                    osu_aio_core::BeatmapLoadError::Invalid(_)
+                    | osu_aio_core::BeatmapLoadError::Md5Mismatch,
+                ) => {
                     return ReverifyOutcome::FailedSimulation;
                 }
             };

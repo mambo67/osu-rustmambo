@@ -808,6 +808,36 @@ code {
   margin-top: 16px;
 }
 
+.staff-users-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+  margin-bottom: 10px;
+}
+
+.staff-users-toolbar input[type="search"] {
+  flex: 1 1 200px;
+  min-width: 0;
+}
+
+.staff-users-toolbar select {
+  flex: 0 1 150px;
+}
+
+@media (max-width: 640px) {
+  .staff-users-toolbar input[type="search"],
+  .staff-users-toolbar select {
+    flex: 1 1 100%;
+  }
+
+  .staff-users-pagination {
+    flex-wrap: wrap;
+    justify-content: center;
+    text-align: center;
+  }
+}
+
 /* Friendly uncached / unsubmitted beatmap state */
 .map-not-cached {
   text-align: left;

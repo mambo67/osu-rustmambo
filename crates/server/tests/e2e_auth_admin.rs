@@ -1411,6 +1411,12 @@ async fn e2e_community_pack_and_anticheat_queue() {
     // replay stealing: same replay submitted by A then B on ranked map
     let pass_md5 = md5_hex(b"password123");
     let raw = compress_lzma(fixture_valid_frames());
+    let pool = sqlx::SqlitePool::connect(&format!(
+        "sqlite://{}",
+        env.base_dir.join("data/test.db").display()
+    ))
+    .await
+    .unwrap();
     for name in ["PlayerA", "PlayerB"] {
         let osr = build_full_osr_payload(&ranked, name, 10, 0, 0, 2, 0, 0, 12000, 10, 0, &raw);
         let (ct, body) = build_score_multipart(
@@ -1430,6 +1436,32 @@ async fn e2e_community_pack_and_anticheat_queue() {
             0,
             Some(&osr),
         );
+        if name == "PlayerB" {
+            sqlx::query("CREATE TRIGGER fail_reuse BEFORE INSERT ON score_flags WHEN NEW.flag_type='replay_stealing' BEGIN SELECT RAISE(ABORT,'evidence unavailable'); END").execute(&pool).await.unwrap();
+            let failed = client
+                .post(format!(
+                    "{}/web/osu-submit-modular-selector.php",
+                    env.base_url
+                ))
+                .header("content-type", ct.clone())
+                .body(body.clone())
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(failed.status(), 500);
+            let scores: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM scores WHERE user_id=? AND replay_hash IS NOT NULL",
+            )
+            .bind(ids[name])
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(scores, 0);
+            sqlx::query("DROP TRIGGER fail_reuse")
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
         let r = client
             .post(format!(
                 "{}/web/osu-submit-modular-selector.php",
@@ -1464,6 +1496,28 @@ async fn e2e_community_pack_and_anticheat_queue() {
         .unwrap_or_else(|| panic!("replay_stealing flag missing: {j}"));
     let flag_id = flag["id"].as_i64().unwrap();
     assert_eq!(flag["user_id"], ids["PlayerB"]);
+    assert_eq!(
+        j["flags"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|f| f["flag_type"] == "replay_stealing")
+            .count(),
+        1
+    );
+    assert_eq!(flag["severity"], "high");
+    assert_eq!(flag["status"], "pending");
+    let prior: i64 = sqlx::query_scalar(
+        "SELECT MIN(id) FROM scores WHERE user_id=? AND replay_hash IS NOT NULL",
+    )
+    .bind(ids["PlayerA"])
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        flag["details"],
+        format!("prior score #{prior} by user #{}", ids["PlayerA"])
+    );
     let score_id = flag["score_id"].as_i64().unwrap();
     for (token, expected) in [(None, 401), (Some(&tokens["PlayerA"]), 403)] {
         for mut req in [
@@ -2481,6 +2535,90 @@ async fn admin_bulk_recalculate_all_pp_updates_vanilla_and_akatsuki_rx() {
         "missing recalculate_all_pp audit row: {audit}"
     );
 
+    let jobs = format!("{}/api/admin/pp-jobs", env.base_url);
+    let history = format!("{jobs}/history");
+    assert_eq!(client.get(&jobs).send().await.unwrap().status(), 401);
+    for token in [&player_tok, &admin_tok] {
+        for endpoint in [
+            client.get(&jobs),
+            client.post(&jobs),
+            client.get(&history),
+            client.post(format!("{jobs}/fake/cancel")),
+        ] {
+            assert_eq!(
+                endpoint.bearer_auth(token).send().await.unwrap().status(),
+                403
+            );
+        }
+    }
+    let status = client
+        .get(&jobs)
+        .bearer_auth(&owner_tok)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(status.headers()["cache-control"], "private, no-store");
+    let snapshot: Value = status.json().await.unwrap();
+    assert_eq!(snapshot["job"]["processed"], 2);
+    assert_eq!(snapshot["missing"][0], map_b_id);
+    let previous = &snapshot["job"]["id"];
+    for (kind, code) in [("failed", 409), ("typo", 400), ("missing", 202)] {
+        let reply = client
+            .post(&jobs)
+            .bearer_auth(&owner_tok)
+            .json(&serde_json::json!({"retry":kind,"job_id":previous}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(reply.status(), code);
+    }
+    let mut latest = Value::Null;
+    for _ in 0..100 {
+        latest = client
+            .get(&jobs)
+            .bearer_auth(&owner_tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if latest["job"]["phase"] == "completed" {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_ne!(latest["job"]["id"], *previous);
+    assert_eq!(latest["job"]["phase"], "completed");
+    assert_eq!(latest["job"]["maps_scanned"], 1);
+    assert_eq!(latest["job"]["scores_updated"], 0);
+    assert_eq!(latest["missing_count"], 1);
+    let rows: Value = client
+        .get(&history)
+        .bearer_auth(&owner_tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(rows[0]["details"]
+        .as_str()
+        .unwrap()
+        .contains("scope=missing"));
+    assert_eq!(rows[0]["actor_id"], owner.id);
+    assert_eq!(
+        client
+            .post(&jobs)
+            .bearer_auth(&owner_tok)
+            .json(&serde_json::json!({"retry":"missing","job_id":previous}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        409
+    );
+
     // Offline CLI helper yields matching idempotent summary.
     let offline = osu_aio_server::recalculate_all_ranked_pp_offline(
         &env.db,
@@ -2495,4 +2633,72 @@ async fn admin_bulk_recalculate_all_pp_updates_vanilla_and_akatsuki_rx() {
     assert_eq!(offline.maps_failed, 0);
     assert!((read_pp(vanilla.score_id).await - expected_vanilla).abs() < 1e-6);
     assert!((read_pp(rx_ss.score_id).await - expected_rx_ss).abs() < 1e-6);
+    // Same ID, different bytes. Neither online nor offline jobs may overwrite the last known PP.
+    let original = std::fs::read(&map_a_path).unwrap();
+    let mut changed = original.clone();
+    changed.extend_from_slice(b"\n// different revision\n");
+    std::fs::write(&map_a_path, changed).unwrap();
+    env.db
+        .update_score_pp(vanilla.score_id, 123.0)
+        .await
+        .unwrap();
+    let bad: Value = client
+        .post(&url)
+        .bearer_auth(&owner_tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(bad["maps_failed"], 1);
+    assert_eq!(bad["scores_updated"], 0);
+    assert_eq!(read_pp(vanilla.score_id).await, 123.0);
+    let bad_offline = osu_aio_server::recalculate_all_ranked_pp_offline(
+        &env.db,
+        env.base_dir.join("data").to_str().unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(bad_offline.maps_failed, 1);
+    assert_eq!(bad_offline.scores_updated, 0);
+    assert_eq!(read_pp(vanilla.score_id).await, 123.0);
+    let snapshot: Value = client
+        .get(&jobs)
+        .bearer_auth(&owner_tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(snapshot["mismatch"][0], map_a_id);
+    std::fs::write(&map_a_path, original).unwrap();
+    let retry = client
+        .post(&jobs)
+        .bearer_auth(&owner_tok)
+        .json(&serde_json::json!({"retry":"failed","job_id":snapshot["job"]["id"]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(retry.status(), 202);
+    for _ in 0..100 {
+        let now: Value = client
+            .get(&jobs)
+            .bearer_auth(&owner_tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if now["job"]["phase"] == "completed" {
+            assert_eq!(now["mismatch_count"], 0);
+            assert_eq!(now["job"]["scores_updated"], 3);
+            assert_eq!(now["job"]["maps_scanned"], 1);
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!((read_pp(vanilla.score_id).await - expected_vanilla).abs() < 1e-6);
 }

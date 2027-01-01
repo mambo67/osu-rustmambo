@@ -613,3 +613,170 @@ async fn drain_waits_for_close_task_and_reports_failure() {
         0
     );
 }
+
+// Hit counts in wire order: 300, 100, 50, geki, katu, miss.
+fn scrim_frame(counts: [u16; 6], combo: u16) -> ParsedScoreFrame {
+    let mut raw = [0; 29];
+    for (chunk, value) in raw[5..17].as_chunks_mut::<2>().0.iter_mut().zip(counts) {
+        chunk.copy_from_slice(&value.to_le_bytes());
+    }
+    raw[21..23].copy_from_slice(&combo.to_le_bytes());
+    raw[26] = 200;
+    parse_score_frame(&raw).unwrap()
+}
+
+fn scrim_room(mode: u8, teams: bool, hits: [[u16; 6]; 2]) -> MultiplayerMatch {
+    let mut room = MultiplayerMatch::new(room_data("scrim"));
+    room.data.mode = mode;
+    room.data.team_type = if teams { 2 } else { 0 };
+    room.data.win_condition = 1;
+    room.scrim = Some(ScrimState {
+        active: true,
+        winning_pts: 2,
+        ..Default::default()
+    });
+    for (slot, counts) in hits.into_iter().enumerate() {
+        room.round_participants.push(RoundParticipant {
+            slot,
+            user_id: slot as i32 + 2,
+            team: slot as u8 + 1,
+            mods: 0,
+            failed: false,
+            frame: Some(scrim_frame(counts, 10 + slot as u16)),
+        });
+    }
+    room
+}
+
+#[tokio::test]
+async fn scrim_accuracy_uses_the_room_ruleset() {
+    let state = test_state("accuracy").await;
+    // First participant wins each pair. A standard-only formula reverses 1..=3.
+    for (mode, hits) in [
+        (0, [[1, 0, 0, 0, 0, 0], [0, 1, 0, 0, 0, 0]]),
+        (1, [[0, 1, 0, 0, 0, 0], [2, 0, 0, 0, 0, 3]]),
+        (2, [[0, 0, 1, 0, 0, 0], [1, 0, 0, 0, 1, 0]]),
+        (3, [[0, 0, 0, 1, 1, 0], [1, 0, 0, 0, 0, 1]]),
+    ] {
+        for teams in [false, true] {
+            let mut room = scrim_room(mode, teams, hits);
+            state.record_scrim_round(&mut room).unwrap();
+            let result = room.scrim.unwrap();
+            let points = if teams {
+                result.team_points[1]
+            } else {
+                result.player_points.get(&2).copied().unwrap_or_default()
+            };
+            assert_eq!(points, 1, "mode={mode} teams={teams}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn scrim_ties_failures_combo_and_rematch() {
+    let state = test_state("rounds").await;
+    state.mp_create(2, room_data("room"));
+    let mut room = state.matches.get_mut(&1).unwrap();
+    let setup = scrim_room(0, false, [[1, 0, 0, 0, 0, 0]; 2]);
+    room.scrim = setup.scrim;
+    room.round_participants = setup.round_participants;
+    room.data.win_condition = 1;
+    assert!(state
+        .record_scrim_round(&mut room)
+        .unwrap()
+        .contains("tied"));
+    room.data.win_condition = 2;
+    for player in &mut room.round_participants {
+        player.failed = true;
+    }
+    assert!(state
+        .record_scrim_round(&mut room)
+        .unwrap()
+        .contains("tied"));
+    for player in &mut room.round_participants {
+        player.failed = false;
+    }
+    for _ in 0..2 {
+        state.record_scrim_round(&mut room).unwrap();
+    }
+    let result = room.scrim.as_ref().unwrap();
+    assert!(!result.active);
+    assert_eq!(result.player_points[&3], 2);
+    drop(room);
+    state.mp_scrim_rematch(2, false, "host").unwrap();
+    let room = state.matches.get(&1).unwrap();
+    let result = room.scrim.as_ref().unwrap();
+    assert!(result.active && result.player_points.is_empty() && result.winners.is_empty());
+}
+
+#[tokio::test]
+async fn stale_countdown_cannot_restart_aborted_round() {
+    let state = test_state("countdown").await;
+    state.mp_create(2, room_data("timer"));
+    assert!(state.mp_timer(2, false, 1, true));
+    state.mp_start_cmd(2, false, true).unwrap();
+    assert!(state.mp_abort(2, false));
+    tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+    assert!(!only_room(&state).in_progress);
+}
+
+#[tokio::test]
+async fn countdown_checks_host_room_lifetime_and_cancellation() {
+    let state = test_state("timer_identity").await;
+    state.mp_create(2, room_data("one"));
+    state.mp_join(3, 1, "");
+    assert!(state.mp_timer(2, false, 60, true));
+    let key = || {
+        let room = state.matches.get(&1).unwrap();
+        (room.generation, room.countdown_generation)
+    };
+    let original = key();
+    assert!(!state.mp_cancel_start(3, false));
+    assert!(state.mp_timer(2, false, 60, false));
+    assert!(state.mp_abort_timer(2, false));
+    assert_eq!(key(), original);
+    assert!(state.mp_cancel_start(2, false));
+    state.start_round(1, 2, Some(original));
+    assert!(!only_room(&state).in_progress);
+
+    assert!(state.mp_timer(2, false, 60, true));
+    let before_transfer = key();
+    state.mp_transfer_host(2, 1);
+    assert_eq!(only_room(&state).host_id, 3);
+    state.mp_transfer_host(3, 0);
+    state.start_round(1, 2, Some(before_transfer));
+    assert!(!only_room(&state).in_progress);
+    state.mp_leave(3);
+    state.mp_leave(2);
+    state.next_match_id.store(1, Ordering::SeqCst);
+    state.mp_create(4, room_data("two"));
+    assert!(state.mp_timer(4, false, 60, true));
+    assert_eq!(original.1, key().1);
+    assert_ne!(original.0, key().0);
+    state.start_round(1, 4, Some(original));
+    assert!(!only_room(&state).in_progress);
+    state.start_round(1, 4, Some(key()));
+    assert!(only_room(&state).in_progress);
+}
+
+#[tokio::test]
+async fn last_disconnect_scores_completed_player_once() {
+    let state = test_state("disconnect").await;
+    state.mp_create(2, room_data("scrim"));
+    state.mp_join(3, 1, "");
+    state.mp_scrim_start(2, false, "host", 3).unwrap();
+    state.mp_start_cmd(2, false, true).unwrap();
+    for (id, score) in [(2, 50i32), (3, 100)] {
+        let mut frame = [0; 29];
+        frame[17..21].copy_from_slice(&score.to_le_bytes());
+        frame[26] = 200;
+        state.mp_score_update(id, &frame);
+    }
+    state.mp_complete(2);
+    state.mp_leave(3);
+    state.mp_complete(2);
+    let room = state.matches.get(&1).unwrap();
+    let result = room.scrim.as_ref().unwrap();
+    assert_eq!(result.winners.len(), 1);
+    assert_eq!(result.player_points[&2], 1);
+}
