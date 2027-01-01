@@ -221,20 +221,20 @@ impl Database {
         Ok(())
     }
 
-    /// Upserts today's (UTC) rank/PP snapshot when the player is ranked and
+    /// Upserts today's (UTC) rank/PP snapshot using a pre-computed rank and
     /// prunes points older than 90 days for that `(mode, rx)`.
-    pub(super) async fn snapshot_rank_history_on_conn(
+    pub(super) async fn snapshot_rank_history_with_rank_on_conn(
         conn: &mut sqlx::SqliteConnection,
         user_id: i64,
         mode: i64,
         rx: bool,
+        rank: Option<i32>,
         pp: f64,
         accuracy: f64,
     ) -> Result<(), CoreError> {
         if user_id == 1 {
             return Ok(());
         }
-        let rank = Self::compute_global_rank_for_ruleset_on_conn(conn, user_id, mode, rx).await?;
         let Some(rank) = rank else {
             return Ok(());
         };
@@ -267,6 +267,25 @@ impl Database {
         Ok(())
     }
 
+    /// Upserts today's (UTC) rank/PP snapshot when the player is ranked and
+    /// prunes points older than 90 days for that `(mode, rx)`.
+    #[allow(dead_code)]
+    pub(super) async fn snapshot_rank_history_on_conn(
+        conn: &mut sqlx::SqliteConnection,
+        user_id: i64,
+        mode: i64,
+        rx: bool,
+        pp: f64,
+        accuracy: f64,
+    ) -> Result<(), CoreError> {
+        if user_id == 1 {
+            return Ok(());
+        }
+        let rank = Self::compute_global_rank_for_ruleset_on_conn(conn, user_id, mode, rx).await?;
+        Self::snapshot_rank_history_with_rank_on_conn(conn, user_id, mode, rx, rank, pp, accuracy)
+            .await
+    }
+
     /// Recalculates `pp`, `ranked_score`, and `accuracy` for all players strictly from ranking-eligible scores.
     /// Does not delete or modify historical `scores`, `total_score`, or `playcount`.
     pub async fn recalculate_all_ranking_stats(&self) -> Result<(), CoreError> {
@@ -282,20 +301,41 @@ impl Database {
                     .execute(&mut *tx)
                     .await?;
             }
-            let rows: Vec<(i64, i64)> =
-                sqlx::query_as("SELECT user_id, mode FROM user_stats WHERE user_id != 1")
-                    .fetch_all(&mut *tx)
-                    .await?;
+            let rows: Vec<(i64, i64)> = sqlx::query_as(
+                "SELECT us.user_id, us.mode FROM user_stats us
+                 WHERE us.user_id != 1
+                   AND (
+                     us.pp != 0 OR us.ranked_score != 0 OR us.playcount != 0
+                     OR EXISTS (
+                       SELECT 1 FROM scores s
+                       WHERE s.user_id = us.user_id AND s.mode = us.mode
+                     )
+                   )",
+            )
+            .fetch_all(&mut *tx)
+            .await?;
             let mut vanilla_modes = std::collections::BTreeSet::new();
+            if rebuild_totals {
+                vanilla_modes.extend(0..=3);
+            }
             for (user_id, mode) in rows {
                 Self::recompute_user_mode_stats_on_conn(&mut tx, user_id, mode).await?;
                 vanilla_modes.insert(mode);
             }
-            let rx_users: Vec<(i64,)> =
-                sqlx::query_as("SELECT user_id FROM user_stats_rx WHERE user_id != 1")
-                    .fetch_all(&mut *tx)
-                    .await?;
-            let has_rx = !rx_users.is_empty();
+            let rx_users: Vec<(i64,)> = sqlx::query_as(
+                "SELECT rx.user_id FROM user_stats_rx rx
+                 WHERE rx.user_id != 1
+                   AND (
+                     rx.pp != 0 OR rx.ranked_score != 0 OR rx.playcount != 0
+                     OR EXISTS (
+                       SELECT 1 FROM scores s
+                       WHERE s.user_id = rx.user_id AND s.mode = 0 AND (s.mods & 128) != 0
+                     )
+                   )",
+            )
+            .fetch_all(&mut *tx)
+            .await?;
+            let has_rx = rebuild_totals || !rx_users.is_empty();
             for (user_id,) in rx_users {
                 Self::recompute_user_rx_stats_on_conn(&mut tx, user_id).await?;
             }
@@ -350,6 +390,50 @@ impl Database {
         Ok(stats)
     }
 
+    async fn fetch_rank_target_on_conn(
+        conn: &mut sqlx::SqliteConnection,
+        user_id: i64,
+        mode: i64,
+        rx: bool,
+    ) -> Result<Option<(String, f64, i64)>, CoreError> {
+        if user_id == 1 || (rx && mode != 0) {
+            return Ok(None);
+        }
+        let pred_sc = if rx {
+            competitive_predicate(LOCAL_RX_PB, "sc")
+        } else {
+            competitive_predicate(LOCAL_PB, "sc")
+        };
+        let (stats_table, join_mode) = if rx {
+            ("user_stats_rx", "")
+        } else {
+            ("user_stats", "AND s.mode = ?2")
+        };
+        let target_sql = format!(
+            "SELECT UPPER(u.country), u.restricted,
+                    COALESCE(s.pp, 0.0), COALESCE(s.ranked_score, 0),
+                    EXISTS(
+                      SELECT 1 FROM scores sc
+                      WHERE sc.user_id = u.id AND sc.mode = ?2 AND {pred_sc}
+                    )
+             FROM users u
+             LEFT JOIN {stats_table} s ON s.user_id = u.id {join_mode}
+             WHERE u.id = ?1",
+        );
+        let target: Option<(String, i64, f64, i64, i64)> = sqlx::query_as(&target_sql)
+            .bind(user_id)
+            .bind(mode)
+            .fetch_optional(&mut *conn)
+            .await?;
+        let Some((country, restricted, pp, ranked_score, has_eligible)) = target else {
+            return Ok(None);
+        };
+        if restricted != 0 || has_eligible == 0 {
+            return Ok(None);
+        }
+        Ok(Some((country, pp, ranked_score)))
+    }
+
     pub(super) async fn compute_global_rank_for_ruleset_on_conn(
         conn: &mut sqlx::SqliteConnection,
         user_id: i64,
@@ -368,45 +452,24 @@ impl Database {
         rx: bool,
         country_only: bool,
     ) -> Result<Option<i32>, CoreError> {
-        if user_id == 1 || (rx && mode != 0) {
+        let Some((country, target_pp, target_ranked_score)) =
+            Self::fetch_rank_target_on_conn(conn, user_id, mode, rx).await?
+        else {
             return Ok(None);
-        }
-
-        let pred_s = if rx {
-            RELAX_SQL.as_str()
-        } else {
-            VANILLA_SQL.as_str()
         };
+
         let pred_es = if rx {
             competitive_predicate(LOCAL_RX_PB, "es")
         } else {
             competitive_predicate(LOCAL_PB, "es")
         };
-
-        let user_eligible_sql = format!(
-            "SELECT EXISTS(
-                SELECT 1 FROM scores s
-                JOIN users ru ON ru.id = s.user_id AND ru.restricted = 0
-                WHERE s.user_id = ?1 AND s.mode = ?2 AND {pred_s}
-            )"
-        );
-        let (has_eligible,): (i64,) = sqlx::query_as(&user_eligible_sql)
-            .bind(user_id)
-            .bind(mode)
-            .fetch_one(&mut *conn)
-            .await?;
-        if has_eligible == 0 {
-            return Ok(None);
-        }
-
-        let (stats_table, mode_filter, self_mode_filter) = if rx {
-            ("user_stats_rx", "1 = 1", "1 = 1")
+        let (stats_table, mode_filter) = if rx {
+            ("user_stats_rx", "1 = 1")
         } else {
-            ("user_stats", "s.mode = ?1", "mode = ?1")
+            ("user_stats", "s.mode = ?1")
         };
-
         let country_filter = if country_only {
-            "AND UPPER(u.country) = UPPER((SELECT country FROM users WHERE id = ?2))"
+            "AND UPPER(u.country) = ?5"
         } else {
             ""
         };
@@ -415,32 +478,87 @@ impl Database {
              FROM {stats_table} s
              JOIN users u ON u.id = s.user_id
              WHERE {mode_filter}
+               AND s.pp >= ?3
                AND u.id != 1 AND u.restricted = 0
                {country_filter}
+               AND (
+                 s.pp > ?3
+                 OR (s.pp = ?3 AND s.ranked_score > ?4)
+                 OR (s.pp = ?3 AND s.ranked_score = ?4 AND u.id < ?2)
+               )
                AND EXISTS (
                  SELECT 1 FROM scores es
                  WHERE es.user_id = u.id AND es.mode = ?1 AND {pred_es}
-               )
-               AND (
-                 s.pp > COALESCE((SELECT pp FROM {stats_table} WHERE user_id = ?2 AND {self_mode_filter}), 0.0)
-                 OR (
-                   s.pp = COALESCE((SELECT pp FROM {stats_table} WHERE user_id = ?2 AND {self_mode_filter}), 0.0)
-                   AND s.ranked_score > COALESCE((SELECT ranked_score FROM {stats_table} WHERE user_id = ?2 AND {self_mode_filter}), 0)
-                 )
-                 OR (
-                   s.pp = COALESCE((SELECT pp FROM {stats_table} WHERE user_id = ?2 AND {self_mode_filter}), 0.0)
-                   AND s.ranked_score = COALESCE((SELECT ranked_score FROM {stats_table} WHERE user_id = ?2 AND {self_mode_filter}), 0)
-                   AND u.id < ?2
-                 )
                )"
         );
-        let row: Option<(i64,)> = sqlx::query_as(&rank_sql)
+        let mut query = sqlx::query_as::<_, (i64,)>(&rank_sql)
             .bind(mode)
             .bind(user_id)
-            .fetch_optional(&mut *conn)
-            .await?;
+            .bind(target_pp)
+            .bind(target_ranked_score);
+        if country_only {
+            query = query.bind(country);
+        }
+        let row = query.fetch_optional(&mut *conn).await?;
 
         Ok(row.map(|r| r.0 as i32))
+    }
+
+    /// Computes both 1-based global and country rank in a single candidate pass.
+    pub(super) async fn compute_global_and_country_ranks_on_conn(
+        conn: &mut sqlx::SqliteConnection,
+        user_id: i64,
+        mode: i64,
+        rx: bool,
+    ) -> Result<(Option<i32>, Option<i32>), CoreError> {
+        let Some((country, target_pp, target_ranked_score)) =
+            Self::fetch_rank_target_on_conn(conn, user_id, mode, rx).await?
+        else {
+            return Ok((None, None));
+        };
+
+        let pred_es = if rx {
+            competitive_predicate(LOCAL_RX_PB, "es")
+        } else {
+            competitive_predicate(LOCAL_PB, "es")
+        };
+        let (stats_table, mode_filter) = if rx {
+            ("user_stats_rx", "1 = 1")
+        } else {
+            ("user_stats", "s.mode = ?1")
+        };
+        let rank_sql = format!(
+            "SELECT
+                 COUNT(*),
+                 COALESCE(SUM(CASE WHEN UPPER(u.country) = ?5 THEN 1 ELSE 0 END), 0)
+             FROM {stats_table} s
+             JOIN users u ON u.id = s.user_id
+             WHERE {mode_filter}
+               AND s.pp >= ?3
+               AND u.id != 1 AND u.restricted = 0
+               AND (
+                 s.pp > ?3
+                 OR (s.pp = ?3 AND s.ranked_score > ?4)
+                 OR (s.pp = ?3 AND s.ranked_score = ?4 AND u.id < ?2)
+               )
+               AND EXISTS (
+                 SELECT 1 FROM scores es
+                 WHERE es.user_id = u.id AND es.mode = ?1 AND {pred_es}
+               )"
+        );
+        let (global_ahead, country_ahead): (i64, i64) = sqlx::query_as(&rank_sql)
+            .bind(mode)
+            .bind(user_id)
+            .bind(target_pp)
+            .bind(target_ranked_score)
+            .bind(country)
+            .fetch_one(&mut *conn)
+            .await?;
+
+        Ok((
+            Some((global_ahead + 1) as i32),
+            Some((country_ahead + 1) as i32),
+        ))
     }
 
     pub(super) async fn compute_global_rank_on_conn(
@@ -449,6 +567,20 @@ impl Database {
         mode: i64,
     ) -> Result<Option<i32>, CoreError> {
         Self::compute_global_rank_for_ruleset_on_conn(conn, user_id, mode, false).await
+    }
+
+    /// Computes both global and country rank from one consistent read snapshot.
+    pub async fn get_global_and_country_ranks(
+        &self,
+        user_id: i64,
+        mode: i64,
+        rx: bool,
+    ) -> Result<(Option<i32>, Option<i32>), CoreError> {
+        let mut tx = self.pool.begin().await?;
+        let ranks =
+            Self::compute_global_and_country_ranks_on_conn(&mut tx, user_id, mode, rx).await;
+        tx.commit().await?;
+        ranks
     }
 
     /// Computes a player's 1-based global PP rank for a mode (tie-broken by eligible

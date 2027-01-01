@@ -5338,3 +5338,146 @@ async fn round_c_paginated_role_bitmasks_and_atomic_audit_helpers() {
         .is_none());
     assert!(db.get_live_announcement().await.unwrap().is_none());
 }
+
+#[tokio::test]
+async fn round_d_rank_snapshot_and_pb_reselection_invariants() {
+    let tmp_db = std::env::temp_dir().join(format!(
+        "osu_round_d_db_{}_{}.db",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let db = Database::connect(&format!("sqlite://{}", tmp_db.display()))
+        .await
+        .unwrap();
+    let p1 = db
+        .create_user("RDOne", "rd1@example.com", "password123", "TH", false)
+        .await
+        .unwrap();
+    let p2 = db
+        .create_user("RDTwo", "rd2@example.com", "password123", "TH", false)
+        .await
+        .unwrap();
+    let p3 = db
+        .create_user("RDThree", "rd3@example.com", "password123", "JP", false)
+        .await
+        .unwrap();
+    let unranked = db
+        .create_user("RDNone", "rd4@example.com", "password123", "TH", false)
+        .await
+        .unwrap();
+    let md5 = "cccccccccccccccccccccccccccccccc";
+    db.upsert_beatmap(&BeatmapRecord {
+        id: 991_001,
+        set_id: 991_001,
+        md5: md5.to_string(),
+        title: "RoundD".to_string(),
+        artist: "QA".to_string(),
+        version: "Insane".to_string(),
+        creator: "QA".to_string(),
+        mode: 0,
+        status: 2,
+        stars: 4.0,
+        bpm: 180.0,
+        max_combo: 100,
+    })
+    .await
+    .unwrap();
+
+    // p1 and p2 tie on PP=200.0; p2 has higher ranked_score so p2 ranks ahead of p1.
+    // p3 (JP) has higher PP=250.0 so global order is p3 (#1), p2 (#2), p1 (#3);
+    // TH country order is p2 (#1), p1 (#2); JP is p3 (#1).
+    let mk = |uid: i64, score: i64, mods: i64, pp: f64, verif: &str| NewScoreInput {
+        user_id: uid,
+        beatmap_md5: md5.to_string(),
+        mode: 0,
+        score,
+        max_combo: 100,
+        count_300: 95,
+        count_100: 5,
+        count_50: 0,
+        count_miss: 0,
+        count_katu: 0,
+        count_geki: 0,
+        perfect: false,
+        mods,
+        grade: "S".to_string(),
+        accuracy: 98.0,
+        pp,
+        passed: true,
+        beatmap_ranked: true,
+        verification_status: verif.to_string(),
+        replay_hash: None,
+    };
+    db.save_score_and_update_stats(&mk(p1.id, 100_000, 0, 200.0, "simulated_verified"))
+        .await
+        .unwrap();
+    db.save_score_and_update_stats(&mk(p2.id, 200_000, 0, 200.0, "simulated_verified"))
+        .await
+        .unwrap();
+    db.save_score_and_update_stats(&mk(p3.id, 150_000, 0, 250.0, "simulated_verified"))
+        .await
+        .unwrap();
+
+    for (uid, exp_g, exp_c) in [
+        (p3.id, Some(1), Some(1)),
+        (p2.id, Some(2), Some(1)),
+        (p1.id, Some(3), Some(2)),
+        (unranked.id, None, None),
+    ] {
+        let g = db.get_global_rank(uid, 0).await.unwrap();
+        let c = db.get_country_rank(uid, 0, false).await.unwrap();
+        let both = db
+            .get_global_and_country_ranks(uid, 0, false)
+            .await
+            .unwrap();
+        assert_eq!((g, c), (exp_g, exp_c));
+        assert_eq!(both, (exp_g, exp_c));
+    }
+
+    // Standard Relax PB reselection flips when PP flips while Vanilla keeps higher score.
+    let rx_low_score = db
+        .save_score_and_update_stats(&mk(p1.id, 110_000, 128, 150.0, "cursor_simulated"))
+        .await
+        .unwrap();
+    let rx_high_score = db
+        .save_score_and_update_stats(&mk(p1.id, 220_000, 128, 160.0, "cursor_simulated"))
+        .await
+        .unwrap();
+    assert_eq!(
+        db.get_global_and_country_ranks(p1.id, 0, true)
+            .await
+            .unwrap(),
+        (Some(1), Some(1))
+    );
+    // Flip PP so rx_low_score now beats rx_high_score.
+    let applied = db
+        .apply_pp_recalc(
+            md5,
+            &[
+                (rx_low_score.score_id, 300.0),
+                (rx_high_score.score_id, 140.0),
+            ],
+        )
+        .await
+        .unwrap();
+    assert!(applied);
+    let statuses: Vec<(i64, i64)> =
+        sqlx::query_as("SELECT id, status FROM scores WHERE id IN (?1, ?2) ORDER BY id ASC")
+            .bind(rx_low_score.score_id)
+            .bind(rx_high_score.score_id)
+            .fetch_all(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        statuses,
+        vec![(rx_low_score.score_id, 2), (rx_high_score.score_id, 1)]
+    );
+
+    db.pool.close().await;
+    let _ = std::fs::remove_file(&tmp_db);
+    let _ = std::fs::remove_file(format!("{}-wal", tmp_db.display()));
+    let _ = std::fs::remove_file(format!("{}-shm", tmp_db.display()));
+}
