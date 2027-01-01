@@ -32,6 +32,11 @@ export default function App() {
     issuedResetToken,
     setIssuedResetToken,
     adminUsers,
+    adminUsersQuery,
+    adminUsersMeta,
+    adminUsersLoading,
+    updateAdminUsersQuery,
+    setAdminUsersPage,
     auditLog,
     beatmaps,
     adminStatus,
@@ -117,6 +122,11 @@ export default function App() {
               isOwner={isOwner}
               currentUserId={currentUser?.id ?? null}
               adminUsers={adminUsers}
+              adminUsersQuery={adminUsersQuery}
+              adminUsersMeta={adminUsersMeta}
+              adminUsersLoading={adminUsersLoading}
+              onAdminUsersQueryChange={updateAdminUsersQuery}
+              onAdminUsersPageChange={setAdminUsersPage}
               auditLog={auditLog}
               onRestrictChange={handleRestrictChange}
               beatmaps={beatmaps}

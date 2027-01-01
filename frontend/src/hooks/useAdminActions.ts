@@ -1,9 +1,16 @@
-import { useCallback, useState } from "react";
+import { useCallback, useRef, useState } from "react";
 import { adminBusyLabel, adminHttpErrorMessage, isExpiredSessionStatus } from "../admin";
 import { fetchAuditLog, readResponseJson, restrictUser } from "../api";
+import {
+  DEFAULT_ADMIN_USERS_QUERY,
+  buildAdminUsersUrl,
+  normalizeAdminUsersPage,
+} from "../api/admin.ts";
 import type {
   AdminBusy,
   AdminStatus,
+  AdminUsersPage,
+  AdminUsersQuery,
   AuditLogEntry,
   AuthUser,
   BeatmapRow,
@@ -30,17 +37,103 @@ export function useAdminActions({
     token: string;
   } | null>(null);
   const [adminUsers, setAdminUsers] = useState<AuthUser[]>([]);
+  const [adminUsersQuery, setAdminUsersQuery] = useState<AdminUsersQuery>(DEFAULT_ADMIN_USERS_QUERY);
+  const adminUsersQueryRef = useRef<AdminUsersQuery>(DEFAULT_ADMIN_USERS_QUERY);
+  const [adminUsersMeta, setAdminUsersMeta] = useState({
+    total: 0,
+    page: 1,
+    limit: DEFAULT_ADMIN_USERS_QUERY.limit,
+    totalPages: 1,
+  });
+  const [adminUsersLoading, setAdminUsersLoading] = useState(false);
+  const usersReqSeqRef = useRef(0);
   const [auditLog, setAuditLog] = useState<AuditLogEntry[]>([]);
   const [beatmaps, setBeatmaps] = useState<BeatmapRow[]>([]);
   const [adminStatus, setAdminStatus] = useState<AdminStatus | null>(null);
   const [adminBusy, setAdminBusy] = useState<AdminBusy>(null);
 
+  const loadAdminUsers = useCallback(
+    async (activeToken: string, nextQuery?: AdminUsersQuery) => {
+      if (!activeToken) return;
+      const query = nextQuery ?? adminUsersQueryRef.current;
+      const seq = ++usersReqSeqRef.current;
+      setAdminUsersLoading(true);
+      try {
+        const uRes = await fetch(buildAdminUsersUrl(query), {
+          headers: { Authorization: `Bearer ${activeToken}` },
+        });
+        if (seq !== usersReqSeqRef.current) return;
+        if (isExpiredSessionStatus(uRes.status)) {
+          clearSession("Your session expired. Please log in again.");
+          return;
+        }
+        if (uRes.status === 403) {
+          setAdminUsers([]);
+          setAdminUsersMeta({ total: 0, page: 1, limit: query.limit, totalPages: 1 });
+          setAdminStatus({
+            tone: "error",
+            text: "Access denied. Staff permissions may have changed.",
+          });
+          void loadMe(activeToken);
+          return;
+        }
+        if (uRes.ok) {
+          const payload = await readResponseJson<AdminUsersPage | AuthUser[]>(uRes);
+          if (seq !== usersReqSeqRef.current || !payload) return;
+          const normalized = normalizeAdminUsersPage(payload, query);
+          setAdminUsers(normalized.items);
+          setAdminUsersMeta({
+            total: normalized.total,
+            page: normalized.page,
+            limit: normalized.limit,
+            totalPages: normalized.total_pages,
+          });
+        }
+      } catch {
+        // Ignore transient staff user fetch error
+      } finally {
+        if (seq === usersReqSeqRef.current) setAdminUsersLoading(false);
+      }
+    },
+    [clearSession, loadMe],
+  );
+
+  const updateAdminUsersQuery = useCallback(
+    (patch: Partial<Omit<AdminUsersQuery, "page">>) => {
+      const next: AdminUsersQuery = {
+        ...adminUsersQueryRef.current,
+        ...patch,
+        page: 1,
+      };
+      adminUsersQueryRef.current = next;
+      setAdminUsersQuery(next);
+      if (token) void loadAdminUsers(token, next);
+    },
+    [loadAdminUsers, token],
+  );
+
+  const setAdminUsersPage = useCallback(
+    (page: number) => {
+      const clamped = Math.max(1, page);
+      const next: AdminUsersQuery = {
+        ...adminUsersQueryRef.current,
+        page: clamped,
+      };
+      adminUsersQueryRef.current = next;
+      setAdminUsersQuery(next);
+      if (token) void loadAdminUsers(token, next);
+    },
+    [loadAdminUsers, token],
+  );
+
   const loadStaffData = useCallback(
     async (activeToken: string) => {
       if (!activeToken) return;
       try {
+        const query = adminUsersQueryRef.current;
+        const seq = ++usersReqSeqRef.current;
         const [uRes, bRes] = await Promise.all([
-          fetch("/api/admin/users", {
+          fetch(buildAdminUsersUrl(query), {
             headers: { Authorization: `Bearer ${activeToken}` },
           }),
           fetch("/api/beatmaps"),
@@ -49,9 +142,28 @@ export function useAdminActions({
           clearSession("Your session expired. Please log in again.");
           return;
         }
-        if (uRes.ok) {
-          const users = await readResponseJson<AuthUser[]>(uRes);
-          if (Array.isArray(users)) setAdminUsers(users);
+        if (uRes.status === 403 && seq === usersReqSeqRef.current) {
+          setAdminUsers([]);
+          setAdminUsersMeta({ total: 0, page: 1, limit: query.limit, totalPages: 1 });
+          setAdminStatus({
+            tone: "error",
+            text: "Access denied. Staff permissions may have changed.",
+          });
+          void loadMe(activeToken);
+          return;
+        }
+        if (uRes.ok && seq === usersReqSeqRef.current) {
+          const payload = await readResponseJson<AdminUsersPage | AuthUser[]>(uRes);
+          if (payload) {
+            const normalized = normalizeAdminUsersPage(payload, query);
+            setAdminUsers(normalized.items);
+            setAdminUsersMeta({
+              total: normalized.total,
+              page: normalized.page,
+              limit: normalized.limit,
+              totalPages: normalized.total_pages,
+            });
+          }
         }
         if (bRes.ok) {
           const rows = await readResponseJson<BeatmapRow[]>(bRes);
@@ -70,7 +182,7 @@ export function useAdminActions({
         // Ignore transient staff panel error
       }
     },
-    [clearSession],
+    [clearSession, loadMe],
   );
 
   async function handleRoleChange(userId: number, role: RoleName) {
@@ -394,6 +506,16 @@ export function useAdminActions({
   }
 
   function resetAdminState() {
+    usersReqSeqRef.current++;
+    adminUsersQueryRef.current = DEFAULT_ADMIN_USERS_QUERY;
+    setAdminUsersQuery(DEFAULT_ADMIN_USERS_QUERY);
+    setAdminUsersMeta({
+      total: 0,
+      page: 1,
+      limit: DEFAULT_ADMIN_USERS_QUERY.limit,
+      totalPages: 1,
+    });
+    setAdminUsersLoading(false);
     setAdminUsers([]);
     setAuditLog([]);
     setBeatmaps([]);
@@ -408,6 +530,11 @@ export function useAdminActions({
     issuedResetToken,
     setIssuedResetToken,
     adminUsers,
+    adminUsersQuery,
+    adminUsersMeta,
+    adminUsersLoading,
+    updateAdminUsersQuery,
+    setAdminUsersPage,
     auditLog,
     beatmaps,
     adminStatus,

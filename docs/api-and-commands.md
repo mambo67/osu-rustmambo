@@ -180,20 +180,21 @@ Send the web session token as `Authorization: Bearer <token>`.
 | `POST /api/admin/pp-jobs` | Owner | Start a background run with `{}`. Returns `202` with the job ID. Optional `fetch_missing` defaults to false. To retry a subset, send `{"job_id":"…","retry":"failed"}` or use `"missing"`. |
 | `POST /api/admin/pp-jobs/{id}/cancel` | Owner | Stop a dashboard run after the current beatmap. A stale ID, a finished job or a non-dashboard run returns `409`. |
 | `GET /api/admin/pp-jobs/history` | Owner | Last ten bulk run summaries from the database audit log, newest first. |
-| `POST /api/admin/recalculate-all-pp` | Owner | Recompute PP across all Ranked/Approved beatmaps with eligible scores using the Akatsuki-parity calculators (Vanilla `rosu-pp` v4 classic stable with `legacy_total_score` + mode conversion, Standard Relax `akatsuki-pp` `osu_2019`, other Relax/Autopilot `akatsuki-pp`). Optional JSON `{fetch_missing: false\|true}`; updates each beatmap atomically without holding DB write locks during CPU calculation, records an audit row, and returns `409` while another bulk run is active. Also available offline via `--recalc-all-pp` |
+| `POST /api/admin/recalculate-all-pp` | Owner | Recompute PP across all Ranked/Approved beatmaps with eligible scores using the Akatsuki-parity calculators (Vanilla `rosu-pp` v4 classic stable with `legacy_total_score` + mode conversion, Standard Relax `akatsuki-pp` `osu_2019`, other Relax/Autopilot `akatsuki-pp`). Optional JSON `{fetch_missing: false\|true}`; fails closed if the start audit log write fails, updates each beatmap atomically without holding DB write locks during CPU calculation, separates `maps_skipped_inflight` from `maps_skipped_status_changed`, records a completion audit row, and returns `409` while another bulk run is active. Also available offline via `--recalc-all-pp` |
 | `GET /api/admin/rank-requests` | Admin/Owner | List beatmap rank requests (`status=pending` or `all`, `limit` 1..=100) |
 | `POST /api/admin/rank-requests/{id}/resolve` | Admin/Owner | Approve (updates map status, records audit log, triggers PP recalc for Ranked/Approved) or reject a rank request |
 | `GET /api/admin/flags` | Admin/Owner | List flag-only anti-cheat heuristic flags (`status=pending` or `all`, `limit` 1..=100) for manual review |
 | `POST /api/admin/flags/{id}/resolve` | Admin/Owner | Dismiss a flag or restrict the flagged player (blocks BanchoBot/self/Owner; audited; kicks active sessions) |
-| `GET /api/admin/users` | Admin/Owner | List accounts for the Staff panel |
+| `GET /api/admin/users` | Admin/Owner | Paginated user listing (`{items, total, page, limit, offset, total_pages}`) for the Staff panel with optional `q` (username or `#id`), `role`, `restricted`, `page`, `limit` (`1..=100`, default `25`), and `offset` filters; omits `email` and `bio` and returns `Cache-Control: private, no-store` |
+| `GET /api/admin/users/{id}` | Admin/Owner | Private detail lookup for a single non-bot account including `email` and `bio` with `Cache-Control: private, no-store` |
 | `PATCH /api/admin/users/{id}/role` | Owner | Change a user's role |
 | `PATCH /api/admin/users/{id}/restrict` | Admin/Owner | Restrict or unrestrict a player (cannot target BanchoBot, yourself, or Owners); kicks active Bancho/multiplayer/spectator sessions |
-| `GET /api/admin/audit` | Admin/Owner | List recent admin audit log entries (role changes, restrict/unrestrict, beatmap status overrides) |
-| `POST /api/admin/users/{id}/reset-token` | Admin/Owner | Issue a single-use 1-hour password reset token for a user (disallows BanchoBot; Admins cannot reset Admins/Owners; audited) |
-| `PUT /api/admin/announcement` | Admin/Owner | Set (`message`) or clear (`null`/empty) the live homepage announcement banner and broadcast via Bancho (audited) |
-| `POST /api/admin/invites` | Admin/Owner | Create an invite code (`max_uses` 1..=100, `expires_in_hours` 1..=720; audited) |
-| `GET /api/admin/invites` | Admin/Owner | List invite codes and their usage/revocation status |
-| `DELETE /api/admin/invites/{code}` | Admin/Owner | Revoke an invite code (audited) |
+| `GET /api/admin/audit` | Admin/Owner | List recent admin audit log entries (`Cache-Control: private, no-store`; invite codes and reset tokens are redacted to deterministic `sha256:<12>` refs) |
+| `POST /api/admin/users/{id}/reset-token` | Admin/Owner | Issue a single-use 1-hour password reset token for a user (disallows BanchoBot; Admins cannot reset Admins/Owners; atomic with redacted audit log; `private, no-store`) |
+| `PUT /api/admin/announcement` | Admin/Owner | Set (`message`) or clear (`null`/empty) the live homepage announcement banner and broadcast via Bancho only after atomic DB + audit commit |
+| `POST /api/admin/invites` | Admin/Owner | Create an invite code (`max_uses` 1..=100, `expires_in_hours` 1..=720; atomic with redacted `sha256:<12>` audit ref; `private, no-store`) |
+| `GET /api/admin/invites` | Admin/Owner | List invite codes and their usage/revocation status (`Cache-Control: private, no-store`) |
+| `DELETE /api/admin/invites/{code}` | Admin/Owner | Revoke an invite code (atomic with redacted `sha256:<12>` audit ref) |
 | `PATCH /api/admin/beatmaps/{md5}/status` | Admin/Owner | Override a cached beatmap's ranked status |
 
 ### PP calculation (Akatsuki parity)

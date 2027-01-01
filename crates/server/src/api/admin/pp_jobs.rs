@@ -218,7 +218,7 @@ impl Run {
             let job = current.as_mut().unwrap();
             job.processed += 1;
             job.current_map = None;
-            if !matches!(outcome, Outcome::StatusChanged) {
+            if !matches!(outcome, Outcome::StatusChanged | Outcome::AlreadyInflight) {
                 failed.remove(&md5);
                 mismatch.remove(&md5);
                 missing.remove(&md5);
@@ -229,6 +229,7 @@ impl Run {
                     job.summary.scores_updated += count;
                 }
                 Outcome::StatusChanged => job.summary.maps_skipped_status_changed += 1,
+                Outcome::AlreadyInflight => job.summary.maps_skipped_inflight += 1,
                 Outcome::NoScores => (),
                 Outcome::MissingFile => {
                     job.summary.maps_skipped_missing_file += 1;
@@ -277,13 +278,14 @@ impl Run {
         };
         let details = format!(
             "maps_scanned={} maps_updated={} scores_updated={} missing={} status_changed={} \
-             failed={} fetch_missing={} status={status} processed={processed} scope={scope} \
+             inflight={} failed={} fetch_missing={} status={status} processed={processed} scope={scope} \
              job={} parent={}",
             summary.maps_scanned,
             summary.maps_updated,
             summary.scores_updated,
             summary.maps_skipped_missing_file,
             summary.maps_skipped_status_changed,
+            summary.maps_skipped_inflight,
             summary.maps_failed,
             self.request.fetch_missing,
             self.id,
@@ -307,7 +309,7 @@ impl Run {
 
 async fn recalc_map(state: &AppState, id: i64, md5: &str, fetch_missing: bool) -> Outcome {
     if !state.pp_recalc_inflight.insert(md5.to_owned()) {
-        return Outcome::StatusChanged;
+        return Outcome::AlreadyInflight;
     }
     let _map_guard = MapRecalcGuard {
         inflight: state.pp_recalc_inflight.clone(),
@@ -329,7 +331,7 @@ pub(crate) async fn execute_bulk_pp_recalc(
     actor_id: i64,
     fetch_missing: bool,
 ) -> Result<BulkPpRecalcSummary, Failure> {
-    Run::reserve(
+    let run = Run::reserve(
         state,
         actor_id,
         Start {
@@ -337,9 +339,20 @@ pub(crate) async fn execute_bulk_pp_recalc(
             ..Default::default()
         },
         false,
-    )?
-    .execute()
-    .await
+    )?;
+    let details = format!("scope=all fetch_missing={fetch_missing}");
+    if let Err(error) = state
+        .db
+        .insert_audit_log(actor_id, "start_pp_job", "scores", &run.id, &details)
+        .await
+    {
+        tracing::error!(error = %error, "start PP audit failed");
+        return Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal server error".into(),
+        ));
+    }
+    run.execute().await
 }
 
 pub async fn pp_status(State(state): State<AppState>, headers: HeaderMap) -> Response {
@@ -417,7 +430,7 @@ pub async fn cancel_pp_job(
     if !tracker(&state).cancel(&id) {
         return json_error(StatusCode::CONFLICT, "No matching active dashboard run");
     }
-    if let Err(e) = state
+    let audit_failed = if let Err(e) = state
         .db
         .insert_audit_log(
             actor.id,
@@ -429,8 +442,11 @@ pub async fn cancel_pp_job(
         .await
     {
         tracing::error!("PP cancellation audit failed: {e}");
-    }
-    Json(serde_json::json!({"id":id})).into_response()
+        true
+    } else {
+        false
+    };
+    Json(serde_json::json!({"id": id, "audit_failed": audit_failed})).into_response()
 }
 
 impl Tracker {

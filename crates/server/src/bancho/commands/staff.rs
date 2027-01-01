@@ -207,14 +207,18 @@ pub(super) async fn cmd_alert(ctx: &CommandCtx<'_>, args: &[String]) -> String {
     if msg.chars().count() > 300 || msg.chars().any(char::is_control) {
         return "Alert must be at most 300 printable characters.".to_string();
     }
-    let mut w = PacketWriter::new();
-    w.write_notification(&msg);
-    ctx.state.broadcast_except(None, &w.finish());
-    let _ = ctx
+    if let Err(e) = ctx
         .state
         .db
         .insert_audit_log(ctx.user_id as i64, "bancho_alert", "server", "all", &msg)
-        .await;
+        .await
+    {
+        warn!("failed to record bancho_alert audit: {e}");
+        return "Failed to record audit log; alert not sent.".to_string();
+    }
+    let mut w = PacketWriter::new();
+    w.write_notification(&msg);
+    ctx.state.broadcast_except(None, &w.finish());
     "Alert sent.".to_string()
 }
 
@@ -233,10 +237,7 @@ pub(super) async fn cmd_alertuser(ctx: &CommandCtx<'_>, args: &[String]) -> Stri
     let Some(target_id) = ctx.state.find_online_user_id(target_name) else {
         return "Could not find a user by that name.".to_string();
     };
-    let mut w = PacketWriter::new();
-    w.write_notification(&msg);
-    ctx.state.enqueue_for_user(target_id, &w.finish());
-    let _ = ctx
+    if let Err(e) = ctx
         .state
         .db
         .insert_audit_log(
@@ -246,7 +247,14 @@ pub(super) async fn cmd_alertuser(ctx: &CommandCtx<'_>, args: &[String]) -> Stri
             &target_id.to_string(),
             &msg,
         )
-        .await;
+        .await
+    {
+        warn!("failed to record bancho_alert_user audit: {e}");
+        return "Failed to record audit log; alert not sent.".to_string();
+    }
+    let mut w = PacketWriter::new();
+    w.write_notification(&msg);
+    ctx.state.enqueue_for_user(target_id, &w.finish());
     "Alert sent.".to_string()
 }
 
@@ -261,21 +269,13 @@ pub(super) async fn cmd_announce(ctx: &CommandCtx<'_>, content: &str) -> String 
     if msg.is_empty() {
         "Usage: !announce <message> | !announce clear".to_string()
     } else if msg.eq_ignore_ascii_case("clear") {
-        match ctx.state.db.set_live_announcement(None).await {
-            Ok(()) => {
-                let _ = ctx
-                    .state
-                    .db
-                    .insert_audit_log(
-                        ctx.user_id as i64,
-                        "clear_announcement",
-                        "server",
-                        "live_announcement",
-                        "",
-                    )
-                    .await;
-                "Live announcement cleared.".to_string()
-            }
+        match ctx
+            .state
+            .db
+            .set_live_announcement_with_audit(ctx.user_id as i64, None)
+            .await
+        {
+            Ok(()) => "Live announcement cleared.".to_string(),
             Err(e) => {
                 warn!("failed to clear live announcement: {e}");
                 "Failed to clear announcement.".to_string()
@@ -284,19 +284,13 @@ pub(super) async fn cmd_announce(ctx: &CommandCtx<'_>, content: &str) -> String 
     } else if msg.chars().count() > 300 || msg.chars().any(char::is_control) {
         "Announcement must be at most 300 printable characters.".to_string()
     } else {
-        match ctx.state.db.set_live_announcement(Some(msg)).await {
+        match ctx
+            .state
+            .db
+            .set_live_announcement_with_audit(ctx.user_id as i64, Some(msg))
+            .await
+        {
             Ok(()) => {
-                let _ = ctx
-                    .state
-                    .db
-                    .insert_audit_log(
-                        ctx.user_id as i64,
-                        "set_announcement",
-                        "server",
-                        "live_announcement",
-                        msg,
-                    )
-                    .await;
                 let mut nw = PacketWriter::new();
                 nw.write_notification(&format!("[Announcement] {msg}"));
                 ctx.state.broadcast_except(None, &nw.finish());
