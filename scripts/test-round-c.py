@@ -147,7 +147,7 @@ class Preparation(unittest.TestCase):
                 text = text.replace(expected, pins[name])
             self.script = self.root / self.script.name
             self.script.write_text(text)
-            for name in ("rollback-preflight.py", "recovery_schema.py"):
+            for name in ("rollback-preflight.py", "recovery_schema.py", "recovery_identity.py"):
                 shutil.copyfile(HERE / name, self.root / name)
         else:
             for name in ("deploy-plan.sh", "rollback-preflight.py", "recovery_schema.py"):
