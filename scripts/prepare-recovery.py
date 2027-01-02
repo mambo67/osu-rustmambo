@@ -79,8 +79,8 @@ RELEASE_NAME="v0.4.20"
 '''
 # Populate only after reviewing the published Linux artifact and its immutable commit.
 # No environment or command-line overrides are permitted.
-RELEASE_0421_SHA = ""
-RELEASE_0421_COMMIT = ""
+RELEASE_0421_SHA = "b945facda6289c231003f593f69153bd550830c353e5e80026a95b6975502130"
+RELEASE_0421_COMMIT = "14b3472a4490ddab129e87f65423619cadef8cb7"
 
 
 def reviewed_421():
