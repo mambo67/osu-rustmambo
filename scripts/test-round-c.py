@@ -266,6 +266,35 @@ class Routes(unittest.TestCase):
         fallback.symlink_to(candidate)
         self.select("deploy", 2, **args)
 
+    def test_release_421_requires_review_and_stable_420(self):
+        policy = runpy.run_path(str(HERE / "prepare-recovery.py"))
+        routes = policy["release_routes"]
+        digest = hashlib.sha256(b"candidate").hexdigest()
+        with patch.dict(routes.__globals__, RELEASE_0421_SHA="", RELEASE_0421_COMMIT=""):
+            with self.assertRaises(policy["PrepareError"]):
+                routes("v0.4.21")
+        with patch.dict(routes.__globals__, RELEASE_0421_SHA=digest, RELEASE_0421_COMMIT="1"*40):
+            with self.assertRaises(policy["PrepareError"]):
+                routes("v0.4.21")
+        with patch.dict(routes.__globals__, reviewed_421=lambda: (digest, "1"*40)):
+            self.routes = routes("v0.4.21")
+        self.routes = self.routes.replace("a4f33ccdc61e53cc8c35c28fa4a3554f8b9290b86ac223579e2eeb48f16da009",
+                                          hashlib.sha256(b"stable").hexdigest())
+        fallback = self.root / "rollback/stable-c951c47"
+        self.live.write_bytes(b"candidate")
+        self.select("rollback", 2)
+        fallback.write_bytes(b"stable")
+        fallback.chmod(0o700)
+        self.assertEqual(self.select("rollback", 0), str(fallback))
+        self.live.write_bytes(b"stable")
+        candidate = self.root / "candidate"
+        candidate.write_bytes(b"candidate")
+        args = dict(NEW_BIN=str(candidate), EXPECTED_NEW_SHA=digest)
+        self.select("check", 2, **args, EXPECTED_NEW_COMMIT="2"*40)
+        self.assertEqual(self.select("check", 0, **args, EXPECTED_NEW_COMMIT="1"*40), str(candidate))
+        fallback.write_bytes(b"tampered")
+        self.select("check", 2, **args, EXPECTED_NEW_COMMIT="1"*40)
+
     def test_release_rollback_uses_419(self):
         self.routes = runpy.run_path(str(HERE / "prepare-recovery.py"))["release_routes"]("v0.4.20")
         for data, pin in (

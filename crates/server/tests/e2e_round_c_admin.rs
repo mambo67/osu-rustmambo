@@ -359,6 +359,32 @@ async fn c1_admin_audit_atomic_no_secret_leak_and_complete_coverage() {
         .await
         .unwrap();
 
+    sqlx::query(
+        "CREATE TRIGGER skip_log BEFORE INSERT ON admin_audit_logs BEGIN SELECT RAISE(IGNORE); END",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let response = client
+        .post(format!("{}/api/admin/invites", env.base_url))
+        .bearer_auth(&owner_tok)
+        .json(&serde_json::json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 500);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM invite_codes")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        invites_before
+    );
+    sqlx::query("DROP TRIGGER skip_log")
+        .execute(&pool)
+        .await
+        .unwrap();
+
     // Block all audit inserts with a SQLite trigger and verify atomic rollback + HTTP 500.
     sqlx::query(
         "CREATE TRIGGER block_audit_test BEFORE INSERT ON admin_audit_logs

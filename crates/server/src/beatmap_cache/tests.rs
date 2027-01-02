@@ -553,3 +553,45 @@ async fn osu_md5_fallback_and_stale_cache_refetch() {
     );
     let _ = std::fs::remove_dir_all(&base_dir);
 }
+
+#[tokio::test]
+async fn bulk_sync_rejects_intervening_status_change_before_publishing_files() {
+    let (state, dir) = negative_cache_test_state("sync_conflict").await;
+    let md5 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let body = sample_mirror_body(md5);
+    let record = build_beatmap_record(md5, serde_json::from_str(&body).unwrap());
+    state.db.upsert_beatmap(&record).await.unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mirrors = [format!("http://{}", listener.local_addr().unwrap())];
+    let mirror = async {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut request = [0; 1024];
+        assert!(socket.read(&mut request).await.unwrap() > 0);
+        // This write must finish while the mirror response is still outstanding.
+        state.db.update_beatmap_status(md5, 5).await.unwrap();
+        let reply = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        socket.write_all(reply.as_bytes()).await.unwrap();
+    };
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(sync_from_mirrors(&state, 1, None, &mirrors), mirror)
+    })
+    .await
+    .unwrap();
+    assert!(matches!(result, Err(osu_aio_core::CoreError::Validation(msg)) if msg == "conflict"));
+    assert_eq!(
+        state
+            .db
+            .get_beatmap_by_md5(md5)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        5
+    );
+    assert!(state.db.list_audit_logs(10).await.unwrap().is_empty());
+    assert!(!cached_osu_path(&state.config.data_dir, record.id).exists());
+    let _ = std::fs::remove_dir_all(dir);
+}

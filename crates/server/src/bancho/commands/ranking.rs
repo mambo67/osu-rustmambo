@@ -131,30 +131,24 @@ pub(super) async fn cmd_sync(ctx: &CommandCtx<'_>) -> String {
     } else if ctx.current_md5.is_empty() {
         "Select a beatmap in osu! first, then run !sync.".to_string()
     } else {
-        match crate::beatmap_cache::fetch_and_store_beatmap_by_md5(ctx.state, &ctx.current_md5)
-            .await
+        match crate::beatmap_cache::sync_beatmaps(
+            ctx.state,
+            ctx.user_id as i64,
+            Some(&ctx.current_md5),
+        )
+        .await
         {
-            Some((bm, _)) => {
-                if let Err(e) = ctx
-                    .state
-                    .db
-                    .insert_audit_log(
-                        ctx.user_id as i64,
-                        "sync_beatmaps",
-                        "beatmap",
-                        &bm.md5,
-                        "synced=1",
-                    )
-                    .await
-                {
-                    tracing::warn!("failed to record !sync audit log: {e}");
-                }
-                format!(
+            Ok((maps, _)) => match maps.first() {
+                Some(bm) => format!(
                     "Synced {} - {} [{}] (status={})",
                     bm.artist, bm.title, bm.version, bm.status
-                )
+                ),
+                None => "Beatmap not found on Bancho mirror.".to_string(),
+            },
+            Err(e) => {
+                tracing::warn!("failed to sync beatmap: {e}");
+                "Beatmap sync failed.".to_string()
             }
-            None => "Beatmap not found on Bancho mirror.".to_string(),
         }
     }
 }

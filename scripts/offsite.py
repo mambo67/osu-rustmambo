@@ -114,6 +114,19 @@ def verify_database(path):
     return level
 
 
+def read_recipient(path):
+    text = path.read_text()
+    require("AGE-SECRET-KEY" not in text)
+    keys = [line.strip() for line in text.splitlines()
+            if line.strip() and not line.lstrip().startswith("#")]
+    require(len(keys) == 1 and re.fullmatch("age1[a-z0-9]+", keys[0]))
+    return keys[0]
+
+
+def source_fingerprint(recipient, manifests):
+    return hashlib.sha256(recipient.encode() + b"".join(manifests)).hexdigest()
+
+
 def remote_root(args):
     require(re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_-]*", args.remote))
     require(all(re.fullmatch(r"[a-zA-Z0-9_][-a-zA-Z0-9_.]*", part)
@@ -203,12 +216,8 @@ class Upload:
         minimum = int(os.getenv("MIN_KEEP", "7"))
         require(days > 0 and minimum > 0)
         self.phase = "recipient"
-        text = Path(os.environ["RECIPIENT_FILE"]).read_text()
-        require("AGE-SECRET-KEY" not in text)
-        keys = [line.strip() for line in text.splitlines()
-                if line.strip() and not line.lstrip().startswith("#")]
-        require(len(keys) == 1 and re.fullmatch("age1[a-z0-9]+", keys[0]))
-        run("age", "-r", keys[0])  # Let age validate its native recipient formats on empty input.
+        recipient = read_recipient(Path(os.environ["RECIPIENT_FILE"]))
+        run("age", "-r", recipient)  # Let age validate its native recipient formats on empty input.
 
         self.phase = "snapshot"
         root = ROOT / "daily-backups"
@@ -233,7 +242,7 @@ class Upload:
             target = f"{remote}/{stamp}"
             # A local receipt also detects replacement of both remote files or
             # changes in the source snapshot, extras or encryption recipient.
-            fingerprint = hashlib.sha256(keys[0].encode() + b"".join(manifests.values())).hexdigest()
+            fingerprint = source_fingerprint(recipient, manifests.values())
             receipt = STATE / (hashlib.sha256(target.encode()).hexdigest() + ".json")
             if stamp in stamps(remote, missing_ok=True) and not args.force:
                 self.phase = "verify-existing"
@@ -255,7 +264,7 @@ class Upload:
         with tarfile.open(bundle, "w:gz") as tar:
             tar.add(payload, arcname=".")
         self.phase = "encrypt"
-        run("age", "-r", keys[0], "-o", out / name, bundle)
+        run("age", "-r", recipient, "-o", out / name, bundle)
         bundle.unlink()
         shutil.rmtree(payload)
         checksum = digest(out / name)

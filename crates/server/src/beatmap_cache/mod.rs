@@ -343,25 +343,92 @@ async fn ensure_beatmap_by_id_inner(
     Some((record, osu_path))
 }
 
-/// Fetches fresh beatmap metadata by MD5 from Bancho mirrors and updates SQLite.
-///
-/// This is the manual-refresh entry point (Bancho `!sync`, admin beatmap
-/// sync): it **bypasses** the negative cache so an explicit re-sync always
-/// re-queries the mirrors. A fresh failure still refreshes the negative
-/// entry afterwards, and a successful fetch stored in the DB evicts both
-/// the `md5:<md5>` and `id:<beatmap_id>` negative entries.
-pub async fn fetch_and_store_beatmap_by_md5(
+/// Manual sync bypasses negative entries. Only publish files after the audited commit.
+pub async fn sync_beatmaps(
+    state: &AppState,
+    actor_id: i64,
+    requested: Option<&str>,
+) -> Result<(Vec<BeatmapRecord>, usize), osu_aio_core::CoreError> {
+    sync_from_mirrors(state, actor_id, requested, &state.config.valid_mirrors()).await
+}
+
+async fn sync_from_mirrors(
+    state: &AppState,
+    actor_id: i64,
+    requested: Option<&str>,
+    mirrors: &[String],
+) -> Result<(Vec<BeatmapRecord>, usize), osu_aio_core::CoreError> {
+    let initial = if let Some(hash) = requested {
+        let md5 = hash.trim().to_ascii_lowercase();
+        state
+            .db
+            .get_beatmap_by_md5(&md5)
+            .await?
+            .map(|b| (md5, b.status))
+            .into_iter()
+            .collect()
+    } else {
+        state.db.beatmap_sync_statuses().await?
+    };
+    let hashes: Vec<_> = match requested {
+        Some(hash) => vec![hash.to_owned()],
+        None => initial.keys().cloned().collect(),
+    };
+    let selected = hashes.len();
+    let mut maps = Vec::new();
+    for hash in hashes {
+        let md5 = hash.trim().to_ascii_lowercase();
+        if md5.is_empty() {
+            continue;
+        }
+        let urls: Vec<_> = mirrors
+            .iter()
+            .map(|m| format!("{m}/api/v2/md5/{md5}"))
+            .collect();
+        if let Some(record) = fetch_metadata_by_md5(state, &md5, &urls).await {
+            maps.push(record);
+        }
+    }
+    if requested.is_some() && maps.is_empty() {
+        return Ok((maps, selected));
+    }
+    state
+        .db
+        .sync_beatmaps_with_audit(actor_id, requested.unwrap_or("all"), &maps, &initial)
+        .await?;
+    for record in &maps {
+        evict_map_negatives(state, record);
+        fetch_and_cache_osu_file_from_urls(
+            state,
+            record.id,
+            &osu_file_urls(mirrors, record.id),
+            true,
+            Some(&record.md5),
+        )
+        .await;
+    }
+    Ok((maps, selected))
+}
+
+fn evict_map_negatives(state: &AppState, record: &BeatmapRecord) {
+    state.negative_cache_evict(&md5_negative_key(&record.md5));
+    if record.id > 0 {
+        state.negative_cache_evict(&id_negative_key(record.id));
+    }
+}
+
+async fn fetch_metadata_by_md5(
     state: &AppState,
     md5: &str,
-) -> Option<(BeatmapRecord, Option<PathBuf>)> {
-    let md5 = md5.trim().to_ascii_lowercase();
-    let urls: Vec<String> = state
-        .config
-        .valid_mirrors()
-        .iter()
-        .map(|m| format!("{m}/api/v2/md5/{md5}"))
-        .collect();
-    fetch_and_store_beatmap_by_md5_inner(state, &md5, &urls, true).await
+    urls: &[String],
+) -> Option<BeatmapRecord> {
+    match fetch_mirror_metadata_from_urls(state, urls).await {
+        MirrorOutcome::Found(meta) => Some(build_beatmap_record(md5, meta)),
+        outcome @ (MirrorOutcome::NotFound | MirrorOutcome::TransientError) => {
+            state.negative_cache_put(md5_negative_key(md5), negative_kind(&outcome));
+            None
+        }
+    }
 }
 
 async fn fetch_and_store_beatmap_by_md5_inner(
@@ -379,15 +446,7 @@ async fn fetch_and_store_beatmap_by_md5_inner(
         return None;
     }
 
-    let meta = match fetch_mirror_metadata_from_urls(state, urls).await {
-        MirrorOutcome::Found(meta) => meta,
-        outcome @ (MirrorOutcome::NotFound | MirrorOutcome::TransientError) => {
-            state.negative_cache_put(md5_key, negative_kind(&outcome));
-            return None;
-        }
-    };
-    let record = build_beatmap_record(&md5, meta);
-
+    let record = fetch_metadata_by_md5(state, &md5, urls).await?;
     match state.db.upsert_beatmap(&record).await {
         Ok(()) => {
             info!(
@@ -396,10 +455,7 @@ async fn fetch_and_store_beatmap_by_md5_inner(
                 title = %format!("{} - {} [{}]", record.artist, record.title, record.version),
                 "Synced beatmap from Bancho mirror"
             );
-            state.negative_cache_evict(&md5_key);
-            if record.id > 0 {
-                state.negative_cache_evict(&id_negative_key(record.id));
-            }
+            evict_map_negatives(state, &record);
         }
         Err(e) => {
             warn!(md5, "failed to store beatmap metadata: {e}");

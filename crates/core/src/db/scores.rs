@@ -1821,13 +1821,14 @@ impl Database {
                 "scanned={scanned} promoted={promoted} skipped_missing_files={skipped_missing_files} failed_simulation={failed_simulation} affected_maps={}",
                 affected_maps.len()
             );
-            sqlx::query(
-                "INSERT INTO admin_audit_logs (actor_id, action, target_type, target_id, details)
-                 VALUES (?1, 'reverify_legacy_scores', 'scores', 'legacy_structural_only', ?2)",
+            Self::insert_audit_log_on_conn(
+                &mut tx,
+                actor_id,
+                "reverify_legacy_scores",
+                "scores",
+                "legacy_structural_only",
+                &details,
             )
-            .bind(actor_id)
-            .bind(details)
-            .execute(&mut *tx)
             .await?;
 
             Ok((promoted, affected_maps.len()))

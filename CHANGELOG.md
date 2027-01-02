@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.4.21 (unreleased)
+
+- Commit manual beatmap sync with its audit entry and reject a batch on a concurrent status change. Include all cached maps and report skipped lookups.
+- Keep staff details available when a user search fails. Clear stale rows, improve mobile tables and bind replay shortcuts when the timeline appears.
+- Include offline backup and replay flag diagnostics in Linux packages. Rehearse rollback against 0.4.19 and 0.4.20, keeping 0.4.21 disabled until artifact review.
+
 ## 0.4.20
 
 ### Features, hardening, audit integrity & performance

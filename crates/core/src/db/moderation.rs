@@ -224,7 +224,7 @@ impl Database {
         target_id: &str,
         details: &str,
     ) -> Result<(), CoreError> {
-        sqlx::query(
+        let result = sqlx::query(
             "INSERT INTO admin_audit_logs (actor_id, action, target_type, target_id, details)
              VALUES (?1, ?2, ?3, ?4, ?5)",
         )
@@ -235,6 +235,9 @@ impl Database {
         .bind(details)
         .execute(&mut *conn)
         .await?;
+        if result.rows_affected() != 1 {
+            return Err(sqlx::Error::RowNotFound.into());
+        }
         Ok(())
     }
 
@@ -323,18 +326,9 @@ impl Database {
         target_id: &str,
         details: &str,
     ) -> Result<(), CoreError> {
-        sqlx::query(
-            "INSERT INTO admin_audit_logs (actor_id, action, target_type, target_id, details)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-        )
-        .bind(actor_id)
-        .bind(action)
-        .bind(target_type)
-        .bind(target_id)
-        .bind(details)
-        .execute(&self.pool)
-        .await?;
-        Ok(())
+        let mut conn = self.pool.acquire().await?;
+        Self::insert_audit_log_on_conn(&mut conn, actor_id, action, target_type, target_id, details)
+            .await
     }
 
     pub async fn list_audit_logs(&self, limit: i64) -> Result<Vec<AdminAuditEntry>, CoreError> {
