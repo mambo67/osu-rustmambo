@@ -948,3 +948,119 @@ test("mid-session 403 on staff user pagination revokes panel state and reloads s
   await until(() => (doc.body.textContent ?? "").includes("Access denied. Staff permissions may have changed."));
   assert.match(staffSection(doc).textContent ?? "", /No players found\./);
 });
+
+test("StaffPanel filters anti-cheat flags by severity/type and auto-opens frametime stats in ReplayViewerModal", async (t) => {
+  const [, owner] = makeUsers();
+  let flagsStatus = 200;
+  let capturedSignal: AbortSignal | undefined;
+
+  const { doc, window } = app(t, (url, init) => {
+    if (url === "/api/auth/me") return Response.json({ user: owner });
+    if (url === "/api/admin/users") return Response.json([owner]);
+    if (url === "/api/admin/flags") {
+      capturedSignal = init?.signal as AbortSignal | undefined;
+      if (flagsStatus !== 200) {
+        return Response.json({ error: "boom" }, { status: flagsStatus });
+      }
+      return Response.json({
+        flags: [
+          {
+            id: 1,
+            score_id: 101,
+            user_id: 3,
+            username: "HighPlayer",
+            country: "TH",
+            user_restricted: false,
+            user_role: "player",
+            beatmap_md5: "00112233445566778899aabbccddeeff",
+            artist: "A",
+            title: "Timewarp Map",
+            version: "Insane",
+            mode: 0,
+            mods: 0,
+            pp: 200,
+            accuracy: 99,
+            max_combo: 100,
+            grade: "S",
+            has_replay: true,
+            flag_type: "timewarp_cadence",
+            severity: "high",
+            details: "fast",
+            status: "pending",
+            created_at: "2027-01-01 00:00:00",
+          },
+          {
+            id: 2,
+            score_id: 102,
+            user_id: 4,
+            username: "MedPlayer",
+            country: "TH",
+            user_restricted: false,
+            user_role: "player",
+            beatmap_md5: "00112233445566778899aabbccddeeff",
+            artist: "B",
+            title: "Jump Map",
+            version: "Hard",
+            mode: 0,
+            mods: 0,
+            pp: 100,
+            accuracy: 97,
+            max_combo: 50,
+            grade: "A",
+            has_replay: true,
+            flag_type: "cursor_teleport",
+            severity: "medium",
+            details: "jump",
+            status: "pending",
+            created_at: "2027-01-01 00:00:00",
+          },
+        ],
+      });
+    }
+    if (url === "/api/replays/101/data") {
+      return Response.json({
+        score: { id: 101, username: "HighPlayer", mode: 0 },
+        beatmap: {
+          circle_radius: 30,
+          approach_time_ms: 600,
+          mods: 0,
+          hit_objects: [{ x: 256, y: 192, time: 500, type: "circle" }],
+        },
+        frames: [
+          [0, 256, 192, 0],
+          [10, 256, 192, 1],
+          [20, 256, 192, 0],
+        ],
+      });
+    }
+    return undefined;
+  });
+
+  await until(() => (doc.body.textContent ?? "").includes("HighPlayer"));
+  assert.ok(capturedSignal, "loadQueues should pass AbortSignal");
+  assert.ok((doc.body.textContent ?? "").includes("MedPlayer"));
+
+  const sevSelect = doc.querySelector('select[aria-label="Filter flags by severity"]') as HTMLSelectElement;
+  const typeSelect = doc.querySelector('select[aria-label="Filter flags by type"]') as HTMLSelectElement;
+  setSelectValue(window, sevSelect, "high");
+  await until(() => !(doc.body.textContent ?? "").includes("MedPlayer"));
+  assert.ok((doc.body.textContent ?? "").includes("HighPlayer"));
+
+  setSelectValue(window, sevSelect, "all");
+  setSelectValue(window, typeSelect, "cursor_teleport");
+  await until(() => !(doc.body.textContent ?? "").includes("HighPlayer"));
+  assert.ok((doc.body.textContent ?? "").includes("MedPlayer"));
+
+  // Filter back to high and verify Inspect Replay auto-opens frametime stats panel.
+  setSelectValue(window, typeSelect, "timewarp_cadence");
+  await until(() => (doc.body.textContent ?? "").includes("HighPlayer"));
+  buttonByText(doc, "Inspect Replay")!.click();
+  await until(() => Boolean(doc.querySelector('[data-testid="frametime-panel"]')));
+
+  // Close modal and trigger queue load error -> role="alert" displays HTTP status.
+  window.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Escape" }));
+  await until(() => !doc.querySelector('[role="dialog"][aria-label="Replay viewer"]'));
+  flagsStatus = 500;
+  buttonByText(doc, "Dismiss")!.click();
+  await until(() => (doc.body.textContent ?? "").includes("Failed to load anti-cheat flags (HTTP 500)."));
+});
