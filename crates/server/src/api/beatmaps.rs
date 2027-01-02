@@ -152,54 +152,22 @@ pub async fn sync_beatmaps(
         Err(err_res) => return err_res,
     };
 
-    if let Some(md5) = q.md5.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        if !is_valid_md5(md5) {
-            return json_error(StatusCode::BAD_REQUEST, "invalid beatmap md5 format");
+    let requested = q.md5.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    if requested.is_some_and(|md5| !is_valid_md5(md5)) {
+        return json_error(StatusCode::BAD_REQUEST, "invalid beatmap md5 format");
+    }
+    match crate::beatmap_cache::sync_beatmaps(&state, actor.id, requested).await {
+        Err(osu_aio_core::CoreError::Validation(msg)) if msg == "conflict" =>
+            json_error(StatusCode::CONFLICT, "Beatmap status changed during sync. Please retry."),
+        Err(e) => internal_error("sync failed", e),
+        Ok((maps, selected)) if requested.is_none() => {
+            Json(serde_json::json!({"synced":maps.len(),"selected":selected,"skipped":selected-maps.len()})).into_response()
         }
-        return match crate::beatmap_cache::fetch_and_store_beatmap_by_md5(&state, md5).await {
-            Some((bm, _)) => {
-                if let Err(e) = state
-                    .db
-                    .insert_audit_log(actor.id, "sync_beatmaps", "beatmap", md5, "synced=1")
-                    .await
-                {
-                    return internal_error("sync audit failed", e);
-                }
-                Json(serde_json::json!({ "synced": 1, "beatmap": bm })).into_response()
-            }
+        Ok((maps, _)) => match maps.first() {
+            Some(bm) => Json(serde_json::json!({"synced":1,"beatmap":bm})).into_response(),
             None => json_error(StatusCode::NOT_FOUND, "beatmap not found on Bancho mirror"),
-        };
+        },
     }
-
-    let existing = match state.db.list_beatmaps(500).await {
-        Ok(rows) => rows,
-        Err(e) => return internal_error("request failed", e),
-    };
-
-    let mut synced = 0usize;
-    for bm in existing {
-        if crate::beatmap_cache::fetch_and_store_beatmap_by_md5(&state, &bm.md5)
-            .await
-            .is_some()
-        {
-            synced += 1;
-        }
-    }
-    if let Err(e) = state
-        .db
-        .insert_audit_log(
-            actor.id,
-            "sync_beatmaps",
-            "beatmap",
-            "all",
-            &format!("synced={synced}"),
-        )
-        .await
-    {
-        return internal_error("sync audit failed", e);
-    }
-
-    Json(serde_json::json!({ "synced": synced })).into_response()
 }
 
 pub async fn beatmap_board(

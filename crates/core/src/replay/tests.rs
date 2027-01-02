@@ -206,6 +206,18 @@ fn simulates_genuine_and_rejects_spoofed_replays_against_osu() {
     let v_relax = verify_replay_payload(&relax_lzma, &relax_meta).unwrap();
     let sim_relax = simulate_replay_against_beatmap(&v_relax, &tmp_osu, &relax_meta, 10).unwrap();
     assert_eq!(sim_relax.tier, ReplayVerificationTier::CursorSimulated);
+    assert!(crate::models::is_score_rx_ranking_eligible(
+        0,
+        2,
+        MOD_RELAX.into(),
+        sim_relax.tier.as_str()
+    ));
+    assert!(!crate::models::is_score_ranking_eligible(
+        0,
+        2,
+        MOD_RELAX.into(),
+        sim_relax.tier.as_str()
+    ));
 
     // Normal play with zero click edges must be rejected!
     let err_noclick = simulate_replay_against_beatmap(&v_relax, &tmp_osu, &expected_fc, 10);
@@ -551,12 +563,24 @@ fn simulate_rejects_nonstandard_map_submitted_under_wrong_mode() {
     // osu!standard diffs convert to subsidiary modes and stay structural.
     let std_osu_path = std::env::temp_dir().join("osu_sim_std_convert.osu");
     write_sample_osu_map(&std_osu_path);
-    let mut mania_meta = base_meta.clone();
-    mania_meta.mode = 3;
-    let v_convert = verify_replay_payload(&raw_lzma, &mania_meta).unwrap();
-    let sim_convert =
-        simulate_replay_against_beatmap(&v_convert, &std_osu_path, &mania_meta, 10).unwrap();
-    assert_eq!(sim_convert.tier, ReplayVerificationTier::StructuralOnly);
+    for mode in 1..=3 {
+        let mut meta = base_meta.clone();
+        meta.mode = mode;
+        let converted = verify_replay_payload(&raw_lzma, &meta).unwrap();
+        let sim = simulate_replay_against_beatmap(&converted, &std_osu_path, &meta, 10).unwrap();
+        assert_eq!(sim.tier, ReplayVerificationTier::StructuralOnly);
+        assert!(!crate::models::is_score_ranking_eligible(
+            mode.into(),
+            2,
+            0,
+            sim.tier.as_str()
+        ));
+        assert!(sim.object_time_span_ms.is_none());
+        assert!(
+            evaluate_replay_heuristics(&converted, 0, mode, true, sim.object_time_span_ms)
+                .is_empty()
+        );
+    }
 
     let _ = std::fs::remove_file(&taiko_osu_path);
     let _ = std::fs::remove_file(&std_osu_path);
@@ -1842,4 +1866,76 @@ fn heuristics_duration_shortfall_native_modes_and_end_times() {
             .expect("taiko swell span replay must simulate");
     assert_eq!(taiko_sim.object_time_span_ms, Some((1000, 4000)));
     let _ = std::fs::remove_file(&taiko_path);
+}
+
+// Native rulesets share duration and steady cadence checks. Only standard uses cursor jumps.
+#[test]
+fn round_e_labelled_evidence_by_ruleset() {
+    for (mode, mods) in [(0, 0), (0, MOD_RELAX), (1, 0), (2, 0), (3, 0)] {
+        let meta = ExpectedReplayMeta {
+            mode,
+            mods,
+            ..sample_meta()
+        };
+        let check = |dt: i64, jump: bool, passed: bool, end: i64, expected: &[(&str, &str)]| {
+            let points: Vec<_> = (0..101)
+                .map(|i| {
+                    let x = if jump && i % 2 == 1 { 400.0 } else { 100.0 };
+                    let keys = if mode == 0 && mods == 0 {
+                        (i % 2) as u32
+                    } else {
+                        0
+                    };
+                    (i * dt, x, 192.0, keys)
+                })
+                .collect();
+            let bytes = compress_frames(&encode_frame_sequence(&points, 42));
+            let replay = verify_replay_payload(
+                &bytes,
+                &ExpectedReplayMeta {
+                    passed,
+                    ..meta.clone()
+                },
+            )
+            .unwrap();
+            let flags = evaluate_replay_heuristics(&replay, mods, mode, passed, Some((0, end)));
+            let actual: Vec<_> = flags.iter().map(|f| (f.flag_type, f.severity)).collect();
+            assert_eq!(
+                actual, expected,
+                "mode={mode} mods={mods} dt={dt} jump={jump} end={end}"
+            );
+        };
+        check(16, false, true, 1600, &[]);
+        check(2, false, true, 200, &[]);
+        check(1, false, true, 100, &[("timewarp_cadence", "high")]);
+        check(16, false, false, 5000, &[]);
+        check(16, false, true, 3100, &[]);
+        check(16, false, true, 3101, &[("duration_shortfall", "high")]);
+        if mode == 0 {
+            check(4, true, true, 400, &[("cursor_teleport", "medium")]);
+        } else {
+            check(4, true, true, 400, &[]);
+        }
+    }
+}
+
+#[test]
+fn round_e_clock_rate_and_replay_seed_do_not_create_evidence() {
+    for (mods, dt) in [
+        (MOD_DT, 3),
+        (MOD_NC, 3),
+        (MOD_HT, 2),
+        (MOD_RELAX | MOD_DT, 3),
+    ] {
+        let meta = ExpectedReplayMeta {
+            mods,
+            ..sample_meta()
+        };
+        let pts: Vec<_> = (0..100).map(|i| (i * dt, 200.0, 180.0, 0)).collect();
+        for seed in [1, 999] {
+            let raw = compress_frames(&encode_frame_sequence(&pts, seed));
+            let replay = verify_replay_payload(&raw, &meta).unwrap();
+            assert!(evaluate_replay_heuristics(&replay, mods, 0, true, None).is_empty());
+        }
+    }
 }

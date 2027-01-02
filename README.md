@@ -2,11 +2,16 @@
 
 RustMambo runs an **osu!stable private server** and its web portal from one Rust executable. It stores player data in SQLite and serves the React frontend on the same port as the game API.
 
+**Server platform: Linux only.** Build, test and run the server on Linux. This requirement applies to the server host, not to players connecting through osu!stable or a browser.
+
 [Quick start](#build--run) · [Connect osu!stable](#connecting-osustable) · [Docker](#docker-quickstart) · [Changelog](CHANGELOG.md) · [Architecture](docs/architecture.md)
 
 ![RustMambo dashboard with the Autumn theme, leaderboard and sign-in panel](docs/images/dashboard.webp)
 
-## 0.4.20 development preview
+## 0.4.21 development preview
+
+- Manual beatmap sync now checks for concurrent status changes, updates rank history once per affected ruleset and commits metadata with the audit entry.
+- Staff searches no longer cancel unrelated panel updates. See [offline recovery checks](docs/operations.md#offline-recovery-checks-on-linux) for snapshot and replay diagnostics.
 
 - See [Commands](docs/api-and-commands.md) in the portal at `/commands` for examples filtered by account permissions.
 - Owners can monitor PP recalculations, cancel a job, inspect failed maps and retry after restoring a matching file.
@@ -136,7 +141,7 @@ cargo test --workspace --locked
 cargo build --release --locked --bin osu-aio-server
 ```
 
-On Linux, run `SERVER_BIN=target/release/osu-aio-server bash scripts/ci-integration.sh` for a temporary server and database. See [the testing matrix](docs/testing-matrix.md) for browser checks and [development notes](docs/development.md) for the rest of CI.
+Run `SERVER_BIN=target/release/osu-aio-server bash scripts/ci-integration.sh` for a temporary server and database. See [the testing matrix](docs/testing-matrix.md) for browser checks and [development notes](docs/development.md) for the rest of CI.
 
 ## Documentation
 

@@ -52,7 +52,15 @@ def fixture(path, dest, pin):
 
 def exercise(tmp, args):
     root = tmp / "app"
-    if args.stable_419 is not None:
+    if args.stable_420 is not None:
+        release = "v0.4.21"
+        policy = runpy.run_path(str(HERE / "prepare-recovery.py"))
+        try:
+            rel_sha, rel_commit = policy["reviewed_421"]()
+        except policy["PrepareError"] as error:
+            raise SystemExit(f"Blocked: {error}") from None
+        fb_sha, fb_name, fb_src = RELEASE_0420_SHA, "stable-c951c47", args.stable_420
+    elif args.stable_419 is not None:
         release = "v0.4.20"
         rel_sha, rel_commit, fb_sha, fb_name, fb_src = (
             RELEASE_0420_SHA, RELEASE_0420_COMMIT, FALLBACK_0419_SHA, "stable-34ae370", args.stable_419
@@ -300,11 +308,12 @@ if __name__ == "__main__":
     parser.add_argument("--stable-417", type=Path, help="test the v0.4.18 release plan with official v0.4.17")
     parser.add_argument("--stable-418", type=Path, help="test the v0.4.19 release plan with official v0.4.18")
     parser.add_argument("--stable-419", type=Path, help="test the v0.4.20 release plan with official v0.4.19")
+    parser.add_argument("--stable-420", type=Path, help="test the v0.4.21 release plan with official v0.4.20")
     parser.add_argument("--fault", choices=("denied", "corrupt", "second-health"))
     options = parser.parse_args()
-    selected = sum(x is not None for x in (options.stable_415, options.stable_416, options.stable_417, options.stable_418, options.stable_419))
+    selected = sum(x is not None for x in (options.stable_415, options.stable_416, options.stable_417, options.stable_418, options.stable_419, options.stable_420))
     if selected > 1:
-        parser.error("--stable-415, --stable-416, --stable-417, --stable-418, and --stable-419 are mutually exclusive")
+        parser.error("--stable-415, --stable-416, --stable-417, --stable-418, --stable-419, and --stable-420 are mutually exclusive")
     if selected == 0 and not (options.previous and options.modern):
         parser.error("archived rehearsal requires --previous and --modern")
     if selected and (options.previous or options.modern):

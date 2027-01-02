@@ -1,4 +1,4 @@
-import { useCallback, useRef, useState } from "react";
+import { useCallback, useLayoutEffect, useRef, useState } from "react";
 import { adminBusyLabel, adminHttpErrorMessage, isExpiredSessionStatus } from "../admin";
 import { fetchAuditLog, readResponseJson, restrictUser } from "../api";
 import {
@@ -17,6 +17,8 @@ import type {
   InviteCodeRow,
   RoleName,
 } from "../types";
+
+const usersLoadError = "Unable to load staff users. Please try again.";
 
 interface UseAdminActionsParams {
   token: string;
@@ -52,9 +54,22 @@ export function useAdminActions({
   const [adminStatus, setAdminStatus] = useState<AdminStatus | null>(null);
   const [adminBusy, setAdminBusy] = useState<AdminBusy>(null);
 
+  // Search requests supersede other searches, never a full panel refresh.
+  const panelSeq = useRef(0);
+  const session = useRef(token);
+  useLayoutEffect(() => {
+    session.current = token;
+    resetAdminState();
+    return () => {
+      session.current = "";
+      panelSeq.current++;
+      usersReqSeqRef.current++;
+    };
+  }, [token]);
+
   const loadAdminUsers = useCallback(
     async (activeToken: string, nextQuery?: AdminUsersQuery) => {
-      if (!activeToken) return;
+      if (!activeToken || activeToken !== session.current) return;
       const query = nextQuery ?? adminUsersQueryRef.current;
       const seq = ++usersReqSeqRef.current;
       setAdminUsersLoading(true);
@@ -64,10 +79,15 @@ export function useAdminActions({
         });
         if (seq !== usersReqSeqRef.current) return;
         if (isExpiredSessionStatus(uRes.status)) {
+          panelSeq.current++;
           clearSession("Your session expired. Please log in again.");
           return;
         }
         if (uRes.status === 403) {
+          panelSeq.current++;
+          setInvites([]);
+          setAuditLog([]);
+          setIssuedResetToken(null);
           setAdminUsers([]);
           setAdminUsersMeta({ total: 0, page: 1, limit: query.limit, totalPages: 1 });
           setAdminStatus({
@@ -77,20 +97,26 @@ export function useAdminActions({
           void loadMe(activeToken);
           return;
         }
-        if (uRes.ok) {
-          const payload = await readResponseJson<AdminUsersPage | AuthUser[]>(uRes);
-          if (seq !== usersReqSeqRef.current || !payload) return;
-          const normalized = normalizeAdminUsersPage(payload, query);
-          setAdminUsers(normalized.items);
-          setAdminUsersMeta({
-            total: normalized.total,
-            page: normalized.page,
-            limit: normalized.limit,
-            totalPages: normalized.total_pages,
-          });
+        if (!uRes.ok) throw new Error("User request failed");
+        const payload = await readResponseJson<AdminUsersPage | AuthUser[]>(uRes);
+        if (seq !== usersReqSeqRef.current) return;
+        if (!payload || (!Array.isArray(payload) && !Array.isArray(payload.items))) {
+          throw new Error("Invalid user list");
         }
+        setAdminStatus(prev => prev?.text === usersLoadError ? null : prev);
+        const normalized = normalizeAdminUsersPage(payload, query);
+        setAdminUsers(normalized.items);
+        setAdminUsersMeta({
+          total: normalized.total,
+          page: normalized.page,
+          limit: normalized.limit,
+          totalPages: normalized.total_pages,
+        });
       } catch {
-        // Ignore transient staff user fetch error
+        if (seq !== usersReqSeqRef.current) return;
+        setAdminUsers([]);
+        setAdminUsersMeta({ total: 0, page: 1, limit: query.limit, totalPages: 1 });
+        setAdminStatus({ tone: "error", text: usersLoadError });
       } finally {
         if (seq === usersReqSeqRef.current) setAdminUsersLoading(false);
       }
@@ -128,61 +154,44 @@ export function useAdminActions({
 
   const loadStaffData = useCallback(
     async (activeToken: string) => {
-      if (!activeToken) return;
-      try {
-        const query = adminUsersQueryRef.current;
-        const seq = ++usersReqSeqRef.current;
-        const [uRes, bRes] = await Promise.all([
-          fetch(buildAdminUsersUrl(query), {
-            headers: { Authorization: `Bearer ${activeToken}` },
-          }),
-          fetch("/api/beatmaps"),
-        ]);
-        if (isExpiredSessionStatus(uRes.status)) {
-          clearSession("Your session expired. Please log in again.");
-          return;
-        }
-        if (uRes.status === 403 && seq === usersReqSeqRef.current) {
-          setAdminUsers([]);
-          setAdminUsersMeta({ total: 0, page: 1, limit: query.limit, totalPages: 1 });
-          setAdminStatus({
-            tone: "error",
-            text: "Access denied. Staff permissions may have changed.",
-          });
-          void loadMe(activeToken);
-          return;
-        }
-        if (uRes.ok && seq === usersReqSeqRef.current) {
-          const payload = await readResponseJson<AdminUsersPage | AuthUser[]>(uRes);
-          if (payload) {
-            const normalized = normalizeAdminUsersPage(payload, query);
-            setAdminUsers(normalized.items);
-            setAdminUsersMeta({
-              total: normalized.total,
-              page: normalized.page,
-              limit: normalized.limit,
-              totalPages: normalized.total_pages,
-            });
-          }
-        }
-        if (bRes.ok) {
-          const rows = await readResponseJson<BeatmapRow[]>(bRes);
-          if (Array.isArray(rows)) setBeatmaps(rows);
-        }
-        const audit = await fetchAuditLog(activeToken);
-        if (audit.ok) setAuditLog(audit.data);
-        const invRes = await fetch("/api/admin/invites", {
+      if (!activeToken || activeToken !== session.current) return;
+      const generation = ++panelSeq.current;
+      const current = () => generation === panelSeq.current && session.current === activeToken;
+      const expired = (status?: number) => {
+        if (!current()) return true;
+        if (status === undefined || !isExpiredSessionStatus(status)) return false;
+        panelSeq.current++;
+        clearSession("Your session expired. Please log in again.");
+        return true;
+      };
+      const maps = async () => {
+        const res = await fetch("/api/beatmaps");
+        const rows = res.ok && await readResponseJson<BeatmapRow[]>(res);
+        if (current() && Array.isArray(rows)) setBeatmaps(rows);
+      };
+      const audit = async () => {
+        const result = await fetchAuditLog(activeToken);
+        if (!result.ok) {
+          if (!expired(result.error.status) && result.error.status === 403) setAuditLog([]);
+        } else if (current()) setAuditLog(result.data);
+      };
+      const invites = async () => {
+        const res = await fetch("/api/admin/invites", {
           headers: { Authorization: `Bearer ${activeToken}` },
         });
-        if (invRes.ok) {
-          const body = await readResponseJson<{ invites?: InviteCodeRow[] }>(invRes);
-          if (Array.isArray(body?.invites)) setInvites(body.invites);
-        }
-      } catch {
-        // Ignore transient staff panel error
-      }
+        if (expired(res.status)) return;
+        if (res.status === 403) setInvites([]);
+        if (!res.ok) return;
+        const body = await readResponseJson<{ invites?: InviteCodeRow[] }>(res);
+        if (current() && Array.isArray(body?.invites)) setInvites(body.invites);
+      };
+      const details = async () => {
+        await loadAdminUsers(activeToken);
+        if (current()) await Promise.allSettled([audit(), invites()]);
+      };
+      await Promise.allSettled([maps(), details()]);
     },
-    [clearSession, loadMe],
+    [clearSession, loadAdminUsers],
   );
 
   async function handleRoleChange(userId: number, role: RoleName) {
@@ -506,6 +515,7 @@ export function useAdminActions({
   }
 
   function resetAdminState() {
+    panelSeq.current++;
     usersReqSeqRef.current++;
     adminUsersQueryRef.current = DEFAULT_ADMIN_USERS_QUERY;
     setAdminUsersQuery(DEFAULT_ADMIN_USERS_QUERY);

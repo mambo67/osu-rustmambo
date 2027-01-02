@@ -254,7 +254,7 @@ jobs:
           install -m 755 target/release/osu-aio-server "$PKG_ROOT/osu-aio-server"
           install -m 644 config.example.toml README.md SECURITY.md LICENSE "$PKG_ROOT/"
           for file in docs/api-and-commands.md docs/development.md docs/operations.md \
-                      scripts/rollback-preflight.py scripts/recovery_schema.py \
+                      scripts/rollback-preflight.py scripts/recovery_schema.py scripts/recovery-report.py scripts/offsite.py \
                       crates/core/migrations/*.sql; do
             install -D -m 644 "$file" "$PKG_ROOT/$file"
           done
@@ -382,6 +382,8 @@ jobs:
               SHA256SUMS \
               scripts/backup.sh \
               scripts/snapshot.py \
+              scripts/recovery-report.py \
+              scripts/offsite.py \
               scripts/restore.sh \
               scripts/healthcheck.sh \
               deploy/osu-rustmambo.service \
@@ -393,6 +395,7 @@ jobs:
           # Compare packaged migrations with the resolved checkout in both directions.
           diff -qr "$GITHUB_WORKSPACE/crates/core/migrations" "$PKG_ROOT/crates/core/migrations"
           python3 -B "$PKG_ROOT/scripts/rollback-preflight.py" --help >/dev/null
+          (cd "$PKG_ROOT" && env -u PYTHONPATH python3 -B scripts/recovery-report.py --help >/dev/null)
 
           BIN="$(cd "$(dirname "$PKG_ROOT/osu-aio-server")" && pwd)/osu-aio-server"
           file "$BIN"
