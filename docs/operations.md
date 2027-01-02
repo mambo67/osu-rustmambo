@@ -95,7 +95,7 @@ sessions, rank requests, score flags and replay hashes for changes. No installed
 The trust anchor is the SHA256 allowlist in `scripts/rollback-preflight.py`.
 Keep the checkout and migration files under trusted change control. The
 reviewed Linux builds include the v0.4.11 through v0.4.14 baselines and
-the official v0.4.15 through v0.4.20 binaries. Only those releases support
+the official v0.4.15 through v0.4.21 binaries. Only those releases support
 restricted staff in this policy. Both historical v0.4.5-compat builds and v0.4.10 are revoked.
 v0.4.9, v0.4.8, v0.4.6-post-refactor and v0.3.1-compat are historical
 test artifacts. The gate rejects both groups even on an empty database or
@@ -133,6 +133,35 @@ The plan identifies the running build by SHA256 and checks the process
 and health commit before stopping it. Each switch stages the current build
 for automatic recovery if the target fails health or leaderboard checks.
 Forward-only migrations are disabled for this rehearsal.
+
+#### Linux v0.4.21 recovery rehearsal
+
+Use this reviewed policy checkout with the [v0.4.21 release](https://github.com/mambo67/osu-rustmambo/releases/tag/v0.4.21).
+The tag predates review of its executable and still blocks this route. Verify the
+archive against the published SHA256SUMS and check its internal manifest before
+checking the executable against these pins.
+
+| Role | Commit | Executable SHA-256 |
+| --- | --- | --- |
+| Candidate v0.4.21 | `14b3472a4490ddab129e87f65423619cadef8cb7` | `b945facda6289c231003f593f69153bd550830c353e5e80026a95b6975502130` |
+| Fallback v0.4.20 | `c951c472774633873d95a4acb2f0a14de6522510` | `a4f33ccdc61e53cc8c35c28fa4a3554f8b9290b86ac223579e2eeb48f16da009` |
+
+Generate the bundle offline from the archived site policy. Rehearse on private
+copies using the reviewed v0.4.14 baseline fixture for the initial switch checks.
+
+```bash
+python3 -B scripts/prepare-recovery.py --release v0.4.21 "$archived_site_dir" "$new_bundle_dir"
+(cd "$new_bundle_dir" && sha256sum -c SHA256SUMS)
+python3 -B scripts/test-round-c-switch.py --site "$archived_site_dir" --current "$baseline_414" \
+  --candidate "$candidate_421" --stable-420 "$fallback_420"
+```
+
+Repeat the switch with each of `--fault denied`, `--fault corrupt` and
+`--fault second-health`. Before an approved deployment, require a fresh verified
+snapshot, a separately preserved current executable and a verified executable
+at `rollback/stable-c951c47`. Keep existing rollback copies. Check service,
+health commit, restricted sessions, replay access and leaderboard responses
+after each switch. Leave the modern fallback disabled.
 
 #### Linux v0.4.20 recovery rehearsal
 
@@ -756,10 +785,3 @@ This local check does not download, decrypt or restore anything.
 The Linux release includes the offline report and its Python modules. The rollback
 harness requires a source checkout and Python 3.11+. A freshness failure reports
 `reason` as `future` or `stale`. Check UTC clocks before retrying a future snapshot.
-
-For the 0.4.21 recovery route, keep the official 0.4.20 fallback in
-`rollback/stable-c951c47`. The route stays disabled until an independent review
-adds the published executable SHA-256 and full commit in `prepare-recovery.py`
-and the matching reviewed target in `rollback-preflight.py`. Never pin a sandbox
-build. Rehearse with `test-round-c-switch.py --stable-420` on archived inputs
-before using the generated plan. These tools require the source checkout.
