@@ -28,7 +28,7 @@ import tempfile
 import time
 from typing import NamedTuple
 
-import recovery_identity as history
+import recovery_identity
 import snapshot
 from recovery_schema import CURRENT, InvalidDatabase, check_ledger
 
@@ -116,7 +116,7 @@ def check_version(output, commit, name=None, *, health=False):
                CANDIDATE: EXPECTED_VERSION, LIVE: "0.4.9", PREVIOUS: "0.4.8"}.get(base)
     # Only source-built sandbox health probes can report the rewritten SHA.
     # Archived release roles still require their exact original commits.
-    if health and name is None and commit == history.PINS["v0.4.5"].source + "-compat":
+    if health and name is None and commit == recovery_identity.PINS["v0.4.5"].source + "-compat":
         version = "0.4.5"
     if not version:
         fail("unreviewed source commit")

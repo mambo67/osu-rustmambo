@@ -16,7 +16,7 @@ import stat
 import subprocess
 import sys
 
-import recovery_identity as history
+import recovery_identity
 
 HERE = Path(__file__).resolve().parent
 EXPECTED_SOURCE = {
@@ -93,7 +93,7 @@ def reviewed_421():
     expected = policy["Target"]("v0.4.21", True, True, restricted_staff=True, replay_privacy=True)
     if policy["TARGETS"].get(digest) != expected or digest in policy["REVOKED"] or digest in policy["HISTORICAL"]:
         raise PrepareError("v0.4.21 artifact has not passed preflight review")
-    if commit != history.PINS["v0.4.21"].embedded:
+    if commit != recovery_identity.PINS["v0.4.21"].embedded:
         raise PrepareError("v0.4.21 requires the original embedded commit")
     return digest, commit
 
@@ -256,7 +256,7 @@ def verify_route_identities(routes, release):
     for role, tag in roles.items():
         pins = re.findall(rf"^{role}_COMMIT=(.*)$", routes, re.MULTILINE)
         suffix = "-compat" if role == "MODERN" else ""
-        if pins != [history.PINS[tag].embedded + suffix]:
+        if pins != [recovery_identity.PINS[tag].embedded + suffix]:
             raise PrepareError(f"unexpected embedded commit for {role} ({tag})")
 
 

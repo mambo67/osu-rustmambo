@@ -24,7 +24,7 @@ import sys
 import tempfile
 from types import SimpleNamespace
 
-import recovery_identity as history
+import recovery_identity
 import recovery_schema as schema
 import snapshot
 
@@ -468,8 +468,8 @@ def build_modern_privacy():
         subprocess.run(["bash", HERE / "build-rx-fallback.sh", binary, "--base", "modern"],
                        cwd=HERE.parent, check=True)
         version, historical = VERSIONS[COMPAT]
-        source = history.PINS["v0.4.5"].source
-        require(historical == history.PINS["v0.4.5"].embedded + "-compat",
+        source = recovery_identity.PINS["v0.4.5"].source
+        require(historical == recovery_identity.PINS["v0.4.5"].embedded + "-compat",
                 "wrong historical fallback identity")
         commit = source + "-compat"
         require(rx.command([binary, "--version"], root) == f"osu!RustMambo {version} ({commit})",
