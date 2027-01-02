@@ -854,7 +854,10 @@ test("ReplayViewerModal supports AbortController, keyboard shortcuts, and framet
   window.dispatchEvent(new window.KeyboardEvent("keydown", { key: " ", code: "Space" }));
   await until(() => Boolean(buttonByText(doc, "Play", dialog)));
 
-  // Frametime stats toggle displays distribution panel.
+  // Opened from StaffPanel flag queue -> frametime stats panel auto-opens, and toggle works both ways.
+  await until(() => Boolean(dialog.querySelector('[data-testid="frametime-panel"]')));
+  buttonByText(doc, "Hide frametime", dialog)!.click();
+  await until(() => !dialog.querySelector('[data-testid="frametime-panel"]'));
   buttonByText(doc, "Frametime stats", dialog)!.click();
   await until(() => Boolean(dialog.querySelector('[data-testid="frametime-panel"]')));
 

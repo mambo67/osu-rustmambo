@@ -29,10 +29,12 @@ function isEditableTarget(target: EventTarget | null): boolean {
 export function ReplayViewerModal({
   scoreId,
   token,
+  initialShowStats = false,
   onClose,
 }: {
   scoreId: number;
   token?: string;
+  initialShowStats?: boolean;
   onClose: () => void;
 }) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -41,7 +43,7 @@ export function ReplayViewerModal({
   const [playing, setPlaying] = useState(false);
   const [speed, setSpeed] = useState(1);
   const [time, setTime] = useState(0);
-  const [showStats, setShowStats] = useState(false);
+  const [showStats, setShowStats] = useState(initialShowStats);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -49,6 +51,7 @@ export function ReplayViewerModal({
     setError("");
     setPlaying(false);
     setTime(0);
+    setShowStats(initialShowStats);
 
     const h: Record<string, string> = {};
     if (token) h.Authorization = `Bearer ${token}`;
@@ -63,7 +66,7 @@ export function ReplayViewerModal({
       });
 
     return () => controller.abort();
-  }, [scoreId, token]);
+  }, [scoreId, token, initialShowStats]);
 
   const duration = data?.frames.length ? data.frames[data.frames.length - 1][0] : 0;
   const mode = data?.score.mode ?? 0;

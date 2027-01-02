@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { adminStatusMessageClass } from "../admin";
 import { setLiveAnnouncement } from "../api";
 import { t } from "../i18n";
@@ -91,25 +91,81 @@ export function StaffPanel({
   const [announcement, setAnnouncement] = useState(currentAnnouncement ?? "");
   const [rankRequests, setRankRequests] = useState<RankRequestRow[]>([]);
   const [flags, setFlags] = useState<ScoreFlagRow[]>([]);
-  const [inspectId, setInspectId] = useState<number|null>(null);
+  const [inspectId, setInspectId] = useState<number | null>(null);
   const [queueBusy, setQueueBusy] = useState(false);
   const [queueError, setQueueError] = useState<string | null>(null);
+  const [flagSeverityFilter, setFlagSeverityFilter] = useState<"all" | "high" | "medium" | "low">("all");
+  const [flagTypeFilter, setFlagTypeFilter] = useState<string>("all");
+  const queuesAbortRef = useRef<AbortController | null>(null);
+
   useEffect(() => {
     setAnnouncement(currentAnnouncement ?? "");
   }, [currentAnnouncement]);
+
   const loadQueues = () => {
+    queuesAbortRef.current?.abort();
     if (!token) return;
+    const controller = new AbortController();
+    queuesAbortRef.current = controller;
     const h = { Authorization: `Bearer ${token}` };
-    fetch("/api/admin/rank-requests", { headers: h })
-      .then((r) => (r.ok ? r.json() : null))
-      .then((d) => Array.isArray(d?.requests) && setRankRequests(d.requests))
-      .catch(() => {});
-    fetch("/api/admin/flags", { headers: h })
-      .then((r) => (r.ok ? r.json() : null))
-      .then((d) => Array.isArray(d?.flags) && setFlags(d.flags))
-      .catch(() => {});
+
+    const handleQueueRes = async (res: Response, label: string) => {
+      if (!res.ok) {
+        throw new Error(`Failed to load ${label} (HTTP ${res.status}).`);
+      }
+      return res.json();
+    };
+
+    Promise.all([
+      fetch("/api/admin/rank-requests", { headers: h, signal: controller.signal }).then((r) =>
+        handleQueueRes(r, "rank requests"),
+      ),
+      fetch("/api/admin/flags", { headers: h, signal: controller.signal }).then((r) =>
+        handleQueueRes(r, "anti-cheat flags"),
+      ),
+    ])
+      .then(([reqData, flagData]) => {
+        if (controller.signal.aborted) return;
+        if (Array.isArray(reqData?.requests)) setRankRequests(reqData.requests);
+        if (Array.isArray(flagData?.flags)) setFlags(flagData.flags);
+        setQueueError(null);
+      })
+      .catch((err) => {
+        if (controller.signal.aborted || err?.name === "AbortError") return;
+        setQueueError(
+          err instanceof Error && err.message
+            ? err.message
+            : "Network error while loading staff queues.",
+        );
+      });
   };
-  useEffect(loadQueues, [token]);
+
+  useEffect(() => {
+    loadQueues();
+    return () => {
+      queuesAbortRef.current?.abort();
+    };
+  }, [token]);
+
+  const flagTypes = useMemo(() => {
+    const set = new Set<string>();
+    for (const f of flags) {
+      if (f.flag_type) set.add(f.flag_type);
+    }
+    return Array.from(set).sort();
+  }, [flags]);
+
+  const filteredFlags = useMemo(() => {
+    return flags.filter((f) => {
+      if (flagSeverityFilter !== "all" && f.severity?.toLowerCase() !== flagSeverityFilter) {
+        return false;
+      }
+      if (flagTypeFilter !== "all" && f.flag_type !== flagTypeFilter) {
+        return false;
+      }
+      return true;
+    });
+  }, [flags, flagSeverityFilter, flagTypeFilter]);
   const resolve = async (url: string, action: string) => {
     if (queueBusy) return;
     setQueueBusy(true);
@@ -578,9 +634,59 @@ export function StaffPanel({
         </div>
       )}
 
-      <h3 style={{ margin: "18px 0 8px", fontSize: 15 }}>{t("antiCheatQueue")}</h3>
+      <div
+        style={{
+          display: "flex",
+          justifyContent: "space-between",
+          alignItems: "center",
+          gap: 10,
+          flexWrap: "wrap",
+          margin: "18px 0 8px",
+        }}
+      >
+        <h3 style={{ margin: 0, fontSize: 15 }}>
+          {t("antiCheatQueue")}{" "}
+          {flags.length > 0 && (
+            <span className="muted" style={{ fontWeight: 400, fontSize: 13 }}>
+              ({filteredFlags.length}/{flags.length})
+            </span>
+          )}
+        </h3>
+        {flags.length > 0 && (
+          <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+            <select
+              aria-label="Filter flags by severity"
+              value={flagSeverityFilter}
+              onChange={(e) =>
+                setFlagSeverityFilter(e.target.value as "all" | "high" | "medium" | "low")
+              }
+              style={{ width: "auto", minWidth: 118, minHeight: 32, padding: "4px 8px", fontSize: 12.5 }}
+            >
+              <option value="all">All severities</option>
+              <option value="high">High</option>
+              <option value="medium">Medium</option>
+              <option value="low">Low</option>
+            </select>
+            <select
+              aria-label="Filter flags by type"
+              value={flagTypeFilter}
+              onChange={(e) => setFlagTypeFilter(e.target.value)}
+              style={{ width: "auto", minWidth: 150, minHeight: 32, padding: "4px 8px", fontSize: 12.5 }}
+            >
+              <option value="all">All flag types</option>
+              {flagTypes.map((ft) => (
+                <option key={ft} value={ft}>
+                  {ft}
+                </option>
+              ))}
+            </select>
+          </div>
+        )}
+      </div>
       {flags.length === 0 ? (
         <div className="empty-state">{t("noPendingFlags")}</div>
+      ) : filteredFlags.length === 0 ? (
+        <div className="empty-state">No flags match the selected filters.</div>
       ) : (
         <div className="table-wrap">
           <table>
@@ -594,7 +700,11 @@ export function StaffPanel({
               </tr>
             </thead>
             <tbody>
-              {flags.map((f) => (
+              {filteredFlags.map((f) => {
+                const sev = f.severity?.toLowerCase();
+                const sevColor =
+                  sev === "high" ? "#ff8e99" : sev === "medium" ? "#ffd188" : "var(--muted)";
+                return (
                 <tr key={f.id}>
                   <td>{f.username}</td>
                   <td>
@@ -603,7 +713,7 @@ export function StaffPanel({
                   <td>
                     <div>
                       <strong>{f.flag_type}</strong>{" "}
-                      <span className="muted">({f.severity})</span>
+                      <span style={{ color: sevColor, fontWeight: 600 }}>({f.severity})</span>
                     </div>
                     <div className="muted">{f.details}</div>
                   </td>
@@ -646,7 +756,8 @@ export function StaffPanel({
                     </div>
                   </td>
                 </tr>
-              ))}
+                );
+              })}
             </tbody>
           </table>
         </div>
@@ -682,7 +793,14 @@ export function StaffPanel({
           </table>
         </div>
       )}
-      {inspectId !== null && <ReplayViewerModal scoreId={inspectId} token={token} onClose={() => setInspectId(null)} />}
+      {inspectId !== null && (
+        <ReplayViewerModal
+          scoreId={inspectId}
+          token={token}
+          initialShowStats
+          onClose={() => setInspectId(null)}
+        />
+      )}
     </section>
   );
 }
