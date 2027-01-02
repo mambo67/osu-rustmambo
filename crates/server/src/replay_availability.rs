@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
 use osu_aio_core::{Database, ServerConfig};
 use tokio::sync::Semaphore;
@@ -11,6 +12,8 @@ use tracing::{info, warn};
 
 pub(crate) const MAX_REPLAY_BYTES: u64 = 10 * 1024 * 1024;
 const MAX_JOURNAL_BYTES: u64 = 1024;
+const STALE_TMP_MAX_AGE: Duration = Duration::from_secs(5 * 60);
+const ORPHAN_STAGED_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 static READERS: Semaphore = Semaphore::const_new(2);
 
 pub enum ReplayPublishOutcome {
@@ -185,6 +188,16 @@ pub fn ensure_safe_dir(path: &Path) -> std::io::Result<()> {
             }
         }
         Err(e) => Err(e),
+    }
+}
+
+/// Best-effort durability sync of a directory so link/rename/unlink operations
+/// survive a crash. Failures are logged but never fatal (some platforms/filesystems
+/// do not support directory fsync).
+#[cfg(unix)]
+fn sync_dir_best_effort(dir: &Path) {
+    if let Err(err) = File::open(dir).and_then(|d| d.sync_all()) {
+        warn!(dir = ?dir, error = %err, "replay directory fsync failed (best-effort)");
     }
 }
 
@@ -450,14 +463,19 @@ fn stage_replay_payload_owned_at(
         f.write_all(bytes)?;
     }
     f.flush()?;
+    f.sync_all()?;
     #[cfg(test)]
     test_hooks::hit_during_stage_tmp_write();
     drop(f);
     std::fs::hard_link(&tmp, &staged)?;
+    #[cfg(unix)]
+    sync_dir_best_effort(&staging_dir);
     // Bind RAII ownership IMMEDIATELY upon hard_link so even a panic, abort,
     // or dropped JoinHandle before return removes `.staged` cleanly.
     let owned = OwnedStagedFile::new_internal(staged, commit_attempted, track_probe);
     let _ = std::fs::remove_file(&tmp);
+    #[cfg(unix)]
+    sync_dir_best_effort(&staging_dir);
     tmp_guard.disarm();
     #[cfg(test)]
     test_hooks::hit_after_abandoned_check_before_worker_return();
@@ -520,29 +538,37 @@ pub fn publish_replay_no_overwrite(
         return ReplayPublishOutcome::Conflict;
     }
     match std::fs::hard_link(staged, &dest) {
-        Ok(()) => match sha256_regular_file_checked(&dest) {
-            Ok((actual, _)) if actual == expected_hash => ReplayPublishOutcome::Created,
-            Ok((_, dest_id)) => {
-                // Post-link content mutated (e.g. external in-place overwrite): unlink ONLY
-                // the inode we just linked so no corrupt `{score_id}.osr` remains published.
-                if dest_id == staged_id {
-                    let _ = std::fs::remove_file(&dest);
+        Ok(()) => {
+            #[cfg(unix)]
+            sync_dir_best_effort(replays_dir);
+            match sha256_regular_file_checked(&dest) {
+                Ok((actual, _)) if actual == expected_hash => ReplayPublishOutcome::Created,
+                Ok((_, dest_id)) => {
+                    // Post-link content mutated (e.g. external in-place overwrite): unlink ONLY
+                    // the inode we just linked so no corrupt `{score_id}.osr` remains published.
+                    if dest_id == staged_id {
+                        let _ = std::fs::remove_file(&dest);
+                        #[cfg(unix)]
+                        sync_dir_best_effort(replays_dir);
+                    }
+                    ReplayPublishOutcome::Conflict
                 }
-                ReplayPublishOutcome::Conflict
-            }
-            Err(_) => {
-                if dest
-                    .symlink_metadata()
-                    .map(|m| {
-                        !m.file_type().is_symlink() && m.is_file() && file_dev_ino(&m) == staged_id
-                    })
-                    .unwrap_or(false)
-                {
-                    let _ = std::fs::remove_file(&dest);
+                Err(_) => {
+                    if dest
+                        .symlink_metadata()
+                        .map(|m| {
+                            !m.file_type().is_symlink() && m.is_file() && file_dev_ino(&m) == staged_id
+                        })
+                        .unwrap_or(false)
+                    {
+                        let _ = std::fs::remove_file(&dest);
+                        #[cfg(unix)]
+                        sync_dir_best_effort(replays_dir);
+                    }
+                    ReplayPublishOutcome::Conflict
                 }
-                ReplayPublishOutcome::Conflict
             }
-        },
+        }
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
             match sha256_regular_file_checked(&dest) {
                 Ok((actual, _)) if actual == expected_hash => ReplayPublishOutcome::AlreadyMatching,
@@ -603,6 +629,7 @@ fn write_temp_journal_at(tmp: &Path, staged_name: &str) -> std::io::Result<()> {
             f.write_all(raw)?;
         }
         f.flush()?;
+        f.sync_all()?;
         Ok(())
     })();
     if let Err(err) = write_res {
@@ -642,18 +669,24 @@ pub fn write_pending_journal_atomic(
     if !is_safe_staged_filename(staged_name) {
         return PendingJournalOutcome::UnsafeTarget;
     }
-    if sha256_regular_file(staged_path).as_deref() != Some(expected_hash) {
-        return PendingJournalOutcome::UnsafeTarget;
+    match sha256_regular_file_checked(staged_path) {
+        Ok((h, _)) if h == expected_hash => {}
+        Err(RegularFileError::Io(e)) => return PendingJournalOutcome::IoError(e),
+        _ => return PendingJournalOutcome::UnsafeTarget,
     }
 
     let journal = staging_dir.join(format!("{score_id}.pending"));
     match read_regular_file_bounded_checked(&journal, MAX_JOURNAL_BYTES) {
         Ok((raw, old_id, old_bytes)) => {
             let name = raw.trim();
-            if is_safe_staged_filename(name)
-                && sha256_regular_file(&staging_dir.join(name)).as_deref() == Some(expected_hash)
-            {
-                return PendingJournalOutcome::ExistingValidPreserved;
+            if is_safe_staged_filename(name) {
+                match sha256_regular_file_checked(&staging_dir.join(name)) {
+                    Ok((h, _)) if h == expected_hash => {
+                        return PendingJournalOutcome::ExistingValidPreserved;
+                    }
+                    Err(RegularFileError::Io(e)) => return PendingJournalOutcome::IoError(e),
+                    _ => {}
+                }
             }
             // Invalid/stale regular journal file: prepare temp file, then re-verify BOTH
             // inode identity AND exact bytes before atomic rename.
@@ -666,12 +699,18 @@ pub fn write_pending_journal_atomic(
             match read_regular_file_bounded_checked(&journal, MAX_JOURNAL_BYTES) {
                 Ok((cur_raw, cur_id, cur_bytes)) => {
                     let cur_name = cur_raw.trim();
-                    if is_safe_staged_filename(cur_name)
-                        && sha256_regular_file(&staging_dir.join(cur_name)).as_deref()
-                            == Some(expected_hash)
-                    {
-                        let _ = std::fs::remove_file(&tmp);
-                        return PendingJournalOutcome::ExistingValidPreserved;
+                    if is_safe_staged_filename(cur_name) {
+                        match sha256_regular_file_checked(&staging_dir.join(cur_name)) {
+                            Ok((h, _)) if h == expected_hash => {
+                                let _ = std::fs::remove_file(&tmp);
+                                return PendingJournalOutcome::ExistingValidPreserved;
+                            }
+                            Err(RegularFileError::Io(e)) => {
+                                let _ = std::fs::remove_file(&tmp);
+                                return PendingJournalOutcome::IoError(e);
+                            }
+                            _ => {}
+                        }
                     }
                     if cur_id != old_id || cur_bytes != old_bytes {
                         let _ = std::fs::remove_file(&tmp);
@@ -688,7 +727,11 @@ pub fn write_pending_journal_atomic(
                 }
             }
             match std::fs::rename(&tmp, &journal) {
-                Ok(()) => PendingJournalOutcome::Written,
+                Ok(()) => {
+                    #[cfg(unix)]
+                    sync_dir_best_effort(&staging_dir);
+                    PendingJournalOutcome::Written
+                }
                 Err(e) => {
                     let _ = std::fs::remove_file(&tmp);
                     PendingJournalOutcome::IoError(e)
@@ -703,6 +746,8 @@ pub fn write_pending_journal_atomic(
             match std::fs::hard_link(&tmp, &journal) {
                 Ok(()) => {
                     let _ = std::fs::remove_file(&tmp);
+                    #[cfg(unix)]
+                    sync_dir_best_effort(&staging_dir);
                     PendingJournalOutcome::Written
                 }
                 Err(le) if le.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -768,8 +813,15 @@ fn validate_finalized_journal_for_cleanup(
         return JournalCleanupValidation::UnsafeTarget { staged_path: None };
     }
     let dest = replays_dir.join(format!("{score_id}.osr"));
-    if sha256_regular_file(&dest).as_deref() != Some(expected_hash) {
-        return JournalCleanupValidation::DestNotVerified;
+    match sha256_regular_file_checked(&dest) {
+        Ok((h, _)) if h == expected_hash => {}
+        Err(RegularFileError::Io(err)) => {
+            return JournalCleanupValidation::IoError {
+                err,
+                staged_path: None,
+            };
+        }
+        _ => return JournalCleanupValidation::DestNotVerified,
     }
     let staging_dir = replays_dir.join(".staging");
     if !is_real_dir(&staging_dir) {
@@ -873,11 +925,19 @@ fn cleanup_validated_journal(
         _ => return JournalCleanupOutcome::SkippedUnsafeOrUnverified,
     }
     let dest = replays_dir.join(format!("{score_id}.osr"));
-    if sha256_regular_file(&dest).as_deref() != Some(expected_hash) {
-        return JournalCleanupOutcome::SkippedUnsafeOrUnverified;
+    match sha256_regular_file_checked(&dest) {
+        Ok((h, _)) if h == expected_hash => {}
+        Err(RegularFileError::Io(e)) => return JournalCleanupOutcome::IoError(e),
+        _ => return JournalCleanupOutcome::SkippedUnsafeOrUnverified,
     }
     match std::fs::remove_file(&journal) {
-        Ok(()) => JournalCleanupOutcome::Removed,
+        Ok(()) => {
+            #[cfg(unix)]
+            if let Some(staging_dir) = journal.parent() {
+                sync_dir_best_effort(staging_dir);
+            }
+            JournalCleanupOutcome::Removed
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => JournalCleanupOutcome::NotPresent,
         Err(e) => JournalCleanupOutcome::IoError(e),
     }
@@ -1027,6 +1087,109 @@ fn log_recovery_summary(report: &ReplayRecoveryReport) {
     }
 }
 
+fn is_owned_staging_tmp_filename(name: &str) -> bool {
+    if name.is_empty() {
+        return false;
+    }
+    let mut comps = Path::new(name).components();
+    let single_normal =
+        matches!(comps.next(), Some(Component::Normal(_))) && comps.next().is_none();
+    single_normal
+        && name.ends_with(".tmp")
+        && (name.contains(".staged.") || name.contains(".pending."))
+}
+
+fn is_mtime_older_than(meta: &std::fs::Metadata, max_age: Duration) -> bool {
+    meta.modified()
+        .ok()
+        .and_then(|m| SystemTime::now().duration_since(m).ok())
+        .is_some_and(|age| age >= max_age)
+}
+
+fn cleanup_stale_tmp_entries_in(
+    paths: &[PathBuf],
+    max_age: Duration,
+    report: &mut ReplayRecoveryReport,
+) -> usize {
+    let mut removed = 0usize;
+    for path in paths {
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !is_owned_staging_tmp_filename(name) {
+            continue;
+        }
+        let meta = match path.symlink_metadata() {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => {
+                warn!(entry = %name, error = %err, "replay recovery stale tmp metadata failed");
+                report.cleanup_failed += 1;
+                continue;
+            }
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            continue;
+        }
+        if !is_mtime_older_than(&meta, max_age) {
+            continue;
+        }
+        match std::fs::remove_file(path) {
+            Ok(()) => {
+                info!(entry = %name, "replay recovery removed stale tmp file");
+                removed += 1;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                warn!(entry = %name, error = %err, "replay recovery stale tmp cleanup failed");
+                report.cleanup_failed += 1;
+            }
+        }
+    }
+    removed
+}
+
+fn cleanup_orphan_staged_files(
+    candidates: &[PathBuf],
+    preserved: &BTreeSet<PathBuf>,
+    max_age: Duration,
+    report: &mut ReplayRecoveryReport,
+) -> usize {
+    let mut removed = 0usize;
+    for f in candidates {
+        if preserved.contains(f) {
+            continue;
+        }
+        let meta = match f.symlink_metadata() {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => {
+                warn!(entry = ?f.file_name(), error = %err, "replay recovery orphan staged metadata failed");
+                report.cleanup_failed += 1;
+                continue;
+            }
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            continue;
+        }
+        if !is_mtime_older_than(&meta, max_age) {
+            continue;
+        }
+        match std::fs::remove_file(f) {
+            Ok(()) => {
+                info!(entry = ?f.file_name(), "replay recovery removed orphan staged file");
+                removed += 1;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                warn!(entry = ?f.file_name(), error = %err, "replay recovery orphan staged cleanup failed");
+                report.cleanup_failed += 1;
+            }
+        }
+    }
+    removed
+}
+
 /// Safe startup replay recovery (two-phase, order-independent, symlink-safe):
 /// discovers regular journal/staged files inside a verified non-symlink `.staging`
 /// directory, publishes only to eligible passed (`status > 0`) DB scores via atomic
@@ -1096,6 +1259,7 @@ pub async fn recover_pending_replays(config: &ServerConfig, db: &Database) -> Re
 
     let mut journals: Vec<(i64, PathBuf, String)> = Vec::new();
     let mut staged_files: Vec<PathBuf> = Vec::new();
+    let mut tmp_files: Vec<PathBuf> = Vec::new();
     for path in paths {
         let meta = match path.symlink_metadata() {
             Ok(m) => m,
@@ -1163,6 +1327,7 @@ pub async fn recover_pending_replays(config: &ServerConfig, db: &Database) -> Re
                 journals.push((id, path, name));
             }
             Some("staged") => staged_files.push(path),
+            Some("tmp") => tmp_files.push(path),
             _ => {}
         }
     }
@@ -1190,6 +1355,7 @@ pub async fn recover_pending_replays(config: &ServerConfig, db: &Database) -> Re
     let mut done_hashes: BTreeSet<String> = BTreeSet::new();
     let mut journal_done: Vec<(i64, String, PathBuf)> = Vec::new();
     let mut preserved_staged_paths: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut orphan_staged_candidates: Vec<PathBuf> = Vec::new();
 
     // Phase 1+2: for each payload, resolve ALL eligible passed scores (status > 0), then link.
     for (hash, files) in &payloads {
@@ -1203,38 +1369,54 @@ pub async fn recover_pending_replays(config: &ServerConfig, db: &Database) -> Re
         };
         if ids.is_empty() {
             report.deferred += 1;
+            orphan_staged_candidates.extend(files.iter().cloned());
             continue;
         }
         let mut complete = true;
         #[cfg(osu_test_failpoints)]
         let mut first_shared_done = false;
         for id in &ids {
-            match publish_replay_no_overwrite(&replays, *id, &files[0], hash) {
-                ReplayPublishOutcome::Created => {
-                    report.recovered += 1;
-                    #[cfg(osu_test_failpoints)]
-                    if ids.len() >= 2 && !first_shared_done {
-                        first_shared_done = true;
-                        osu_aio_core::failpoints::hit("during_shared_recovery_after_first_publish");
+            let mut last_io_error = None;
+            let mut resolved = false;
+            for file in files {
+                match publish_replay_no_overwrite(&replays, *id, file, hash) {
+                    ReplayPublishOutcome::Created => {
+                        report.recovered += 1;
+                        #[cfg(osu_test_failpoints)]
+                        if ids.len() >= 2 && !first_shared_done {
+                            first_shared_done = true;
+                            osu_aio_core::failpoints::hit("during_shared_recovery_after_first_publish");
+                        }
+                        resolved = true;
+                        break;
+                    }
+                    ReplayPublishOutcome::AlreadyMatching => {
+                        report.already_finalized += 1;
+                        #[cfg(osu_test_failpoints)]
+                        if ids.len() >= 2 && !first_shared_done {
+                            first_shared_done = true;
+                            osu_aio_core::failpoints::hit("during_shared_recovery_after_first_publish");
+                        }
+                        resolved = true;
+                        break;
+                    }
+                    ReplayPublishOutcome::Conflict => {
+                        report.conflicts += 1;
+                        complete = false;
+                        resolved = true;
+                        break;
+                    }
+                    ReplayPublishOutcome::IoError(err) => {
+                        last_io_error = Some(err);
                     }
                 }
-                ReplayPublishOutcome::AlreadyMatching => {
-                    report.already_finalized += 1;
-                    #[cfg(osu_test_failpoints)]
-                    if ids.len() >= 2 && !first_shared_done {
-                        first_shared_done = true;
-                        osu_aio_core::failpoints::hit("during_shared_recovery_after_first_publish");
-                    }
-                }
-                ReplayPublishOutcome::Conflict => {
-                    report.conflicts += 1;
-                    complete = false;
-                }
-                ReplayPublishOutcome::IoError(err) => {
+            }
+            if !resolved {
+                if let Some(err) = last_io_error {
                     warn!(score_id = *id, error = %err, "replay recovery publish io error");
-                    report.failed += 1;
-                    complete = false;
                 }
+                report.failed += 1;
+                complete = false;
             }
         }
         if complete {
@@ -1382,6 +1564,14 @@ pub async fn recover_pending_replays(config: &ServerConfig, db: &Database) -> Re
             }
         }
     }
+
+    cleanup_orphan_staged_files(
+        &orphan_staged_candidates,
+        &preserved_staged_paths,
+        ORPHAN_STAGED_MAX_AGE,
+        &mut report,
+    );
+    cleanup_stale_tmp_entries_in(&tmp_files, STALE_TMP_MAX_AGE, &mut report);
 
     match std::fs::read_dir(&staging) {
         Ok(rd) => {
@@ -1532,14 +1722,32 @@ fn matches(path: &Path, expected: Option<&str>) -> bool {
         }
     }
 
-    let Ok((file, fid)) = open_regular_file_checked(path, MAX_REPLAY_BYTES) else {
-        return false;
+    let (file, fid) = match open_regular_file_checked(path, MAX_REPLAY_BYTES) {
+        Ok(v) => v,
+        Err(RegularFileError::NotFound) => return false,
+        Err(RegularFileError::Io(err)) => {
+            warn!(path = ?path, error = %err, "replay availability check I/O error");
+            return false;
+        }
+        Err(RegularFileError::UnsafeTarget) => {
+            warn!(path = ?path, "replay availability check rejected unsafe target");
+            return false;
+        }
+        Err(RegularFileError::TooLarge) => {
+            warn!(path = ?path, "replay availability check rejected oversized replay");
+            return false;
+        }
     };
-    let Ok(fmeta) = file.metadata() else {
-        return false;
+    let fmeta = match file.metadata() {
+        Ok(m) => m,
+        Err(err) => {
+            warn!(path = ?path, error = %err, "replay availability check metadata failed");
+            return false;
+        }
     };
     let expected_len = fmeta.len();
     if expected_len > MAX_REPLAY_BYTES {
+        warn!(path = ?path, len = expected_len, "replay availability check rejected oversized replay");
         return false;
     }
     let mut reader = CountingReader {
@@ -1547,13 +1755,23 @@ fn matches(path: &Path, expected: Option<&str>) -> bool {
         bytes: 0,
     };
     let hash_ok = if let Some(exp) = expected {
-        osu_aio_core::auth::sha256_reader(&mut reader).is_ok_and(|actual| actual == exp)
+        match osu_aio_core::auth::sha256_reader(&mut reader) {
+            Ok(actual) => actual == exp,
+            Err(err) => {
+                warn!(path = ?path, error = %err, "replay availability check hash read failed");
+                false
+            }
+        }
     } else {
         let mut buf = [0u8; 8192];
         loop {
             match reader.read(&mut buf) {
                 Ok(0) => break true,
                 Ok(_) if reader.bytes <= MAX_REPLAY_BYTES => continue,
+                Err(err) => {
+                    warn!(path = ?path, error = %err, "replay availability check read failed");
+                    break false;
+                }
                 _ => break false,
             }
         }
@@ -1561,7 +1779,10 @@ fn matches(path: &Path, expected: Option<&str>) -> bool {
     let bytes_read = reader.bytes;
     let post_fmeta = match reader.inner.into_inner().metadata() {
         Ok(m) => m,
-        Err(_) => return false,
+        Err(err) => {
+            warn!(path = ?path, error = %err, "replay availability check post-read metadata failed");
+            return false;
+        }
     };
     if !hash_ok
         || bytes_read > MAX_REPLAY_BYTES
@@ -1570,10 +1791,26 @@ fn matches(path: &Path, expected: Option<&str>) -> bool {
         || file_dev_ino(&post_fmeta) != fid
         || post_fmeta.len() != expected_len
     {
+        warn!(
+            path = ?path,
+            hash_ok,
+            bytes_read,
+            expected_len,
+            "replay availability check post-read integrity mismatch"
+        );
         return false;
     }
-    path.symlink_metadata()
-        .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file() && file_dev_ino(&m) == fid)
+    match path.symlink_metadata() {
+        Ok(m) if !m.file_type().is_symlink() && m.is_file() && file_dev_ino(&m) == fid => true,
+        Ok(_) => {
+            warn!(path = ?path, "replay availability check final path identity mismatch");
+            false
+        }
+        Err(err) => {
+            warn!(path = ?path, error = %err, "replay availability check final stat failed");
+            false
+        }
+    }
 }
 
 pub(crate) async fn check<'a>(
@@ -1722,6 +1959,141 @@ mod tests {
             JournalCleanupOutcome::Removed
         ));
         assert!(!staging.join("1.pending").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn phase1_stale_tmp_cleanup_removes_only_aged_owned_tmp_files() {
+        let root = temp_replays("stale_tmp");
+        let staging = root.join(".staging");
+        std::fs::create_dir_all(&staging).unwrap();
+
+        let owned_staged_tmp = staging.join("abc.staged.1234.tmp");
+        let owned_pending_tmp = staging.join("1.pending.5678.tmp");
+        let foreign_tmp = staging.join("other.tmp");
+        std::fs::write(&owned_staged_tmp, b"partial-staged").unwrap();
+        std::fs::write(&owned_pending_tmp, b"partial-pending").unwrap();
+        std::fs::write(&foreign_tmp, b"foreign").unwrap();
+
+        let mut paths = vec![
+            owned_staged_tmp.clone(),
+            owned_pending_tmp.clone(),
+            foreign_tmp.clone(),
+        ];
+        #[cfg(unix)]
+        let symlink_tmp = {
+            let link = staging.join("sym.staged.9999.tmp");
+            std::os::unix::fs::symlink(&foreign_tmp, &link).unwrap();
+            paths.push(link.clone());
+            link
+        };
+
+        let mut report = ReplayRecoveryReport::default();
+        // With a 1-hour max_age, fresh owned .tmp files must remain intact.
+        let removed_fresh =
+            cleanup_stale_tmp_entries_in(&paths, Duration::from_secs(3600), &mut report);
+        assert_eq!(removed_fresh, 0);
+        assert!(owned_staged_tmp.is_file());
+        assert!(owned_pending_tmp.is_file());
+        assert!(foreign_tmp.is_file());
+
+        // With Duration::ZERO, only owned regular .tmp files are removed.
+        let removed = cleanup_stale_tmp_entries_in(&paths, Duration::ZERO, &mut report);
+        assert_eq!(removed, 2);
+        assert!(!owned_staged_tmp.exists());
+        assert!(!owned_pending_tmp.exists());
+        assert!(foreign_tmp.is_file());
+        assert_eq!(report.cleanup_failed, 0);
+        #[cfg(unix)]
+        assert!(symlink_tmp
+            .symlink_metadata()
+            .unwrap()
+            .file_type()
+            .is_symlink());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn phase1_orphan_staged_cleanup_respects_preserved_set_and_age() {
+        let root = temp_replays("orphan_staged");
+        let staging = root.join(".staging");
+        std::fs::create_dir_all(&staging).unwrap();
+
+        let preserved_file = staging.join("keep.staged");
+        let orphan_file = staging.join("orphan.staged");
+        std::fs::write(&preserved_file, b"keep").unwrap();
+        std::fs::write(&orphan_file, b"orphan").unwrap();
+
+        let mut preserved = BTreeSet::new();
+        preserved.insert(preserved_file.clone());
+        let candidates = vec![preserved_file.clone(), orphan_file.clone()];
+
+        let mut report = ReplayRecoveryReport::default();
+        let removed_fresh = cleanup_orphan_staged_files(
+            &candidates,
+            &preserved,
+            Duration::from_secs(3600),
+            &mut report,
+        );
+        assert_eq!(removed_fresh, 0);
+        assert!(preserved_file.is_file());
+        assert!(orphan_file.is_file());
+
+        let removed = cleanup_orphan_staged_files(&candidates, &preserved, Duration::ZERO, &mut report);
+        assert_eq!(removed, 1);
+        assert!(preserved_file.is_file());
+        assert!(!orphan_file.exists());
+        assert_eq!(report.cleanup_failed, 0);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn phase1_unreadable_dest_and_staged_return_io_error() {
+        use std::os::unix::fs::PermissionsExt;
+
+        struct RestorePerm(PathBuf, u32);
+        impl Drop for RestorePerm {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(self.1));
+            }
+        }
+
+        let root = temp_replays("m1_io_error");
+        let staging = root.join(".staging");
+        std::fs::create_dir_all(&staging).unwrap();
+        let payload = b"synthetic-m1-replay";
+        let hash = osu_aio_core::auth::sha256_hex(payload);
+        let staged = stage_replay_payload(&root, Some(&hash), payload).unwrap();
+        let dest = root.join("1.osr");
+
+        // Unreadable staged file -> write_pending_journal_atomic must return IoError (not UnsafeTarget)
+        {
+            let _guard = RestorePerm(staged.clone(), 0o600);
+            std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o000)).unwrap();
+            assert!(matches!(
+                write_pending_journal_atomic(&root, 1, &staged, &hash),
+                PendingJournalOutcome::IoError(_)
+            ));
+        }
+
+        // Write valid journal and destination, then chmod 000 dest -> cleanup must return IoError
+        assert!(matches!(
+            write_pending_journal_atomic(&root, 1, &staged, &hash),
+            PendingJournalOutcome::Written
+        ));
+        std::fs::write(&dest, payload).unwrap();
+        {
+            let _guard = RestorePerm(dest.clone(), 0o600);
+            std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o000)).unwrap();
+            assert!(matches!(
+                cleanup_pending_journal_if_finalized(&root, 1, &hash),
+                JournalCleanupOutcome::IoError(_)
+            ));
+        }
+
         let _ = std::fs::remove_dir_all(&root);
     }
 }
