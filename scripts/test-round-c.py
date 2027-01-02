@@ -269,6 +269,15 @@ class Routes(unittest.TestCase):
     def test_release_421_requires_review_and_stable_420(self):
         policy = runpy.run_path(str(HERE / "prepare-recovery.py"))
         routes = policy["release_routes"]
+        reviewed = routes("v0.4.21").splitlines()
+        for pin in (
+            "CANDIDATE_SHA=b945facda6289c231003f593f69153bd550830c353e5e80026a95b6975502130",
+            "CANDIDATE_COMMIT=14b3472a4490ddab129e87f65423619cadef8cb7",
+            "STABLE_SHA=a4f33ccdc61e53cc8c35c28fa4a3554f8b9290b86ac223579e2eeb48f16da009",
+            "STABLE_COMMIT=c951c472774633873d95a4acb2f0a14de6522510",
+            'STABLE_REL="rollback/stable-c951c47"',
+        ):
+            self.assertIn(pin, reviewed)
         digest = hashlib.sha256(b"candidate").hexdigest()
         with patch.dict(routes.__globals__, RELEASE_0421_SHA="", RELEASE_0421_COMMIT=""):
             with self.assertRaises(policy["PrepareError"]):
