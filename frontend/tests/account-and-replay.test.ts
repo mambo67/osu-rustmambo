@@ -758,3 +758,119 @@ test("the portal stays in English with a saved legacy language preference", asyn
   assert.equal(doc.querySelector(".lang-toggle"), null);
   assert.doesNotMatch(doc.body.textContent ?? "", /[\u0E00-\u0E7F]/);
 });
+
+test("ReplayViewerModal supports AbortController, keyboard shortcuts, and frametime stats", async (t) => {
+  const owner = {
+    id: 1,
+    username: "Owner",
+    email: "owner@example.com",
+    country: "TH",
+    privileges: 127,
+    role: "owner",
+    restricted: false,
+  };
+  let lastSignal: AbortSignal | undefined;
+  let holdPending = false;
+  const pending = deferred<Response>();
+
+  const { doc, window } = app(
+    t,
+    (url, init) => {
+      if (url === "/api/auth/me") return Response.json({ user: owner });
+      if (url === "/api/admin/users") return Response.json([owner]);
+      if (url === "/api/admin/flags") {
+        return Response.json({
+          flags: [
+            {
+              id: 12,
+              score_id: 77,
+              user_id: 3,
+              username: "ShortcutQA",
+              country: "TH",
+              user_restricted: false,
+              user_role: "player",
+              beatmap_md5: "00112233445566778899aabbccddeeff",
+              artist: "QA",
+              title: "Keys",
+              version: "Diff",
+              mode: 0,
+              mods: 0,
+              pp: 80,
+              accuracy: 97.5,
+              max_combo: 20,
+              grade: "A",
+              has_replay: true,
+              flag_type: "timewarp_cadence",
+              severity: "medium",
+              details: "cadence",
+              status: "pending",
+              created_at: "2027-01-01 00:00:00",
+            },
+          ],
+        });
+      }
+      if (url === "/api/replays/77/data") {
+        lastSignal = init?.signal as AbortSignal | undefined;
+        if (holdPending) return pending.promise;
+        return Response.json({
+          score: { id: 77, username: "ShortcutQA", mode: 0 },
+          beatmap: {
+            circle_radius: 30,
+            approach_time_ms: 600,
+            mods: 0,
+            hit_objects: [{ x: 256, y: 192, time: 1000, type: "circle" }],
+          },
+          frames: [
+            [0, 256, 192, 0],
+            [16, 256, 192, 1],
+            [5000, 256, 192, 0],
+            [10000, 256, 192, 2],
+          ],
+        });
+      }
+      return undefined;
+    },
+    { token: "owner-tok" },
+  );
+
+  await until(() => Boolean(buttonByText(doc, "Inspect Replay")));
+  buttonByText(doc, "Inspect Replay")!.click();
+  await until(() => Boolean(doc.querySelector('[role="dialog"][aria-label="Replay viewer"] canvas')));
+  assert.ok(lastSignal, "fetch should receive an AbortSignal");
+  assert.equal(lastSignal!.aborted, false);
+
+  const dialog = doc.querySelector('[role="dialog"][aria-label="Replay viewer"]')!;
+  const timeline = dialog.querySelector('input[aria-label="Timeline"]') as HTMLInputElement;
+
+  // ArrowRight seeks forward +5s, ArrowLeft seeks back -5s.
+  window.dispatchEvent(new window.KeyboardEvent("keydown", { key: "ArrowRight" }));
+  await until(() => timeline.value === "5000");
+  window.dispatchEvent(new window.KeyboardEvent("keydown", { key: "ArrowLeft" }));
+  await until(() => timeline.value === "0");
+
+  // Space toggles Play / Pause.
+  window.dispatchEvent(new window.KeyboardEvent("keydown", { key: " ", code: "Space" }));
+  await until(() => Boolean(buttonByText(doc, "Pause", dialog)));
+  window.dispatchEvent(new window.KeyboardEvent("keydown", { key: " ", code: "Space" }));
+  await until(() => Boolean(buttonByText(doc, "Play", dialog)));
+
+  // Opened from StaffPanel flag queue -> frametime stats panel auto-opens, and toggle works both ways.
+  await until(() => Boolean(dialog.querySelector('[data-testid="frametime-panel"]')));
+  buttonByText(doc, "Hide frametime", dialog)!.click();
+  await until(() => !dialog.querySelector('[data-testid="frametime-panel"]'));
+  buttonByText(doc, "Frametime stats", dialog)!.click();
+  await until(() => Boolean(dialog.querySelector('[data-testid="frametime-panel"]')));
+
+  // Close modal cleanly.
+  window.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Escape" }));
+  await until(() => !doc.querySelector('[role="dialog"][aria-label="Replay viewer"]'));
+
+  // Reopen with pending fetch and close immediately -> AbortController must abort.
+  holdPending = true;
+  buttonByText(doc, "Inspect Replay")!.click();
+  await until(() => Boolean(lastSignal) && !lastSignal!.aborted);
+  const pendingSignal = lastSignal!;
+  window.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Escape" }));
+  await until(() => pendingSignal.aborted);
+  pending.resolve(Response.json({ error: "late" }, { status: 404 }));
+});
