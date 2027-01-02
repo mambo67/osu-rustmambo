@@ -557,7 +557,9 @@ pub fn publish_replay_no_overwrite(
                     if dest
                         .symlink_metadata()
                         .map(|m| {
-                            !m.file_type().is_symlink() && m.is_file() && file_dev_ino(&m) == staged_id
+                            !m.file_type().is_symlink()
+                                && m.is_file()
+                                && file_dev_ino(&m) == staged_id
                         })
                         .unwrap_or(false)
                     {
@@ -1385,7 +1387,9 @@ pub async fn recover_pending_replays(config: &ServerConfig, db: &Database) -> Re
                         #[cfg(osu_test_failpoints)]
                         if ids.len() >= 2 && !first_shared_done {
                             first_shared_done = true;
-                            osu_aio_core::failpoints::hit("during_shared_recovery_after_first_publish");
+                            osu_aio_core::failpoints::hit(
+                                "during_shared_recovery_after_first_publish",
+                            );
                         }
                         resolved = true;
                         break;
@@ -1395,7 +1399,9 @@ pub async fn recover_pending_replays(config: &ServerConfig, db: &Database) -> Re
                         #[cfg(osu_test_failpoints)]
                         if ids.len() >= 2 && !first_shared_done {
                             first_shared_done = true;
-                            osu_aio_core::failpoints::hit("during_shared_recovery_after_first_publish");
+                            osu_aio_core::failpoints::hit(
+                                "during_shared_recovery_after_first_publish",
+                            );
                         }
                         resolved = true;
                         break;
@@ -2040,7 +2046,8 @@ mod tests {
         assert!(preserved_file.is_file());
         assert!(orphan_file.is_file());
 
-        let removed = cleanup_orphan_staged_files(&candidates, &preserved, Duration::ZERO, &mut report);
+        let removed =
+            cleanup_orphan_staged_files(&candidates, &preserved, Duration::ZERO, &mut report);
         assert_eq!(removed, 1);
         assert!(preserved_file.is_file());
         assert!(!orphan_file.exists());
