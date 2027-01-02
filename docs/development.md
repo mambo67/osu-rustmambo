@@ -2,6 +2,10 @@
 
 Back to [README](../README.md).
 
+## Linux validation
+
+Linux is the only supported server platform. Run the full Rust workspace, frontend build and tests, integration checks, and release smoke tests in an isolated Linux environment. Record the source revision, architecture, build profile and results together. When measuring PP or ranking changes, compare both revisions on the same Linux host with the same fixtures and profile.
+
 ## Continuous Integration
 
 The `.github/workflows/ci.yml` workflow is configured to run on pushes to `main`, pull requests targeting `main`, and manual dispatches. It uses GitHub-hosted Ubuntu runners and `contents: read` permissions only.

@@ -4,6 +4,128 @@ use crate::models::{
 };
 
 #[tokio::test]
+async fn legacy_reverification_requires_a_persisted_audit_entry() {
+    let db = Database::connect("sqlite::memory:").await.unwrap();
+    let user = db
+        .create_user("Legacy", "legacy@example.com", "password123", "TH", false)
+        .await
+        .unwrap();
+    let score = sqlx::query(
+        "INSERT INTO scores(user_id,beatmap_md5,mode,score,max_combo,count_300,
+        count_100,count_50,count_miss,grade,accuracy,verification_status)
+        VALUES(?1,'legacy',1,1000,1,1,0,0,0,'X',100,'structural_only')",
+    )
+    .bind(user.id)
+    .execute(&db.pool)
+    .await
+    .unwrap()
+    .last_insert_rowid();
+    let updates = [(score, "legacy".to_owned(), 10.0)];
+    sqlx::query(
+        "CREATE TRIGGER skip_log BEFORE INSERT ON admin_audit_logs BEGIN SELECT RAISE(IGNORE); END",
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    assert!(db
+        .apply_legacy_score_reverification(1, &updates, 1, 0, 0)
+        .await
+        .is_err());
+    let status: String = sqlx::query_scalar("SELECT verification_status FROM scores WHERE id=?1")
+        .bind(score)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(status, "structural_only");
+    sqlx::query("DROP TRIGGER skip_log")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        db.apply_legacy_score_reverification(1, &updates, 1, 0, 0)
+            .await
+            .unwrap(),
+        (1, 1)
+    );
+    assert_eq!(
+        db.list_audit_logs(1).await.unwrap()[0].action,
+        "reverify_legacy_scores"
+    );
+}
+
+#[tokio::test]
+async fn sync_rolls_back_all_maps_when_audit_is_skipped() {
+    let db = Database::connect("sqlite::memory:").await.unwrap();
+    let make_map = |id| BeatmapRecord {
+        id,
+        set_id: 42,
+        md5: format!("{id:032x}"),
+        title: "Test".into(),
+        artist: "Artist".into(),
+        version: "Normal".into(),
+        creator: "Test".into(),
+        mode: 0,
+        status: 2,
+        stars: 1.0,
+        bpm: 120.0,
+        max_combo: 100,
+    };
+    let mut maps = [make_map(10), make_map(11)];
+    db.upsert_beatmap(&maps[0]).await.unwrap();
+    let initial = db.beatmap_sync_statuses().await.unwrap();
+    maps[0].title = "Updated".into();
+    sqlx::query(
+        "CREATE TRIGGER skip_log BEFORE INSERT ON admin_audit_logs BEGIN SELECT RAISE(IGNORE); END",
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    assert!(db
+        .sync_beatmaps_with_audit(1, "all", &maps, &initial)
+        .await
+        .is_err());
+    assert_eq!(
+        db.get_beatmap_by_id(10).await.unwrap().unwrap().title,
+        "Test"
+    );
+    assert!(db.get_beatmap_by_id(11).await.unwrap().is_none());
+    sqlx::query("DROP TRIGGER skip_log")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    db.sync_beatmaps_with_audit(1, "all", &maps, &initial)
+        .await
+        .unwrap();
+    assert_eq!(
+        db.get_beatmap_by_id(10).await.unwrap().unwrap().title,
+        "Updated"
+    );
+    assert!(db.get_beatmap_by_id(11).await.unwrap().is_some());
+    assert_eq!(db.list_audit_logs(1).await.unwrap()[0].details, "synced=2");
+    // An intervening staff change on the last map must roll back the first write too.
+    let before = db.beatmap_sync_statuses().await.unwrap();
+    let mut staff = maps[1].clone();
+    staff.status = 3;
+    db.upsert_beatmap(&staff).await.unwrap();
+    maps[0].title = "Stale".into();
+    assert!(
+        matches!(db.sync_beatmaps_with_audit(1, "all", &maps, &before).await,
+        Err(crate::CoreError::Validation(msg)) if msg == "conflict")
+    );
+    assert_eq!(
+        db.get_beatmap_by_id(10).await.unwrap().unwrap().title,
+        "Updated"
+    );
+    assert_eq!(db.get_beatmap_by_id(11).await.unwrap().unwrap().status, 3);
+    assert_eq!(db.list_audit_logs(10).await.unwrap().len(), 1);
+    sqlx::query("WITH RECURSIVE n(x) AS (SELECT 12 UNION ALL SELECT x+1 FROM n WHERE x<510)
+        INSERT INTO beatmaps (id,set_id,md5,title,artist,version,creator,mode,status,stars,bpm,max_combo)
+        SELECT x,42,printf('%032x',x),'T','A','V','C',0,2,1,120,100 FROM n")
+        .execute(&db.pool).await.unwrap();
+    assert_eq!(db.beatmap_sync_statuses().await.unwrap().len(), 501);
+}
+
+#[tokio::test]
 async fn perf_index_used_for_user_scores_query() {
     let tmp_db = std::env::temp_dir().join(format!(
         "osu_rustmambo_perf_{}.db",

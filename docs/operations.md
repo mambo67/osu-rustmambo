@@ -729,3 +729,37 @@ WHERE f.flag_type = 'replay_stealing'
   AND e.first_score_id < f.score_id
 ORDER BY f.id ASC;
 ```
+
+## Offline recovery checks on Linux
+
+Run these commands against detached sandbox copies only.
+
+```bash
+python3 -B scripts/recovery-report.py replay-flags /sandbox/closed.db
+python3 -B scripts/recovery-report.py backup /sandbox/daily --max-age-hours 26
+# Source checkout only, with a locally built release binary:
+python3 -B scripts/test-replay-flag-rollback.py /sandbox/trusted/v0.4.19
+python3 -B scripts/test-replay-flag-rollback.py /sandbox/trusted/v0.4.20
+```
+
+Use a consistent, closed SQLite snapshot without WAL, SHM or journal sidecars.
+The read-only report lists pending replay flags where the first owner submitted
+again after another account copied the replay (A → B → A). Staff must review
+each case manually. The rollback harness uses synthetic data and a trusted
+previous binary alongside the current release build.
+
+The backup check inspects the newest daily snapshot. To also verify a downloaded
+encrypted pair against a retained receipt, supply all three options together
+(`--offsite /sandbox/pair --receipt /sandbox/receipt.json --recipient /sandbox/public.txt`).
+This local check does not download, decrypt or restore anything.
+
+The Linux release includes the offline report and its Python modules. The rollback
+harness requires a source checkout and Python 3.11+. A freshness failure reports
+`reason` as `future` or `stale`. Check UTC clocks before retrying a future snapshot.
+
+For the 0.4.21 recovery route, keep the official 0.4.20 fallback in
+`rollback/stable-c951c47`. The route stays disabled until an independent review
+adds the published executable SHA-256 and full commit in `prepare-recovery.py`
+and the matching reviewed target in `rollback-preflight.py`. Never pin a sandbox
+build. Rehearse with `test-round-c-switch.py --stable-420` on archived inputs
+before using the generated plan. These tools require the source checkout.

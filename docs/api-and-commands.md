@@ -178,7 +178,7 @@ Send the web session token as `Authorization: Bearer <token>`.
 | `POST /api/clans/leave` | User | Leave current clan; owner transfers to earliest member, last member deletes the clan |
 | `DELETE /api/clans/{id}` | User | Disband own clan (owner only, `403` otherwise) |
 | `POST /api/beatmaps/{md5}/rank-request` | User | Request Ranked (`2`) or Loved (`5`) status for a cached beatmap (`note` ≤ 140 chars; rate-limited 5/min/user; `409` if already pending) |
-| `POST /api/beatmaps/sync?md5=` | Admin/Owner | Re-sync one beatmap (with `md5`) or all cached beatmaps from the Bancho mirrors |
+| `POST /api/beatmaps/sync?md5=` | Admin/Owner | Re-sync one beatmap (with `md5`) or all cached beatmaps from the Bancho mirrors. Bulk responses include `selected`, `synced` and `skipped`. HTTP 409 cancels the entire batch if a fetched map changed status while waiting for mirrors. |
 | `POST /api/admin/scores/reverify` | Admin/Owner | Re-simulate legacy passed `structural_only` native Taiko/Catch/Mania scores against locally cached `.osu` and stored `.osr` files, promoting passing scores to `simulated_verified`, recomputing Ranked/Approved PP, refreshing PBs/stats, and recording an audit row. Optional JSON `{mode: 1|2|3, limit: 1..=2000}`; returns `409` while another run is active |
 | `GET /api/admin/pp-jobs` | Owner | Latest online run, processed and total counts, active beatmap ID, outcome totals and pending retry lists. Returns `job: null` before the first run. |
 | `POST /api/admin/pp-jobs` | Owner | Start a background run with `{}`. Returns `202` with the job ID. Optional `fetch_missing` defaults to false. To retry a subset, send `{"job_id":"…","retry":"failed"}` or use `"missing"`. |

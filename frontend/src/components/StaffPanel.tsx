@@ -311,7 +311,7 @@ export function StaffPanel({
             <option value="false">{t("activeOnly")}</option>
             <option value="true">{t("restrictedOnly")}</option>
           </select>
-          {(adminUsersQuery.q.trim() !== "" ||
+          {(adminUsersQuery.page > 1 || adminUsersQuery.q.trim() !== "" ||
             adminUsersQuery.role !== "all" ||
             adminUsersQuery.restricted !== "all") && (
             <button
@@ -328,7 +328,7 @@ export function StaffPanel({
         </div>
       )}
       <div className="table-wrap">
-        <table>
+        <table className="staff-accounts">
           <thead>
             <tr>
               <th>ID</th>
@@ -451,7 +451,7 @@ export function StaffPanel({
         <div className="empty-state">{t("noInvites")}</div>
       ) : (
         <div className="table-wrap">
-          <table>
+          <table className="staff-invites">
             <thead>
               <tr>
                 <th>Code</th>

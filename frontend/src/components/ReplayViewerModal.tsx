@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { t } from "../i18n";
 import { renderReplayFrame, type ReplayViewerData } from "../replayCanvas";
 import { computeLiveKps, computeReplayStats } from "../replayStats";
@@ -71,7 +71,8 @@ export function ReplayViewerModal({
   const duration = data?.frames.length ? data.frames[data.frames.length - 1][0] : 0;
   const mode = data?.score.mode ?? 0;
 
-  useEffect(() => {
+  // Bind shortcuts before the newly loaded timeline can receive its first key.
+  useLayoutEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         onClose();

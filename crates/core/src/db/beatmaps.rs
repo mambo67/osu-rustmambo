@@ -67,11 +67,71 @@ impl Database {
     /// Inserts or updates cached beatmap metadata.
     pub async fn upsert_beatmap(&self, b: &BeatmapRecord) -> Result<(), CoreError> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        if Self::upsert_beatmap_on_conn(&mut tx, b, None).await? {
+            Self::refresh_map_players(&mut tx, &b.md5).await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Snapshot only the fields needed for optimistic status checks, without a page limit.
+    pub async fn beatmap_sync_statuses(
+        &self,
+    ) -> Result<std::collections::BTreeMap<String, i64>, CoreError> {
+        let rows: Vec<(String, i64)> = sqlx::query_as("SELECT md5, status FROM beatmaps")
+            .fetch_all(&self.pool)
+            .await?;
+        Ok(rows.into_iter().collect())
+    }
+
+    /// The caller fetches mirror metadata before acquiring the SQLite writer lock.
+    pub async fn sync_beatmaps_with_audit(
+        &self,
+        actor_id: i64,
+        target: &str,
+        maps: &[BeatmapRecord],
+        initial: &std::collections::BTreeMap<String, i64>,
+    ) -> Result<(), CoreError> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut changed = Vec::new();
+        for b in maps {
+            if Self::upsert_beatmap_on_conn(&mut tx, b, Some(initial)).await? {
+                changed.push(&b.md5);
+            }
+        }
+        let mut affected = std::collections::BTreeSet::new();
+        for md5 in changed {
+            affected.extend(Self::refresh_map_players_stats_only(&mut tx, md5).await?);
+        }
+        for (mode, rx) in affected {
+            Self::snapshot_ruleset_rank_history_on_conn(&mut tx, mode, rx).await?;
+        }
+        Self::insert_audit_log_on_conn(
+            &mut tx,
+            actor_id,
+            "sync_beatmaps",
+            "beatmap",
+            target,
+            &format!("synced={}", maps.len()),
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn upsert_beatmap_on_conn(
+        conn: &mut sqlx::SqliteConnection,
+        b: &BeatmapRecord,
+        initial: Option<&std::collections::BTreeMap<String, i64>>,
+    ) -> Result<bool, CoreError> {
         let previous: Option<i64> = sqlx::query_scalar("SELECT status FROM beatmaps WHERE md5 = ?")
             .bind(&b.md5)
-            .fetch_optional(&mut *tx)
+            .fetch_optional(&mut *conn)
             .await?;
-        sqlx::query(
+        if initial.is_some_and(|values| values.get(&b.md5).copied() != previous) {
+            return Err(CoreError::Validation("conflict".into()));
+        }
+        let result = sqlx::query(
             "INSERT INTO beatmaps (id, set_id, md5, title, artist, version, creator, mode, status, stars, bpm, max_combo)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
              ON CONFLICT(md5) DO UPDATE SET
@@ -99,13 +159,12 @@ impl Database {
         .bind(b.stars)
         .bind(b.bpm)
         .bind(b.max_combo)
-        .execute(&mut *tx)
+        .execute(&mut *conn)
         .await?;
-        if previous != Some(b.status) {
-            Self::refresh_map_players(&mut tx, &b.md5).await?;
+        if result.rows_affected() != 1 {
+            return Err(sqlx::Error::RowNotFound.into());
         }
-        tx.commit().await?;
-        Ok(())
+        Ok(previous != Some(b.status))
     }
 
     /// Updates a cached beatmap's osu!stable ranked status (`0`, `2`, `3`, `4`, `5`).

@@ -1064,3 +1064,76 @@ test("StaffPanel filters anti-cheat flags by severity/type and auto-opens framet
   buttonByText(doc, "Dismiss")!.click();
   await until(() => (doc.body.textContent ?? "").includes("Failed to load anti-cheat flags (HTTP 500)."));
 });
+
+test("failed staff page clears old accounts and a successful retry clears the error", async (t) => {
+  const { doc } = app(t, (url) => {
+    if (url === "/api/auth/me") return Response.json({ user: { id: 3, username: "LiveAdmin", country: "TH", privileges: 32, role: "admin", restricted: false } });
+    if (url === "/api/admin/users" || url.startsWith("/api/admin/users?")) {
+      if (url.includes("page=2")) return Response.json({}, { status: 500 });
+      return Response.json({ items: makeUsers(), total: 50, page: 1, limit: 25, offset: 0, total_pages: 2 });
+    }
+    return undefined;
+  });
+  const message = "Unable to load staff users.";
+  const rows = () => doc.querySelectorAll(".staff-accounts tbody tr td:nth-child(2)").length;
+  await until(() => rows() > 0);
+  buttonByText(doc, "Next →", staffSection(doc).querySelector(".staff-users-pagination")!)!.click();
+  await until(() => doc.body.textContent!.includes(message));
+  assert.equal(rows(), 0);
+  doc.querySelector<HTMLButtonElement>(".staff-users-toolbar button")!.click();
+  await until(() => rows() > 0);
+  assert.ok(!doc.body.textContent!.includes(message));
+});
+
+for (const scenario of ["failed", "superseded"]) {
+  test(`staff details survive a ${scenario} user list request`, async (t) => {
+    const first = deferred<Response>();
+    let requests = 0;
+    let audits = 0;
+    const { doc, window } = app(t, (url) => {
+      if (url === "/api/auth/me") return Response.json({ user: makeUsers()[1] });
+      if (url.startsWith("/api/admin/users")) {
+        requests++;
+        return requests === 1 ? first.promise : Response.json(makeUsers());
+      }
+      if (url.startsWith("/api/admin/audit")) audits++;
+      if (url === "/api/admin/invites") {
+        return Response.json({ invites: [{ code: "INV-READY", uses: 0, max_uses: 1 }] });
+      }
+      return undefined;
+    });
+    await until(() => requests === 1);
+    if (scenario === "superseded") {
+      setInputValue(window, doc.querySelector<HTMLInputElement>(".staff-users-toolbar input")!, "Target");
+      await until(() => requests === 2);
+    }
+    first.resolve(Response.json({}, { status: 500 }));
+    await until(() => doc.body.textContent!.includes("INV-READY"));
+    assert.ok(audits > 0);
+    assert.equal(doc.body.textContent!.includes("Unable to load staff users."), scenario === "failed");
+  });
+}
+
+test("staff access denial invalidates a delayed invite response", async (t) => {
+  const pending = deferred<Response>();
+  let waiting = false;
+  let denied = false;
+  const { doc, window } = app(t, (url) => {
+    if (url === "/api/auth/me") return Response.json({ user: makeUsers()[1] });
+    if (url.startsWith("/api/admin/users")) {
+      return denied ? Response.json({}, { status: 403 }) : Response.json(makeUsers());
+    }
+    if (url === "/api/admin/invites") {
+      waiting = true;
+      return pending.promise;
+    }
+    return undefined;
+  });
+  await until(() => waiting);
+  denied = true;
+  setInputValue(window, doc.querySelector<HTMLInputElement>(".staff-users-toolbar input")!, "Other");
+  await until(() => doc.body.textContent!.includes("Access denied."));
+  pending.resolve(Response.json({ invites: [{ code: "STALE-INVITE", uses: 0, max_uses: 1 }] }));
+  await delay(50);
+  assert.ok(!doc.body.textContent!.includes("STALE-INVITE"));
+});
