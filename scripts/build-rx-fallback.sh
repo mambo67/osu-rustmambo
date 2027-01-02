@@ -1,15 +1,15 @@
 #!/usr/bin/env bash
 # Build a schema-compatible fallback binary from an older commit.
 #
-# Usage: build-rx-fallback.sh <unused-absolute-output> [--debug] [--base modern|current|vanilla|<sha>]
+# Usage: build-rx-fallback.sh <unused-absolute-output> [--debug] [--base modern|current|vanilla|<pinned-source-sha>]
 #
 #   modern (default)   v0.4.5 with Restrict, persistent web sessions and
 #                      migration 0010. Review queues remain offline.
 #   current            Pinned stable release v0.3.1
-#                      (7cfffb65796f616287cb91b2c93e633e6a16eb4e) + every
+#                      (d1b0f60b5e0c0c0e92daaabef935301cd79ba0b9) + every
 #                      migration in the working tree. Technical test path.
 #                      Never HEAD: the fallback must keep its original identity.
-#   vanilla            Pre-RX base 60c41ff + every migration in the working
+#   vanilla            Pre-RX base 8e0a410 + every migration in the working
 #                      tree (0003..0010). Legacy path only.
 #
 # The fallback embeds the exact migration files from this repository, so
@@ -31,27 +31,30 @@ base=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --debug) profile=dev ;;
-    --base) shift; base="${1:?--base needs modern|current|vanilla|<sha>}" ;;
+    --base) shift; base="${1:?--base needs modern|current|vanilla|<pinned-source-sha>}" ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
   shift
 done
-modern=3584f82ce27c75a38d81ac0caab4c49b225124fd
+modern=$(python3 -B scripts/recovery_identity.py v0.4.5)
+stable=$(python3 -B scripts/recovery_identity.py v0.3.1)
+vanilla=$(python3 -B scripts/recovery_identity.py vanilla)
 case "${base:-modern}" in
-  modern) base="$modern" ;;
-  current) base="7cfffb65796f616287cb91b2c93e633e6a16eb4e" ;;
-  vanilla) base="60c41ff51b9b46b067003f81ae282f5b074ee3b3" ;;
+  modern|v0.4.5|"$modern") base="$modern" ;;
+  current|v0.3.1|"$stable") base="$stable" ;;
+  vanilla|"$vanilla") base="$vanilla" ;;
+  *) echo "unreviewed fallback source" >&2; exit 2 ;;
 esac
 base=$(git rev-parse --verify --end-of-options "$base^{commit}")
 # The pinned tag must still point at the pinned commit.
 if [[ "$base" == "$modern" ]]; then
-  [[ "$(git rev-parse --verify 'v0.4.5^{commit}')" == "$modern" ]] || {
+  [[ "$(git rev-parse --verify 'refs/tags/v0.4.5^{commit}')" == "$modern" ]] || {
     echo "v0.4.5 tag does not point at pinned modern base" >&2
     exit 1
   }
   echo "Modern v0.4.5 fallback: 0010 review queues are preserved but unavailable." >&2
-elif [[ "$base" == "7cfffb65796f616287cb91b2c93e633e6a16eb4e" ]]; then
-  tag_commit="$(git rev-list -n1 v0.3.1 2>/dev/null || true)"
+elif [[ "$base" == "$stable" ]]; then
+  tag_commit="$(git rev-parse --verify 'refs/tags/v0.3.1^{commit}')"
   [[ "$tag_commit" == "$base" ]] || {
     echo "v0.3.1 tag does not point at pinned fallback base" >&2
     exit 1

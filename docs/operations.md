@@ -46,8 +46,8 @@ See [SECURITY.md](../SECURITY.md) for reporting vulnerabilities.
 The original pre-RX executable cannot open a database upgraded past migration 0002.
 The two original v0.4.5-compat builds have been retired from the development
 preflight allowlist. They can disclose restricted replays. The patched build
-uses v0.4.5 (`3584f82`), migration 0010 and `scripts/modern-replay-privacy.patch`.
-It still reports the original compatibility version and commit. Verify the
+uses v0.4.5 (`8b9564b`), migration 0010 and `scripts/modern-replay-privacy.patch`.
+Archived builds report `3584f82...-compat`. New builds report `8b9564b...-compat`. Verify the
 full artifact digest. Operational approval requires a separate review.
 The original v0.4.5 executable knows through 0009 only.
 
@@ -141,10 +141,23 @@ The tag predates review of its executable and still blocks this route. Verify th
 archive against the published SHA256SUMS and check its internal manifest before
 checking the executable against these pins.
 
-| Role | Commit | Executable SHA-256 |
+| Role | Embedded commit | Executable SHA-256 |
 | --- | --- | --- |
 | Candidate v0.4.21 | `14b3472a4490ddab129e87f65423619cadef8cb7` | `b945facda6289c231003f593f69153bd550830c353e5e80026a95b6975502130` |
 | Fallback v0.4.20 | `c951c472774633873d95a4acb2f0a14de6522510` | `a4f33ccdc61e53cc8c35c28fa4a3554f8b9290b86ac223579e2eeb48f16da009` |
+
+After the history rewrite, the source tags resolve to
+`f9e6ee27ac7dad8d00eed192c0ec8949ba2f68fe` (v0.4.21) and
+`51253b8bbeced61bbee5ecc2ded6bb101b05ec39` (v0.4.20).
+Use the original embedded commits above for binary probes. Never substitute
+a tag SHA in the archived manifest or change the executable checksums.
+Run `python3 -B scripts/test-recovery-identity.py` from a full checkout with
+tags to verify the reviewed pairs in `scripts/recovery_identity.py`.
+The pairs come from the rewrite's `$GIT_DIR/filter-repo/commit-map` with
+matching trees verified against the original bundle. New sandbox fallback
+builds embed the rewritten source SHA plus `-compat`. Historical inventories
+still require the original SHA plus the original suffix. The builder accepts
+only the three named bases, their full source SHAs and the two reviewed tags.
 
 Generate the bundle offline from the archived site policy. Rehearse on private
 copies using the reviewed v0.4.14 baseline fixture for the initial switch checks.
@@ -181,7 +194,7 @@ python3 -B scripts/test-round-b1-auth.py --candidate "$release_0420" \
 Repeat the switch test with each of `--fault denied`, `--fault corrupt`
 and `--fault second-health`.
 
-| Role | Commit | Executable SHA-256 |
+| Role | Embedded commit | Executable SHA-256 |
 |---|---|---|
 | Candidate v0.4.20 | `c951c472774633873d95a4acb2f0a14de6522510` | `a4f33ccdc61e53cc8c35c28fa4a3554f8b9290b86ac223579e2eeb48f16da009` |
 | Stable v0.4.19 | `34ae3704d1d094c9df7f25bd4e6e83dfdc879c52` | `74cc4cf14867b675ff805d16470becbeda969ba4c997bd2b0b0e8cd64b51f86c` |
@@ -213,7 +226,7 @@ python3 -B scripts/test-round-b1-auth.py --candidate "$release_0419" \
 Repeat the switch test with each of `--fault denied`, `--fault corrupt`
 and `--fault second-health`.
 
-| Role | Commit | Executable SHA-256 |
+| Role | Embedded commit | Executable SHA-256 |
 |---|---|---|
 | Candidate v0.4.19 | `34ae3704d1d094c9df7f25bd4e6e83dfdc879c52` | `74cc4cf14867b675ff805d16470becbeda969ba4c997bd2b0b0e8cd64b51f86c` |
 | Stable v0.4.18 | `01e85a1b863873c30935ce7277ffd6ee89816312` | `74e7108d41e87d358f9dd5cb94d14e0a9bedfd354272f35b8b87f39c9a610fe1` |
@@ -242,7 +255,7 @@ python3 -B scripts/test-round-b1-auth.py --candidate "$release_0418" \
 Repeat the switch test with each of `--fault denied`, `--fault corrupt`
 and `--fault second-health`.
 
-| Role | Commit | Executable SHA-256 |
+| Role | Embedded commit | Executable SHA-256 |
 |---|---|---|
 | Candidate v0.4.18 | `01e85a1b863873c30935ce7277ffd6ee89816312` | `74e7108d41e87d358f9dd5cb94d14e0a9bedfd354272f35b8b87f39c9a610fe1` |
 | Stable v0.4.17 | `3377cf9c571cf00bb66179d60d7b0390e77c7d42` | `d127d1cdf9b13e40b5c90f18ec0d8a78f96f761fd7021b8c08928030eca026e9` |
@@ -271,7 +284,7 @@ python3 -B scripts/test-round-b1-auth.py --candidate "$release_0417" \
 Repeat the switch test with each of `--fault denied`, `--fault corrupt`
 and `--fault second-health`.
 
-| Role | Commit | Executable SHA-256 |
+| Role | Embedded commit | Executable SHA-256 |
 |---|---|---|
 | Candidate v0.4.17 | `3377cf9c571cf00bb66179d60d7b0390e77c7d42` | `d127d1cdf9b13e40b5c90f18ec0d8a78f96f761fd7021b8c08928030eca026e9` |
 | Stable v0.4.16 | `7587336ae91587564c4ccf6a2a307afbd25daa4d` | `2e70086fa7b2d5068b8981105e281bf661751f0bf4a96628686c0f20999ccae9` |
@@ -304,7 +317,7 @@ Repeat the switch test with each of `--fault denied`, `--fault corrupt`
 and `--fault second-health`. Each simulates a failed recovery and checks
 the emergency copy. No test installs binaries into the original site.
 
-| Role | Commit | Executable SHA-256 |
+| Role | Embedded commit | Executable SHA-256 |
 |---|---|---|
 | Candidate v0.4.16 | `7587336ae91587564c4ccf6a2a307afbd25daa4d` | `2e70086fa7b2d5068b8981105e281bf661751f0bf4a96628686c0f20999ccae9` |
 | Stable v0.4.15 | `3a5186889397531c66db0e506ef34f2fa0310890` | `be6e780f98b68c1ad84dfa3756e69449604bc8b505f3c73a2398fbcbb61aa2bb` |

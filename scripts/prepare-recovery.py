@@ -16,6 +16,8 @@ import stat
 import subprocess
 import sys
 
+import recovery_identity as history
+
 HERE = Path(__file__).resolve().parent
 EXPECTED_SOURCE = {
     "deploy-plan.sh": "84c5da3e3c42ddd78e0d83fd23615c8f83c2fda534c0adcb307cce4070d33601",
@@ -91,6 +93,8 @@ def reviewed_421():
     expected = policy["Target"]("v0.4.21", True, True, restricted_staff=True, replay_privacy=True)
     if policy["TARGETS"].get(digest) != expected or digest in policy["REVOKED"] or digest in policy["HISTORICAL"]:
         raise PrepareError("v0.4.21 artifact has not passed preflight review")
+    if commit != history.PINS["v0.4.21"].embedded:
+        raise PrepareError("v0.4.21 requires the original embedded commit")
     return digest, commit
 
 
@@ -239,6 +243,23 @@ def replace_once(text: str, target: str, replacement: str, label: str) -> str:
     return text.replace(target, replacement, 1)
 
 
+def verify_route_identities(routes, release):
+    # Offline preparation has no Git dependency. CI independently resolves the
+    # source tags and checks these same pairs against the full checkout.
+    roles = {"BASE": "v0.4.14", "PREVIOUS": "v0.4.13", "MODERN": "v0.4.5"}
+    if release:
+        roles["CANDIDATE"] = release
+        roles["STABLE"] = {
+            "v0.4.16": "v0.4.15", "v0.4.17": "v0.4.16", "v0.4.18": "v0.4.17",
+            "v0.4.19": "v0.4.18", "v0.4.20": "v0.4.19", "v0.4.21": "v0.4.20",
+        }[release]
+    for role, tag in roles.items():
+        pins = re.findall(rf"^{role}_COMMIT=(.*)$", routes, re.MULTILINE)
+        suffix = "-compat" if role == "MODERN" else ""
+        if pins != [history.PINS[tag].embedded + suffix]:
+            raise PrepareError(f"unexpected embedded commit for {role} ({tag})")
+
+
 def transform_deploy_plan(raw: bytes, *, release=None) -> bytes:
     try:
         text = raw.decode("utf-8")
@@ -255,6 +276,7 @@ def transform_deploy_plan(raw: bytes, *, release=None) -> bytes:
     if release not in (None, "v0.4.16", "v0.4.17", "v0.4.18", "v0.4.19", "v0.4.20", "v0.4.21"):
         raise PrepareError("unsupported release")
     routes = release_routes(release) if release else ROUTES
+    verify_route_identities(routes, release)
     section("# A failed forward deploy", '[[ "$APP_DIR" = /*', routes)
     if release:
         text = replace_once(text, '  review_target "$ROLLBACK_BIN"',

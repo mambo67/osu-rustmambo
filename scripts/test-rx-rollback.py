@@ -28,6 +28,7 @@ import tempfile
 import time
 from typing import NamedTuple
 
+import recovery_identity as history
 import snapshot
 from recovery_schema import CURRENT, InvalidDatabase, check_ledger
 
@@ -105,7 +106,7 @@ def expected_commit(name):
     return base + ("-compat" if name.endswith("-compat") else "")
 
 
-def check_version(output, commit, name=None):
+def check_version(output, commit, name=None, *, health=False):
     base = commit.removesuffix("-compat")
     if not re.fullmatch("[a-f0-9]{40}", base) or base == "0" * 40:
         fail("invalid commit identity")
@@ -113,6 +114,10 @@ def check_version(output, commit, name=None):
         fail("unexpected release role or source commit")
     version = {VANILLA: "0.1.0", STABLE: "0.3.1", MODERN: "0.4.5",
                CANDIDATE: EXPECTED_VERSION, LIVE: "0.4.9", PREVIOUS: "0.4.8"}.get(base)
+    # Only source-built sandbox health probes can report the rewritten SHA.
+    # Archived release roles still require their exact original commits.
+    if health and name is None and commit == history.PINS["v0.4.5"].source + "-compat":
+        version = "0.4.5"
     if not version:
         fail("unreviewed source commit")
     if output != f"osu!RustMambo {version} ({commit})":
@@ -182,7 +187,7 @@ def check_health(body, commit, port, name):
     if not isinstance(body, dict) or any(body.get(k) != v for k, v in expected.items()):
         fail("health response does not identify the sandbox child")
     if "version" in body:
-        check_version(f"osu!RustMambo {body['version']} ({commit})", commit)
+        check_version(f"osu!RustMambo {body['version']} ({commit})", commit, health=True)
 
 
 class Runtime:
